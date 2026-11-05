@@ -1,4 +1,4 @@
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
@@ -34,6 +34,7 @@ import { useProjectStore } from "@/stores/project";
 import { useGenerationStore } from "@/stores/generation";
 import { ModelViewer3D } from "@/components/ModelViewer3D";
 import { ReferencePanel } from "@/components/ReferencePanel";
+import { HealthReportCard } from "@/components/HealthReportCard";
 import {
   api,
   type AssetHealthReport,
@@ -411,7 +412,11 @@ export function Assets() {
         .then((data) => setActiveModelUrl(data || null))
         .catch(() => setActiveModelUrl(null));
       loadAssetVersions(activePreviewAsset.id);
-      handleInspect(activePreviewAsset.id);
+      // The generation run already inspected (and repaired) the model and stored the report
+      api.doctor
+        .getLatestReport(activePreviewAsset.id)
+        .then(setHealthReport)
+        .catch(() => {});
     } else if (activeAssetJob.status === "Failed") {
       setFeedbackMessage(`Generation failed: ${activeAssetJob.error || "unknown error"}`);
     }
@@ -519,12 +524,6 @@ export function Assets() {
       setIsWritingSpec(false);
     }
   };
-
-  useEffect(() => {
-    if (activePreviewAsset?.id) {
-      handleInspect(activePreviewAsset.id);
-    }
-  }, [activePreviewAsset?.id, handleInspect]);
 
   return (
     <div className="flex h-full overflow-hidden bg-obsidian text-marble">
@@ -956,30 +955,7 @@ export function Assets() {
                   </div>
                 </div>
 
-                <Card className="bg-obsidian border-bronze/30">
-                  <CardContent className="p-3.5 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-marble">Mesh Health Score</span>
-                      <div className="h-8 w-8 rounded-full border-2 border-laurel text-laurel font-bold text-xs flex items-center justify-center">
-                        {healthReport?.overall_score ?? 92}
-                      </div>
-                    </div>
-                    <div className="space-y-1.5 text-[11px]">
-                      <div className="flex justify-between text-marble-dim">
-                        <span>Geometry:</span>
-                        <span className="text-stone">{healthReport?.geometry.details || 'Manifold clean'}</span>
-                      </div>
-                      <div className="flex justify-between text-marble-dim">
-                        <span>Normals:</span>
-                        <span className="text-stone">{healthReport?.normals.details || 'Outward vectors'}</span>
-                      </div>
-                      <div className="flex justify-between text-marble-dim">
-                        <span>UV Map:</span>
-                        <span className="text-stone">{healthReport?.uv.details || 'UV unwrapped'}</span>
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
+                <HealthReportCard report={healthReport} />
               </div>
 
               {/* Decimation Controls */}

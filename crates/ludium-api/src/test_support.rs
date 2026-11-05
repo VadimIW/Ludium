@@ -133,12 +133,12 @@ done
 case "$script" in
   analyze.py)
     echo '---LUDIUM_ANALYSIS_BEGIN---'
-    echo '{"vertex_count":8,"triangle_count":12,"face_count":12,"non_manifold_edges":0,"holes":0,"duplicate_vertices":0,"degenerate_faces":0,"has_uv":true,"has_normals":true,"material_count":1,"overall_score":95,"status":"Healthy"}'
+    echo '{"vertex_count":24,"triangle_count":12,"face_count":6,"edge_count":12,"split_vertices":16,"duplicate_vertices":0,"non_manifold_edges":0,"holes":0,"degenerate_faces":0,"loose_vertices":0,"loose_edges":0,"self_intersections":0,"inconsistent_normal_edges":0,"has_normals":true,"closed":true,"inverted_normals":false,"unapplied_transforms":[],"dimensions":{"x":1.0,"y":1.0,"z":1.0},"pivot_offset_relative":0.0,"has_uv":true,"uv_islands":6,"uv_coverage":0.5,"uv_overlap":0.0,"uv_out_of_bounds":0.0,"texel_density":512.0,"material_count":1,"texture_count":1,"max_texture_resolution":1024,"pbr_maps":{"base_color":true,"normal":false,"roughness":false,"metallic":false}}'
     echo '---LUDIUM_ANALYSIS_END---';;
   repair.py)
     cp "$in" "$out" && printf 'REPAIRED' >> "$out"
     echo '---LUDIUM_REPAIR_BEGIN---'
-    echo '{"success":true,"repair_summary":{"doubles_removed":4,"degenerate_dissolved":1,"normals_recalculated":12,"processed_objects":1}}'
+    echo '{"success":true,"repair_summary":{"doubles_removed":4,"degenerate_dissolved":1,"normals_recalculated":12,"loose_removed":0,"transforms_applied":1,"uv_unwrapped":0,"custom_normals_cleared":1,"pivot_offset_removed":0.5,"processed_objects":1}}'
     echo '---LUDIUM_REPAIR_END---';;
   decimate.py)
     cp "$in" "$out"

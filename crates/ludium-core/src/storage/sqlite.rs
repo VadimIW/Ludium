@@ -738,13 +738,21 @@ fn parse_health_report(row: &sqlx::sqlite::SqliteRow) -> Result<AssetHealthRepor
         Uuid::parse_str(&v).map_err(|_| LudiumError::Parse(format!("Invalid {field}: {v}")))
     };
     let check = |name: &str| -> Result<HealthCheck> {
-        let status: String = row.try_get(format!("{name}_status").as_str()).map_err(db)?;
+        // Columns added later are NULL in older reports
+        let status: Option<String> = row.try_get(format!("{name}_status").as_str()).map_err(db)?;
+        let Some(status) = status else {
+            return Ok(HealthCheck::not_checked());
+        };
         Ok(HealthCheck {
             status: HealthStatus::from_str(&status)
                 .map_err(|_| LudiumError::Parse(format!("Invalid health status: {status}")))?,
-            details: row.try_get(format!("{name}_details").as_str()).map_err(db)?,
+            details: row
+                .try_get::<Option<String>, _>(format!("{name}_details").as_str())
+                .map_err(db)?
+                .unwrap_or_default(),
         })
     };
+    let metrics: Option<String> = row.try_get("metrics").map_err(db)?;
     let score: i64 = row.try_get("overall_score").map_err(db)?;
     Ok(AssetHealthReport {
         id: uuid("id")?,
@@ -755,6 +763,11 @@ fn parse_health_report(row: &sqlx::sqlite::SqliteRow) -> Result<AssetHealthRepor
         normals: check("normals")?,
         uv: check("uv")?,
         materials: check("materials")?,
+        transform: check("transform")?,
+        polycount: check("polycount")?,
+        metrics: metrics
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .unwrap_or(serde_json::Value::Null),
         created_at: row.try_get("created_at").map_err(db)?,
     })
 }
@@ -765,8 +778,10 @@ impl HealthReportRepository for SqliteStorage {
         sqlx::query(
             "INSERT INTO health_reports (id, asset_id, version_id, overall_score,
                 geometry_status, geometry_details, normals_status, normals_details,
-                uv_status, uv_details, materials_status, materials_details, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                uv_status, uv_details, materials_status, materials_details,
+                transform_status, transform_details, polycount_status, polycount_details,
+                metrics, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.id.to_string())
         .bind(r.asset_id.to_string())
@@ -780,6 +795,11 @@ impl HealthReportRepository for SqliteStorage {
         .bind(&r.uv.details)
         .bind(r.materials.status.to_string())
         .bind(&r.materials.details)
+        .bind(r.transform.status.to_string())
+        .bind(&r.transform.details)
+        .bind(r.polycount.status.to_string())
+        .bind(&r.polycount.details)
+        .bind((!r.metrics.is_null()).then(|| r.metrics.to_string()))
         .bind(r.created_at)
         .execute(&self.pool)
         .await
@@ -2063,6 +2083,9 @@ mod tests {
             normals: check(HealthStatus::Fail, "missing"),
             uv: check(HealthStatus::Ok, "uv ok"),
             materials: check(HealthStatus::Ok, "1 material"),
+            transform: HealthCheck::not_checked(),
+            polycount: check(HealthStatus::Warning, "1200 / 1000 triangles"),
+            metrics: serde_json::json!({ "triangle_count": 1200 }),
             created_at: now,
         };
         storage.save_health_report(&report).await.unwrap();
@@ -2075,6 +2098,9 @@ mod tests {
         let latest = storage.latest_health_report(version.id).await.unwrap().unwrap();
         assert_eq!(latest.overall_score, 92);
         assert_eq!(latest.normals.status, HealthStatus::Fixed);
+        assert_eq!(latest.polycount.status, HealthStatus::Warning);
+        assert_eq!(latest.transform.status, HealthStatus::NotChecked);
+        assert_eq!(latest.metrics["triangle_count"], 1200);
         let all = storage.list_health_reports(asset.id).await.unwrap();
         assert_eq!(all.iter().map(|r| r.overall_score).collect::<Vec<_>>(), vec![92, 60]);
     }

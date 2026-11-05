@@ -1,6 +1,7 @@
 pub mod assistant_tools;
 pub mod asset_service;
 pub mod context_manager;
+pub mod doctor_checks;
 pub mod doctor_service;
 pub mod gdd_service;
 pub mod generation_service;

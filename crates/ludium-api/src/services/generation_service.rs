@@ -842,8 +842,8 @@ mod tests {
             assert!(pipeline.last().unwrap().starts_with("doctor.repair"), "{pipeline:?}");
             assert_eq!(repaired.provenance.as_ref().unwrap().seed, Some(7));
             // Both versions were inspected and the reports stored
-            assert_eq!(versions[0].health_score, Some(95));
-            assert_eq!(repaired.health_score, Some(95));
+            assert_eq!(versions[0].health_score, Some(100));
+            assert_eq!(repaired.health_score, Some(100));
             let latest = doctor_service::latest_health_report(&state, asset.id).await.unwrap().unwrap();
             assert_eq!(latest.version_id, repaired.version.id);
         }

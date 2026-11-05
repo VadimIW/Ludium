@@ -167,7 +167,15 @@ Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRE
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
-Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unwrapping, PBR materials) and returns a health score (0-100). Reports on the current version are stored with it (see `asset.history`).
+Runs the Asset Doctor and returns a health score (0-100) with six checks, each `Ok`, `Fixed`, `Warning`, `Fail` or `NotChecked`:
+- `geometry`: non-manifold edges, holes, duplicate vertices (seam splits are not counted), zero-area faces, loose parts, self-intersections
+- `normals`: missing normals, inconsistent winding, inverted (closed meshes)
+- `transform`: unapplied rotation/scale, pivot away from the bottom center, size against the spec's dimensions
+- `uv`: missing UVs, overlaps, coordinates outside 0..1, islands, texel density
+- `materials`: base color texture, PBR maps (when the spec asks for PBR), texture resolution against the spec
+- `polycount`: triangles against the spec's `max_triangles`
+
+`metrics` holds the measurements. Without Blender only GLB/OBJ counts are available: the other checks are `NotChecked` (not scored, and the score stays at most 90). Reports on the current version are stored with it (see `asset.history`).
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
@@ -181,7 +189,7 @@ Makes a version the asset's current one, e.g. to undo a repair or decimation by 
 - **Arguments**: `asset_id`, `version_id` *(strings, required)*.
 
 #### `asset.optimize`
-Repairs the asset's current version (merge duplicate vertices, dissolve degenerate faces, recalculate normals). The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.
+Repairs the asset's current version: applies rotation/scale, moves the pivot to the bottom center, welds vertices, dissolves degenerate faces and loose geometry, makes winding consistent and outward, rebuilds shading (keeps the file's hard edges; models without normals get smooth shading with hard edges above 30°) and unwraps UVs if there are none. The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
