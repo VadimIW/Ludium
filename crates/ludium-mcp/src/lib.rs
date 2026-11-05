@@ -128,6 +128,82 @@ mod tests {
         assert!(names.contains(&"asset.generate_reference"));
         assert!(names.contains(&"asset.list_references"));
         assert!(names.contains(&"asset.review_reference"));
+        assert!(names.contains(&"asset.history"));
+        assert!(names.contains(&"asset.set_version"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_history_and_set_version() {
+        use ludium_api::services::asset_service;
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            asset_version::VersionSource,
+        };
+        let dir = std::env::temp_dir().join(format!("ludium-mcp-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()));
+        let project = state
+            .storage
+            .create(CreateProjectRequest {
+                name: "History".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let asset = asset_service::create_asset(&state, project.id, "Anvil".into(), AssetType::Prop, AssetCategory::Props)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (n, source) in [(1, VersionSource::Generated), (2, VersionSource::Optimized)] {
+            let path = dir.join(format!("v{n}.glb"));
+            std::fs::write(&path, b"glTF").unwrap();
+            let v = asset_service::add_asset_version(&state, asset.id, source, path.to_string_lossy().into_owned(), "glb".into(), None)
+                .await
+                .unwrap();
+            ids.push(v.id);
+        }
+        let server = McpServer::new(state.clone());
+        let call = |name: &str, arguments: serde_json::Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+                .to_string()
+        };
+        let result = |raw: String| -> (bool, String) {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            (v["result"]["isError"] == true, v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+        };
+
+        let (err, text) = result(server.handle_message(&call("asset.history", json!({ "asset_id": asset.id.to_string() }))).await.unwrap());
+        assert!(!err, "{text}");
+        let history: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let versions = history["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[1]["current"], true);
+        assert_eq!(versions[0]["source"], "Generated");
+        assert!(history["spec_revisions"].as_array().unwrap().is_empty());
+
+        let (err, text) = result(
+            server
+                .handle_message(&call("asset.set_version", json!({ "asset_id": asset.id.to_string(), "version_id": ids[0].to_string() })))
+                .await
+                .unwrap(),
+        );
+        assert!(!err, "{text}");
+        let (_, text) = result(server.handle_message(&call("asset.history", json!({ "asset_id": asset.id.to_string() }))).await.unwrap());
+        let history: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(history["current_version_id"], ids[0].to_string());
+
+        let (err, _) = result(
+            server
+                .handle_message(&call("asset.set_version", json!({ "asset_id": asset.id.to_string(), "version_id": uuid::Uuid::new_v4().to_string() })))
+                .await
+                .unwrap(),
+        );
+        assert!(err);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -274,9 +274,8 @@ async fn drive_generation(
 
     // 4. Asset Doctor inspection (a failed inspection is recorded, not fatal)
     heartbeat(state, job_id, JobStatus::Validating, 0.9).await?;
-    let doctor_step = match doctor_service::inspect_asset(state, asset.id, Some(model_path.clone()))
-        .await
-    {
+    let inspection = doctor_service::inspect_asset(state, asset.id, Some(model_path.clone())).await;
+    let doctor_step = match &inspection {
         Ok(report) => format!("doctor.inspect: score {}", report.overall_score),
         Err(e) => {
             tracing::warn!("Asset Doctor inspection of {} failed: {e}", model_path.display());
@@ -286,6 +285,8 @@ async fn drive_generation(
 
     // 5. New version with provenance becomes the asset's current version
     let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset.id).await?;
+    let spec_version =
+        AssetSpecRepository::current_spec_version(state.storage.as_ref(), asset.id).await?;
     let mode = if reference_paths.len() > 1 {
         "multi_image_to_3d"
     } else {
@@ -302,7 +303,7 @@ async fn drive_generation(
             .as_ref()
             .map(|s| s.description.clone())
             .unwrap_or_else(|| asset.name.clone()),
-        asset_spec_version: if spec.is_some() { 1 } else { 0 },
+        asset_spec_version: spec_version,
         reference_images: reference_paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -332,6 +333,9 @@ async fn drive_generation(
         Some(provenance),
     )
     .await?;
+    if let Ok(mut report) = inspection {
+        doctor_service::store_health_report(state, &mut report, raw_version.id).await?;
+    }
 
     // 6. Automatic repair: the repaired mesh becomes the next (current) version, the raw
     //    TRELLIS output stays one version back. A failed or skipped repair is recorded, not fatal.
@@ -837,6 +841,11 @@ mod tests {
             let pipeline = &repaired.provenance.as_ref().unwrap().processing_pipeline;
             assert!(pipeline.last().unwrap().starts_with("doctor.repair"), "{pipeline:?}");
             assert_eq!(repaired.provenance.as_ref().unwrap().seed, Some(7));
+            // Both versions were inspected and the reports stored
+            assert_eq!(versions[0].health_score, Some(95));
+            assert_eq!(repaired.health_score, Some(95));
+            let latest = doctor_service::latest_health_report(&state, asset.id).await.unwrap().unwrap();
+            assert_eq!(latest.version_id, repaired.version.id);
         }
         let prov = v.provenance.as_ref().unwrap();
         assert_eq!(prov.seed, Some(7));
@@ -985,6 +994,31 @@ mod tests {
         assert_eq!(asset.status, AssetStatus::Review);
         // No new reference was created for this run
         assert_eq!(reference_service::list_references(&state, asset.id).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_provenance_records_spec_revision() {
+        let url = fake_trellis(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        let spec = crate::services::reference_service::tests_support_spec(asset.id);
+        AssetSpecRepository::save_spec(state.storage.as_ref(), &spec).await.unwrap();
+        AssetSpecRepository::save_spec(state.storage.as_ref(), &spec).await.unwrap();
+        let job = start_generation(
+            &state,
+            GenerateAssetRequest {
+                asset_id: asset.id,
+                images: vec![png()],
+                seed: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(wait_terminal(&state, job.id).await.status, JobStatus::Ready);
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        let prov = versions[0].provenance.as_ref().unwrap();
+        assert_eq!(prov.asset_spec_version, 2);
+        assert_eq!(prov.prompt, spec.description);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

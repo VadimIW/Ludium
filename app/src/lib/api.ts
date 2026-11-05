@@ -276,18 +276,44 @@ export interface LodGenerationResult {
   version_id?: string | null;
 }
 
+/** Mirrors ludium_core::domain::asset_version::Provenance */
+export interface Provenance {
+  generator: string;
+  model: string;
+  model_version: string;
+  seed?: number | null;
+  prompt: string;
+  asset_spec_version: number;
+  reference_images: string[];
+  generation_parameters: Record<string, unknown>;
+  processing_pipeline: string[];
+  created_at: string;
+}
+
 export interface AssetVersionWithProvenance {
   version_id: string;
   asset_id: string;
   version_number: number;
   file_path?: string;
-  vertex_count?: number;
-  triangle_count?: number;
+  vertex_count?: number | null;
+  triangle_count?: number | null;
   created_at: string;
-  prompt?: string;
-  seed?: number;
-  worker?: string;
+  prompt?: string | null;
+  seed?: number | null;
+  worker?: string | null;
+  /** Generated | Regenerated | Optimized | ManualFix */
   source?: string;
+  provenance?: Provenance | null;
+  /** Score of the version's latest Asset Doctor inspection */
+  health_score?: number | null;
+}
+
+/** A saved version of an asset's specification */
+export interface AssetSpecRevision {
+  asset_id: string;
+  version: number;
+  spec: AssetSpec;
+  created_at: string;
 }
 
 export interface DesignGap {
@@ -930,6 +956,11 @@ export const api = {
       return callIpc<AssetSpec | null>('get_asset_spec', { assetId }, () => null);
     },
 
+    /** Every saved version of the spec, oldest first */
+    listSpecRevisions: async (assetId: string): Promise<AssetSpecRevision[]> => {
+      return callIpc<AssetSpecRevision[]>('list_spec_revisions', { assetId }, () => []);
+    },
+
     setCurrentVersion: async (assetId: string, versionId: string): Promise<Asset> => {
       return callIpc<Asset>('set_current_asset_version', { assetId, versionId }, () => {
         const list = getStored<Asset[]>(STORAGE_KEYS.ASSETS, INITIAL_ASSETS);
@@ -1143,6 +1174,11 @@ export const api = {
   },
 
   doctor: {
+    /** Stored report of the asset's current version (null if never inspected) */
+    getLatestReport: async (assetId: string): Promise<AssetHealthReport | null> => {
+      return callIpc<AssetHealthReport | null>('get_asset_health', { assetId }, () => null);
+    },
+
     inspectAsset: async (assetId: string, filePath?: string): Promise<AssetHealthReport> => {
       return callIpc<AssetHealthReport>('inspect_asset', { assetId, filePath }, () => {
         return {

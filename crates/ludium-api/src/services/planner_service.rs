@@ -561,6 +561,14 @@ pub async fn generate_asset_spec(
 }
 
 /// The saved specification of an asset, if one was generated.
+/// Every saved version of an asset's spec, oldest first.
+pub async fn list_spec_revisions(
+    state: &AppState,
+    asset_id: Uuid,
+) -> Result<Vec<ludium_core::domain::asset_spec::AssetSpecRevision>> {
+    AssetSpecRepository::list_spec_revisions(&*state.storage, asset_id).await
+}
+
 pub async fn get_asset_spec(state: &AppState, asset_id: Uuid) -> Result<Option<AssetSpec>> {
     AssetSpecRepository::get_for_asset(&*state.storage, asset_id).await
 }

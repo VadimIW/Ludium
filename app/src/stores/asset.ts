@@ -30,11 +30,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       const assets = await api.assets.list(projectId);
-      set({
+      // Keep the selection (refreshed: status and current version change) across reloads
+      set((state) => ({
         assets,
-        selectedAsset: assets[0] || null,
+        selectedAsset:
+          assets.find((a) => a.id === state.selectedAsset?.id) || assets[0] || null,
         isLoading: false,
-      });
+      }));
     } catch (err: any) {
       set({ error: err.message || 'Failed to load assets', isLoading: false });
     }

@@ -155,6 +155,29 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "asset.history".into(),
+            description: "An asset's history: every version (source, file, provenance with processing pipeline, latest health score, LODs; which one is current), every saved revision of its specification, and the stored Asset Doctor report of the current version. Switch versions with asset.set_version.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.set_version".into(),
+            description: "Make a version the asset's current one (e.g. undo a repair or decimation by switching back to its parent). Export, inspection and processing use the current version.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." },
+                    "version_id": { "type": "string", "description": "UUID of the version (from asset.history)." }
+                },
+                "required": ["asset_id", "version_id"]
+            }),
+        },
+        ToolDefinition {
             name: "asset.generate_reference".into(),
             description: "Generate candidate reference images for an asset with the local image model, from a prompt compiled from the asset spec and Art Style Guide (one object, three-quarter view, plain background). Runs in the background: returns a job; poll jobs.get, then list the candidates with asset.list_references and approve one with asset.review_reference.".into(),
             input_schema: json!({
@@ -778,6 +801,70 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                     job.id,
                     serde_json::to_string_pretty(&job).unwrap_or_default()
                 )),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.history ---
+        "asset.history" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let asset = match asset_service::get_asset(state, asset_id).await {
+                Ok(Some(a)) => a,
+                Ok(None) => return ToolCallResult::error(format!("Asset {asset_id} not found")),
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            };
+            let history = async {
+                let mut versions = Vec::new();
+                for v in asset_service::list_asset_versions(state, asset_id).await? {
+                    let lods = doctor_service::list_version_lods(state, v.version_id).await?;
+                    versions.push(json!({
+                        "version_id": v.version_id,
+                        "version_number": v.version_number,
+                        "current": asset.current_version_id == Some(v.version_id),
+                        "source": v.source,
+                        "file_path": v.file_path,
+                        "created_at": v.created_at,
+                        "health_score": v.health_score,
+                        "provenance": v.provenance,
+                        "lods": lods,
+                    }));
+                }
+                let specs = planner_service::list_spec_revisions(state, asset_id).await?;
+                let health = doctor_service::latest_health_report(state, asset_id).await?;
+                Ok::<_, ludium_core::error::LudiumError>(json!({
+                    "asset_id": asset_id,
+                    "current_version_id": asset.current_version_id,
+                    "versions": versions,
+                    "spec_revisions": specs,
+                    "current_health": health,
+                }))
+            };
+            match history.await {
+                Ok(v) => ToolCallResult::text(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.set_version ---
+        "asset.set_version" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let version_id = match arguments
+                .get("version_id")
+                .and_then(|v| v.as_str())
+                .map(|s| Uuid::parse_str(s.trim()))
+            {
+                Some(Ok(id)) => id,
+                Some(Err(_)) => return ToolCallResult::error("Invalid version_id UUID"),
+                None => return ToolCallResult::error("Missing required argument 'version_id'"),
+            };
+            match asset_service::set_current_version(state, asset_id, version_id).await {
+                Ok(asset) => ToolCallResult::text(serde_json::to_string_pretty(&asset).unwrap_or_default()),
                 Err(e) => ToolCallResult::error(e.to_string()),
             }
         }

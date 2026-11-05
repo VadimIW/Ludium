@@ -1,10 +1,11 @@
 use crate::domain::{
     art_style::ArtStyleGuide,
     asset::Asset,
-    asset_spec::AssetSpec,
+    asset_spec::{AssetSpec, AssetSpecRevision},
     asset_version::{AssetLod, AssetVersion, Provenance},
     conversation::ConversationMessage,
     gdd::{DesignGap, GameDesignDocument},
+    health::AssetHealthReport,
     job::Job,
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
     reference::AssetReference,
@@ -51,8 +52,22 @@ pub trait JobRepository: Send + Sync {
 #[async_trait]
 pub trait AssetSpecRepository: Send + Sync {
     async fn get_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetSpec>>;
-    /// Inserts or replaces the single spec of `spec.asset_id`.
-    async fn save_spec(&self, spec: &AssetSpec) -> Result<()>;
+    /// Inserts or replaces the current spec of `spec.asset_id` and records it as a new
+    /// revision. Returns the revision number.
+    async fn save_spec(&self, spec: &AssetSpec) -> Result<u32>;
+    /// Revision number of the current spec (0 when the asset has none)
+    async fn current_spec_version(&self, asset_id: Uuid) -> Result<u32>;
+    /// Oldest first
+    async fn list_spec_revisions(&self, asset_id: Uuid) -> Result<Vec<AssetSpecRevision>>;
+}
+
+#[async_trait]
+pub trait HealthReportRepository: Send + Sync {
+    async fn save_health_report(&self, report: &AssetHealthReport) -> Result<()>;
+    /// Newest report of a version
+    async fn latest_health_report(&self, version_id: Uuid) -> Result<Option<AssetHealthReport>>;
+    /// Newest first
+    async fn list_health_reports(&self, asset_id: Uuid) -> Result<Vec<AssetHealthReport>>;
 }
 
 #[async_trait]

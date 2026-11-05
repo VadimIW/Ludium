@@ -98,6 +98,8 @@ pub fn run() {
             decimate_asset,
             generate_lods,
             list_version_lods,
+            get_asset_health,
+            list_spec_revisions,
             scan_project_assets,
             list_asset_versions,
             create_asset_variation,
