@@ -71,7 +71,7 @@
 - [x] **Epic 12: Official Microsoft TRELLIS Distribution & Subprocess Isolation** (reworked 2026-10-13)
   - GPU smoke test passed on the RTX 4080: TRELLIS sample `typical_misc_crate.png` -> 2.6 MB GLB (44k triangles, UVs, baked base-color texture) in 108 s, peak device VRAM 14.7 GB, VRAM fully released after the process exits
   - Models are moved to the GPU one phase at a time (image encoder -> structure sampler -> latent sampler -> mesh decoder -> gaussian decoder); loading all at once (`pipeline.cuda()`) ran out of memory in the mesh decoder
-  - Known gaps: generated GLBs carry no vertex normals; DINOv2 is fetched by TRELLIS via `torch.hub` from `facebookresearch/dinov2@main` (unpinned, cached in the models volume after first use)
+  - Known gap: DINOv2 is fetched by TRELLIS via `torch.hub` from `facebookresearch/dinov2@main` (unpinned, cached in the models volume after first use). (Missing vertex normals are now added by the automatic repair, see below.)
   - Source: official `microsoft/TRELLIS` pinned to commit `442aa1e1afb9014e80681d3bf604e8d728a86ee7` (build fails if the commit is missing; submodules checked out)
   - Weights: `microsoft/TRELLIS-image-large` pinned to Hugging Face revision `25e0d31ffbebe4b5a97464dd851910efc3002d96`, downloaded on first job into the `trellis-models` volume via `snapshot_download`
     - The previously recorded pins (`434d2bb…`, `493c040…`) did not exist upstream
@@ -82,7 +82,7 @@
   - VRAM figures come from `nvidia-smi`; `docker compose up` starts only TRELLIS (Stable Fast 3D is behind `--profile sf3d`)
   - Worker tests: `workers/trellis/tests` (12 tests, run in `python:3.11-slim` with stub workers, no GPU needed)
   - Network hardening: Service bound strictly to `127.0.0.1:8001:8001`
-  - Not yet: the Rust `gpu_scheduler` lock still only covers job submission (step 3)
+  - The VRAM lease covers the whole generation (see Generation Job Runner below)
 
 - [x] **Generation Job Runner** (2026-10-13): `crates/ludium-api/src/services/generation_service.rs`
   - One backend path for the desktop app (`generate_asset` command) and MCP agents (`asset.generate`, `jobs.cancel`): job -> wait for GPU -> unload LLM + admission control -> TRELLIS (single or multi-image) -> download into `<data_dir>/projects/<project>/generated/<asset>/vN_<job>.glb` -> Asset Doctor -> new current version with provenance (model, pinned revision, seed, reference images, pipeline) -> asset `Review`
@@ -103,6 +103,22 @@
   - UI: Asset Studio "Plan from GDD" review modal and spec panel; Game Design critique on demand; Settings fixed (VRAM field was saved as the reserve), thinking + context size options
   - Real-LLM check: `cargo test -p ludium-api --test llm_e2e -- --ignored --nocapture` (qwen3.5:9b: chat 8 s, plan 7 s, spec 2 s, critique 7-11 s)
 
+- [x] **Reference images** (2026-11-05): `workers/image_gen` (SDXL base by default, port 8003, same isolated-process model as TRELLIS; a branch revision is resolved to its exact commit on first download and recorded), `reference_service.rs` (`GenerateReference` job through the GPU lease with its own `image_vram_mb` budget; candidates from the spec + Art Style Guide prompt; approve / reject / delete / upload), `asset.generate` uses approved references when no image is passed. MCP: `asset.generate_reference`, `asset.list_references`, `asset.review_reference`. UI: Reference panel in Asset Studio, image worker in Settings, health check step 9.
+- [x] **Processing steps are versions** (2026-11-05): repair / decimate write to `processed/<asset>` and become new current versions with inherited provenance (`asset_service::record_processing_step`); LODs stored per version (`asset_lods`, ratios from the `lod_ratios` setting); generation repairs the TRELLIS output automatically (`auto_repair` setting, on by default). Version history with "Make current" in the UI, `asset.history` / `asset.set_version` in MCP.
+- [x] **Spec revisions and stored health reports** (2026-11-05): `asset_spec_revisions`, real `asset_spec_version` in provenance; inspections of a version are stored (`health_reports`) and shown on selection.
+- [x] **Assistant tool calling and project memory** (2026-11-05): Ollama and OpenAI-compatible tool calls; `assistant_tools.rs` (list/create assets, write specs, start reference / 3D generation, inspect, jobs, record decisions), up to 5 tool rounds per turn, tools run between LLM rounds (no GPU-lease deadlock). `project_decisions` and `tool_executions` tables; decisions are part of every prompt. MCP `memory.record_decision` / `memory.list_decisions`. UI: tool runs in the chat, Decisions panel, real design gaps, `assistant_tools` toggle.
+- [x] **Asset Doctor** (2026-11-05): `analyze.py` measures holes (boundary loops), non-manifold edges, true duplicates vs seam splits, degenerate / loose geometry, self-intersections, normals (missing, inconsistent winding, inverted), transforms and pivot, UV islands / overlap / out-of-range / texel density, textures and PBR maps. `doctor_checks.rs` turns them into six checks (geometry, normals, transform, UV, materials, polycount against the spec) and a weighted score; unmeasured checks are `NotChecked`. `repair.py` also applies transforms, centers the pivot at the bottom, removes loose parts, unwraps missing UVs and rebuilds shading while keeping the file's hard edges. Verified with Blender 4.0.2 (`workers/blender/tests/make_fixtures.py`).
+- [x] **MCP Streamable HTTP** (2026-11-05): `ludium-mcp --http [127.0.0.1:8765]`, POST `/mcp`, loopback only, Origin check, protocol version negotiation.
+- [x] **UI polish** (2026-11-05): "Ask AI" panel on every page (shares the conversation and tools), stored LODs selectable in the viewer, statuses aligned with the backend (Home counters counted statuses the backend never sends), invented figures removed (health score 92, AI memory 184k, model labels, design gaps).
+
+## Still open
+- Variations of an existing asset (`create_asset_variation` returns an error), remesh / retopology, baking, texture resize.
+- Rigging and animation data model (PRD §26-27); model benchmarks (PRD §20, LLM requirements §49).
+- Project Memory beyond decisions and tool runs: scenes, scripts, code retrieval and dependency graph (LLM requirements §23-25, §44); hardware detection and Lite / Quality profiles.
+- Export of LODs and an Approved check before export; engine metadata files are minimal.
+- DINOv2 revision used by TRELLIS is not pinned.
+
 ## Verification
-- Workspace cargo test: `cargo test --workspace` -> **46 passed tests, 0 failures** across all crates (`ludium-api`: 38, `ludium-mcp`: 5, `ludium_app_lib`: 2, `ludium-core`: 1)
+- Workspace cargo test: `cargo test --workspace` -> **103 passed, 0 failures** (`ludium-api`: 84, `ludium-mcp`: 12, `ludium_app_lib`: 4, `ludium-core`: 3); ignored: two hardware end-to-end tests (TRELLIS, LLM) and two real-Blender tests (`cargo test -p ludium-api real_blender -- --ignored`: 2 passed with Blender 4.0.2)
+- Python worker tests (`just test-workers`): TRELLIS 12 passed, image worker 14 passed
 - Frontend build: `npm run build` -> **Clean TypeScript & Vite compilation (0 errors)**

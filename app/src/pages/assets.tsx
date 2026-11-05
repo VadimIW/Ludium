@@ -147,8 +147,8 @@ export function Assets() {
     { id: "spec_ready", label: "Spec Ready", statuses: ["SpecReady"], targetStatus: "SpecReady" as const, color: "border-stone" },
     { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
     { id: "generating", label: "Generating", statuses: ["Generating"], targetStatus: "Generating" as const, color: "border-gold" },
-    { id: "processing", label: "Processing", statuses: ["Processing", "Generated", "MeshGenerated", "Inspecting"], targetStatus: "Processing" as const, color: "border-bronze" },
-    { id: "review", label: "In Review", statuses: ["Review", "ReadyForReview"], targetStatus: "Review" as const, color: "border-crimson" },
+    { id: "processing", label: "Processing", statuses: ["Processing", "Generated"], targetStatus: "Processing" as const, color: "border-bronze" },
+    { id: "review", label: "In Review", statuses: ["Review"], targetStatus: "Review" as const, color: "border-crimson" },
     { id: "approved", label: "Approved", statuses: ["Approved"], targetStatus: "Approved" as const, color: "border-laurel" },
     { id: "exported", label: "Exported", statuses: ["Exported"], targetStatus: "Exported" as const, color: "border-gold/80" },
   ];
@@ -492,6 +492,28 @@ export function Assets() {
         if (!cancelled) setSpecVersion(revs.length ? revs[revs.length - 1].version : 0);
       })
       .catch(() => {});
+    // LODs stored for the current version
+    setLodResult(null);
+    setSelectedLodLevel(0);
+    const versionId = activePreviewAsset.current_version_id;
+    if (versionId) {
+      api.doctor
+        .listLods(versionId)
+        .then((lods) => {
+          if (cancelled || lods.length === 0) return;
+          setLodResult({
+            asset_id: activePreviewAsset.id,
+            version_id: versionId,
+            lods: lods.map((l) => ({
+              level: l.level,
+              target_ratio: l.ratio,
+              actual_faces: l.face_count,
+              file_path: l.file_path,
+            })),
+          });
+        })
+        .catch(() => {});
+    }
     // The last inspection of the current version, without running a new one
     api.doctor
       .getLatestReport(activePreviewAsset.id)
@@ -530,12 +552,12 @@ export function Assets() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 border-r border-bronze/20">
         <header className="p-8 pb-4 border-b border-bronze/20 bg-obsidian-lighter">
-          <div className="flex justify-between items-start mb-6">
+          <div className="flex flex-wrap justify-between items-start gap-4 mb-6">
             <div>
               <h1 className="text-3xl font-display font-bold text-gold tracking-wider">ASSET STUDIO</h1>
               <p className="text-sm text-marble-dim mt-1">Build Legendary Worlds</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <Button
                 variant="secondary"
                 onClick={handleScanProjectAssets}
@@ -557,7 +579,9 @@ export function Assets() {
             </div>
           </div>
           
-          <Tabs tabs={categories} activeTab={activeCategory} onTabChange={setActiveCategory} />
+          <div className="overflow-x-auto">
+            <Tabs tabs={categories} activeTab={activeCategory} onTabChange={setActiveCategory} className="min-w-max" />
+          </div>
 
           {scanMessage && (
             <div className="mt-3 p-2.5 rounded bg-obsidian border border-gold/40 text-xs text-gold flex items-center justify-between font-mono">
@@ -569,8 +593,8 @@ export function Assets() {
           )}
         </header>
 
-        <div className="p-6 border-b border-bronze/10 bg-obsidian-light/30 flex items-center justify-between">
-          <div className="flex gap-3 flex-1">
+        <div className="p-6 border-b border-bronze/10 bg-obsidian-light/30 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-3 flex-1">
             <div className="relative w-64">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-marble-dim" />
               <Input
@@ -1032,12 +1056,12 @@ export function Assets() {
                   className="w-full border-bronze/40 text-marble hover:text-gold"
                 >
                   <Layers className={`h-3.5 w-3.5 mr-1.5 ${isGeneratingLods ? 'animate-spin' : ''}`} />
-                  {isGeneratingLods ? 'Generating LODs...' : 'Generate LOD Chain (0..3)'}
+                  {isGeneratingLods ? 'Generating LODs...' : lodResult ? 'Regenerate LODs' : 'Generate LODs'}
                 </Button>
 
                 {lodResult && (
                   <div className="space-y-1.5 pt-1">
-                    <span className="text-[10px] text-marble-dim uppercase font-semibold">Switch LOD Preview:</span>
+                    <span className="text-[10px] text-marble-dim uppercase font-semibold">Preview LOD in the viewer:</span>
                     <div className="grid grid-cols-4 gap-1.5">
                       {lodResult.lods.map((lod) => (
                         <button
