@@ -1,19 +1,78 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Eye, RotateCw, Grid as GridIcon, Box, RefreshCw } from 'lucide-react';
 
 interface ModelViewer3DProps {
-  modelUrl?: string | null;
+  /** Raw GLB bytes of the model to show */
+  modelData?: ArrayBuffer | null;
   assetName?: string;
   className?: string;
   /** Shown when there is no model to display */
   emptyMessage?: string;
 }
 
+// Free GPU geometry, material, and texture resources
+function disposeMaterial(mat: THREE.Material) {
+  for (const key of Object.keys(mat)) {
+    const val = (mat as unknown as Record<string, unknown>)[key];
+    if (val && typeof val === 'object' && 'isTexture' in val && typeof (val as THREE.Texture).dispose === 'function') {
+      (val as THREE.Texture).dispose();
+    }
+  }
+  mat.dispose();
+}
+
+function disposeObject(obj: THREE.Object3D) {
+  obj.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      const mesh = child as THREE.Mesh;
+      mesh.geometry?.dispose();
+      if (Array.isArray(mesh.material)) {
+        mesh.material.forEach(disposeMaterial);
+      } else if (mesh.material) {
+        disposeMaterial(mesh.material);
+      }
+    }
+  });
+}
+
+/** Switches wireframe on the model's own materials in place (no clones to leak). */
+function setWireframe(object: THREE.Object3D, enabled: boolean) {
+  object.traverse((child) => {
+    if (!(child as THREE.Mesh).isMesh) return;
+    const mesh = child as THREE.Mesh;
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const m of materials) {
+      if (m && 'wireframe' in m) (m as THREE.MeshStandardMaterial).wireframe = enabled;
+    }
+  });
+}
+
+function countStats(object: THREE.Object3D) {
+  let verts = 0;
+  let tris = 0;
+  object.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      const geom = (child as THREE.Mesh).geometry;
+      if (geom) {
+        if (geom.index) {
+          tris += geom.index.count / 3;
+        } else if (geom.attributes.position) {
+          tris += geom.attributes.position.count / 3;
+        }
+        if (geom.attributes.position) {
+          verts += geom.attributes.position.count;
+        }
+      }
+    }
+  });
+  return { vertices: Math.round(verts), triangles: Math.round(tris) };
+}
+
 export function ModelViewer3D({
-  modelUrl,
+  modelData,
   assetName = '3D Asset',
   className = 'w-full h-full min-h-[260px]',
   emptyMessage = 'No 3D model yet',
@@ -26,8 +85,11 @@ export function ModelViewer3D({
   const currentModelRef = useRef<THREE.Object3D | null>(null);
   const gridHelperRef = useRef<THREE.GridHelper | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
+  // The scene is only re-rendered when something changed (see the render loop)
+  const needsRenderRef = useRef(true);
 
-  const [wireframe, setWireframe] = useState(false);
+  const [wireframe, setWireframeState] = useState(false);
+  const wireframeRef = useRef(wireframe);
   const [autoRotate, setAutoRotate] = useState(true);
   const [showGrid, setShowGrid] = useState(true);
   const [stats, setStats] = useState<{ vertices: number; triangles: number }>({
@@ -37,37 +99,17 @@ export function ModelViewer3D({
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-
-  // Toggle wireframe on all meshes in current model
-  const applyWireframe = useCallback(
-    (enabled: boolean) => {
-      if (!currentModelRef.current) return;
-      currentModelRef.current.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const mesh = child as THREE.Mesh;
-          if (Array.isArray(mesh.material)) {
-            mesh.material = mesh.material.map((m) => {
-              const clone = m.clone();
-              if ('wireframe' in clone) {
-                (clone as { wireframe: boolean }).wireframe = enabled;
-              }
-              return clone;
-            });
-          } else if (mesh.material && 'wireframe' in mesh.material) {
-            const clone = mesh.material.clone();
-            (clone as { wireframe: boolean }).wireframe = enabled;
-            mesh.material = clone;
-          }
-        }
-      });
-    },
-    []
-  );
+  const requestRender = () => {
+    needsRenderRef.current = true;
+  };
 
   const handleToggleWireframe = () => {
     const next = !wireframe;
-    setWireframe(next);
-    applyWireframe(next);
+    wireframeRef.current = next;
+    setWireframeState(next);
+    if (currentModelRef.current) setWireframe(currentModelRef.current, next);
+    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
+    requestRender();
   };
 
   const handleResetCamera = () => {
@@ -75,8 +117,8 @@ export function ModelViewer3D({
     cameraRef.current.position.set(2.5, 2, 3);
     controlsRef.current.target.set(0, 0.8, 0);
     controlsRef.current.update();
+    requestRender();
   };
-
 
   // Scene initialization
   useEffect(() => {
@@ -102,6 +144,10 @@ export function ModelViewer3D({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Lights and model never move relative to each other (only the camera orbits), so the
+    // shadow map is re-rendered only when the model changes, not on every frame
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
 
@@ -143,26 +189,27 @@ export function ModelViewer3D({
     gridHelperRef.current = grid;
     if (showGrid) scene.add(grid);
 
-    // Animation Loop
+    // Render loop: controls.update() reports camera movement (user input, damping,
+    // auto-rotate); an idle viewer issues no draw calls, leaving the GPU to TRELLIS/LLM work
     const animate = () => {
       animFrameIdRef.current = requestAnimationFrame(animate);
-      if (controlsRef.current) {
-        controlsRef.current.update();
-      }
-      if (rendererRef.current && sceneRef.current && cameraRef.current) {
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
+      const moved = controls.update();
+      if (moved || needsRenderRef.current) {
+        needsRenderRef.current = false;
+        renderer.render(scene, camera);
       }
     };
     animate();
 
     // Resize Observer
     const handleResize = () => {
-      if (!container || !rendererRef.current || !cameraRef.current) return;
       const w = container.clientWidth;
       const h = container.clientHeight;
-      cameraRef.current.aspect = w / h;
-      cameraRef.current.updateProjectionMatrix();
-      rendererRef.current.setSize(w, h);
+      if (!w || !h) return;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      needsRenderRef.current = true;
     };
 
     const resizeObserver = new ResizeObserver(handleResize);
@@ -178,7 +225,9 @@ export function ModelViewer3D({
         container.removeChild(renderer.domElement);
       }
       scene.clear();
+      currentModelRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Update autoRotate
@@ -196,58 +245,8 @@ export function ModelViewer3D({
     } else {
       sceneRef.current.remove(gridHelperRef.current);
     }
+    requestRender();
   }, [showGrid]);
-
-  // Calculate mesh statistics
-  const countStats = (object: THREE.Object3D) => {
-    let verts = 0;
-    let tris = 0;
-    object.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        const geom = mesh.geometry;
-        if (geom) {
-          if (geom.index) {
-            tris += geom.index.count / 3;
-          } else if (geom.attributes.position) {
-            tris += geom.attributes.position.count / 3;
-          }
-          if (geom.attributes.position) {
-            verts += geom.attributes.position.count;
-          }
-        }
-      }
-    });
-    setStats({
-      vertices: Math.round(verts),
-      triangles: Math.round(tris),
-    });
-  };
-
-  // Free GPU geometry, material, and texture resources
-  const disposeMaterial = (mat: THREE.Material) => {
-    for (const key of Object.keys(mat)) {
-      const val = (mat as unknown as Record<string, unknown>)[key];
-      if (val && typeof val === 'object' && 'isTexture' in val && typeof (val as THREE.Texture).dispose === 'function') {
-        (val as THREE.Texture).dispose();
-      }
-    }
-    mat.dispose();
-  };
-
-  const disposeObject = (obj: THREE.Object3D) => {
-    obj.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        mesh.geometry?.dispose();
-        if (Array.isArray(mesh.material)) {
-          mesh.material.forEach(disposeMaterial);
-        } else if (mesh.material) {
-          disposeMaterial(mesh.material);
-        }
-      }
-    });
-  };
 
   // Center and normalize model in scene
   const fitModelToView = (model: THREE.Object3D) => {
@@ -272,10 +271,11 @@ export function ModelViewer3D({
     }
   };
 
-  // Load Model effect
+  // Load the model whenever (and only when) its bytes change
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
+    let cancelled = false;
 
     // Remove and dispose existing model
     if (currentModelRef.current) {
@@ -285,15 +285,21 @@ export function ModelViewer3D({
     }
 
     setLoadError(null);
+    requestRender();
 
-    if (modelUrl && modelUrl.trim().length > 0) {
+    if (modelData && modelData.byteLength > 0) {
       setIsLoading(true);
-      const loader = new GLTFLoader();
-      loader.load(
-        modelUrl,
+      new GLTFLoader().parse(
+        modelData,
+        '',
         (gltf) => {
-          setIsLoading(false);
           const model = gltf.scene;
+          // A newer model (or unmount) superseded this parse while it was running
+          if (cancelled) {
+            disposeObject(model);
+            return;
+          }
+          setIsLoading(false);
           model.traverse((child) => {
             if ((child as THREE.Mesh).isMesh) {
               child.castShadow = true;
@@ -303,11 +309,13 @@ export function ModelViewer3D({
           scene.add(model);
           currentModelRef.current = model;
           fitModelToView(model);
-          countStats(model);
-          applyWireframe(wireframe);
+          setStats(countStats(model));
+          if (wireframeRef.current) setWireframe(model, true);
+          if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
+          requestRender();
         },
-        undefined,
         (err) => {
+          if (cancelled) return;
           console.error('GLTF load failed:', err);
           setIsLoading(false);
           setStats({ vertices: 0, triangles: 0 });
@@ -315,11 +323,17 @@ export function ModelViewer3D({
         }
       );
     } else {
+      setIsLoading(false);
       setStats({ vertices: 0, triangles: 0 });
     }
-  }, [modelUrl, applyWireframe, wireframe]);
 
-  const hasModel = Boolean(modelUrl && modelUrl.trim().length > 0);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelData]);
+
+  const hasModel = Boolean(modelData && modelData.byteLength > 0);
 
   return (
     <div className={`relative group overflow-hidden select-none bg-obsidian ${className}`}>

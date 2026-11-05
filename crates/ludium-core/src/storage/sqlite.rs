@@ -50,12 +50,18 @@ impl SqliteStorage {
             // The desktop app and the MCP server open the same file concurrently:
             // WAL lets readers run during writes, and the busy timeout makes writers wait
             // instead of failing with "database is locked".
+            // synchronous=NORMAL is the recommended pairing for WAL: commits no longer fsync
+            // (only checkpoints do), which makes every write several times cheaper while the
+            // database stays consistent after an application crash.
             let options = sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(path)
                 .create_if_missing(true)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
                 .busy_timeout(std::time::Duration::from_secs(10))
-                .pragma("foreign_keys", "ON");
+                .pragma("foreign_keys", "ON")
+                // Keeps query-planner statistics fresh for the new composite indexes
+                .optimize_on_close(true, 400);
             SqlitePoolOptions::new()
                 .max_connections(5)
                 .connect_with(options)
@@ -691,6 +697,25 @@ fn parse_asset_spec(row: &sqlx::sqlite::SqliteRow) -> Result<AssetSpec> {
     })
 }
 
+fn parse_conversation_message(
+    r: &sqlx::sqlite::SqliteRow,
+    project_id: Uuid,
+) -> Result<ConversationMessage> {
+    let id_str: String = r.try_get("id")?;
+    let role_str: String = r.try_get("role").unwrap_or_else(|_| "User".into());
+    let metadata_str: Option<String> = r.try_get("metadata").unwrap_or(None);
+
+    Ok(ConversationMessage {
+        id: Uuid::parse_str(&id_str)
+            .map_err(|_| LudiumError::Parse("Invalid message UUID".into()))?,
+        project_id,
+        role: MessageRole::from_str(&role_str).unwrap_or(MessageRole::User),
+        content: r.try_get("content").unwrap_or_default(),
+        metadata: metadata_str.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: r.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+    })
+}
+
 #[async_trait]
 impl ConversationRepository for SqliteStorage {
     async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<ConversationMessage>> {
@@ -699,30 +724,10 @@ impl ConversationRepository for SqliteStorage {
         )
         .bind(project_id.to_string())
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| LudiumError::Database(e.to_string()))?;
-
-        let mut msgs = Vec::new();
-        for r in rows {
-            let id_str: String = r
-                .try_get("id")
-                .map_err(|e| LudiumError::Database(e.to_string()))?;
-            let role_str: String = r.try_get("role").unwrap_or_else(|_| "User".into());
-
-            let metadata_str: Option<String> = r.try_get("metadata").unwrap_or(None);
-            let metadata = metadata_str.and_then(|s| serde_json::from_str(&s).ok());
-
-            msgs.push(ConversationMessage {
-                id: Uuid::parse_str(&id_str)
-                    .map_err(|_| LudiumError::Parse("Invalid message UUID".into()))?,
-                project_id,
-                role: MessageRole::from_str(&role_str).unwrap_or(MessageRole::User),
-                content: r.try_get("content").unwrap_or_default(),
-                metadata,
-                created_at: r.try_get("created_at").unwrap_or_else(|_| Utc::now()),
-            });
-        }
-        Ok(msgs)
+        .await?;
+        rows.iter()
+            .map(|r| parse_conversation_message(r, project_id))
+            .collect()
     }
 
     async fn list_recent(&self, project_id: Uuid, limit: u64) -> Result<Vec<ConversationMessage>> {
@@ -732,30 +737,10 @@ impl ConversationRepository for SqliteStorage {
         .bind(project_id.to_string())
         .bind(limit as i64)
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| LudiumError::Database(e.to_string()))?;
-
-        let mut msgs = Vec::new();
-        for r in rows {
-            let id_str: String = r
-                .try_get("id")
-                .map_err(|e| LudiumError::Database(e.to_string()))?;
-            let role_str: String = r.try_get("role").unwrap_or_else(|_| "User".into());
-
-            let metadata_str: Option<String> = r.try_get("metadata").unwrap_or(None);
-            let metadata = metadata_str.and_then(|s| serde_json::from_str(&s).ok());
-
-            msgs.push(ConversationMessage {
-                id: Uuid::parse_str(&id_str)
-                    .map_err(|_| LudiumError::Parse("Invalid message UUID".into()))?,
-                project_id,
-                role: MessageRole::from_str(&role_str).unwrap_or(MessageRole::User),
-                content: r.try_get("content").unwrap_or_default(),
-                metadata,
-                created_at: r.try_get("created_at").unwrap_or_else(|_| Utc::now()),
-            });
-        }
-        Ok(msgs)
+        .await?;
+        rows.iter()
+            .map(|r| parse_conversation_message(r, project_id))
+            .collect()
     }
 
     async fn add_message(&self, message: &ConversationMessage) -> Result<()> {
@@ -1037,6 +1022,20 @@ impl ProvenanceRepository for SqliteStorage {
         }
     }
 
+    async fn list_for_asset(&self, asset_id: Uuid) -> Result<HashMap<Uuid, Provenance>> {
+        let rows = sqlx::query(
+            "SELECT p.* FROM provenance p
+             JOIN asset_versions v ON v.id = p.version_id
+             WHERE v.asset_id = ?",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| parse_provenance(r).map(|p| (p.version_id, p)))
+            .collect()
+    }
+
     async fn save(&self, prov: &Provenance) -> Result<()> {
         let ref_imgs_json =
             serde_json::to_string(&prov.reference_images).unwrap_or_else(|_| "[]".into());
@@ -1096,9 +1095,11 @@ impl DesignGapRepository for SqliteStorage {
     }
 
     async fn save_gaps(&self, gdd_id: Uuid, gaps: &[DesignGap]) -> Result<()> {
+        // One transaction: the replacement is atomic and costs a single commit
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM design_gaps WHERE gdd_id = ?")
             .bind(gdd_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| LudiumError::Database(e.to_string()))?;
 
@@ -1113,10 +1114,11 @@ impl DesignGapRepository for SqliteStorage {
             .bind(gap.severity.to_string())
             .bind(&gap.category)
             .bind(&gap.suggested_fix)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| LudiumError::Database(e.to_string()))?;
         }
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -1151,6 +1153,24 @@ impl SettingsRepository for SqliteStorage {
         .await
         .map_err(|e| LudiumError::Database(e.to_string()))?;
 
+        Ok(())
+    }
+
+    async fn set_settings(&self, entries: &HashMap<String, String>) -> Result<()> {
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        for (key, value) in entries {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1450,6 +1470,19 @@ mod tests {
         assert_eq!(fetched_prov.generator, "trellis");
         assert_eq!(fetched_prov.seed, Some(42));
 
+        // Batched lookup: every version's provenance of the asset in one query
+        let by_version = ProvenanceRepository::list_for_asset(&storage, asset_id)
+            .await
+            .expect("list provenance for asset");
+        assert_eq!(by_version.len(), 1);
+        assert_eq!(by_version[&version_id].id, prov.id);
+        assert!(
+            ProvenanceRepository::list_for_asset(&storage, Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
         // Test DesignGap Repository
         let gdd = GddRepository::get_for_project(&storage, project.id)
             .await
@@ -1489,6 +1522,20 @@ mod tests {
             .await
             .expect("get all settings");
         assert_eq!(all_settings.get("blender_path").map(|s| s.as_str()), Some("C:\\Blender\\blender.exe"));
+
+        // Batch write: inserts new keys and overwrites existing ones
+        let batch: HashMap<String, String> = [
+            ("blender_path".to_string(), "/usr/bin/blender".to_string()),
+            ("llm_model".to_string(), "qwen3.5:9b".to_string()),
+        ]
+        .into();
+        SettingsRepository::set_settings(&storage, &batch)
+            .await
+            .expect("save settings batch");
+        let all_settings = SettingsRepository::get_all_settings(&storage).await.unwrap();
+        assert_eq!(all_settings.len(), 2);
+        assert_eq!(all_settings["blender_path"], "/usr/bin/blender");
+        assert_eq!(all_settings["llm_model"], "qwen3.5:9b");
     }
 }
 

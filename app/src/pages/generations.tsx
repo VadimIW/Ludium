@@ -19,7 +19,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { ModelViewer3D } from '@/components/ModelViewer3D';
+import { LazyModelViewer3D } from '@/components/LazyModelViewer3D';
 import {
   api,
   TERMINAL_JOB_STATUSES,
@@ -50,7 +50,7 @@ export default function Generations() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [genMessage, setGenMessage] = useState<string | null>(null);
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null);
-  const [previewModelUrl, setPreviewModelUrl] = useState<string | null>(null);
+  const [previewModel, setPreviewModel] = useState<ArrayBuffer | null>(null);
 
   // Image-to-3D state
   const [uploadedImageBase64, setUploadedImageBase64] = useState<string | null>(null);
@@ -82,6 +82,7 @@ export default function Generations() {
   useEffect(() => {
     if (!currentProject || !anyJobActive) return;
     const timer = setInterval(() => {
+      if (document.hidden) return; // minimized / hidden window: refresh once visible again
       loadJobs(currentProject.id);
       loadAssets(currentProject.id);
       checkWorkers();
@@ -94,14 +95,14 @@ export default function Generations() {
     if (previewAssetId) {
       api.assets
         .getModelData({ assetId: previewAssetId })
-        .then((url) => {
-          if (!cancelled) setPreviewModelUrl(url || null);
+        .then((data) => {
+          if (!cancelled) setPreviewModel(data);
         })
         .catch(() => {
-          if (!cancelled) setPreviewModelUrl(null);
+          if (!cancelled) setPreviewModel(null);
         });
     } else {
-      setPreviewModelUrl(null);
+      setPreviewModel(null);
     }
     return () => {
       cancelled = true;
@@ -504,8 +505,8 @@ export default function Generations() {
             </Button>
           </div>
           <div className="w-full h-80 rounded-lg overflow-hidden border border-bronze/20 bg-obsidian">
-            <ModelViewer3D
-              modelUrl={previewModelUrl}
+            <LazyModelViewer3D
+              modelData={previewModel}
               assetName={assetNames.get(previewAssetId)}
               className="w-full h-full"
             />
