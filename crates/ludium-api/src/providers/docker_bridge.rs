@@ -67,15 +67,7 @@ pub struct DockerBridge {
 
 impl DockerBridge {
     pub fn new(config: DockerBridgeConfig) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .build()
-            .unwrap_or_else(|_| {
-                Client::builder()
-                    .timeout(Duration::from_secs(300))
-                    .build()
-                    .unwrap_or_default()
-            });
+        let client = super::shared_http_client(Duration::from_secs(config.timeout_secs));
         Self { config, client }
     }
 

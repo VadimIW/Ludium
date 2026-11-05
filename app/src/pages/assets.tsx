@@ -33,7 +33,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useAssetStore } from "@/stores/asset";
 import { useProjectStore } from "@/stores/project";
 import { useGenerationStore } from "@/stores/generation";
-import { ModelViewer3D } from "@/components/ModelViewer3D";
+import { LazyModelViewer3D } from "@/components/LazyModelViewer3D";
 import {
   api,
   type AssetHealthReport,
@@ -64,8 +64,8 @@ export function Assets() {
   const [viewMode, setViewMode] = useState<"grid" | "kanban">("grid");
   const [draggedAssetId, setDraggedAssetId] = useState<string | null>(null);
 
-  // Model Viewer 3D base64/data URL
-  const [activeModelUrl, setActiveModelUrl] = useState<string | null>(null);
+  // Raw model bytes (GLB) shown in the 3D viewer
+  const [activeModel, setActiveModel] = useState<ArrayBuffer | null>(null);
 
   // Asset Scanner
   const [isScanning, setIsScanning] = useState(false);
@@ -229,13 +229,13 @@ export function Assets() {
     if (activePreviewAsset?.id) {
       api.assets.getModelData({ assetId: activePreviewAsset.id })
         .then((data) => {
-          if (!cancelled) setActiveModelUrl(data || null);
+          if (!cancelled) setActiveModel(data);
         })
         .catch(() => {
-          if (!cancelled) setActiveModelUrl(null);
+          if (!cancelled) setActiveModel(null);
         });
     } else {
-      setActiveModelUrl(null);
+      setActiveModel(null);
     }
     return () => { cancelled = true; };
   }, [activePreviewAsset?.id]);
@@ -305,7 +305,7 @@ export function Assets() {
       const res = await api.doctor.decimateAsset(activePreviewAsset.id, decimateRatio);
       setDecimateResult(res);
       const data = await api.assets.getModelData({ assetId: activePreviewAsset.id });
-      if (data) setActiveModelUrl(data);
+      if (data) setActiveModel(data);
       await loadAssetVersions(activePreviewAsset.id);
     } catch (err: any) {
       alert(`Decimation failed: ${err.message || err}`);
@@ -388,6 +388,7 @@ export function Assets() {
   useEffect(() => {
     if (!currentProject || !anyJobActive) return;
     const timer = setInterval(() => {
+      if (document.hidden) return; // minimized / hidden window: refresh once visible again
       loadJobs(currentProject.id);
       loadAssets(currentProject.id);
     }, 3000);
@@ -402,8 +403,8 @@ export function Assets() {
     if (activeAssetJob.status === "Ready") {
       api.assets
         .getModelData({ assetId: activePreviewAsset.id })
-        .then((data) => setActiveModelUrl(data || null))
-        .catch(() => setActiveModelUrl(null));
+        .then((data) => setActiveModel(data))
+        .catch(() => setActiveModel(null));
       loadAssetVersions(activePreviewAsset.id);
       handleInspect(activePreviewAsset.id);
     } else if (activeAssetJob.status === "Failed") {
@@ -754,8 +755,8 @@ export function Assets() {
       {/* Asset Preview Sidebar */}
       <div className="w-[360px] flex flex-col bg-obsidian-lighter shrink-0 overflow-y-auto">
         <div className="aspect-square bg-obsidian border-b border-bronze/20 flex items-center justify-center relative overflow-hidden">
-          <ModelViewer3D
-            modelUrl={activeModelUrl}
+          <LazyModelViewer3D
+            modelData={activeModel}
             assetName={activePreviewAsset?.name}
             className="w-full h-full"
             emptyMessage={
@@ -1094,7 +1095,7 @@ export function Assets() {
                             setSelectedLodLevel(lod.level);
                             if (lod.file_path) {
                               api.assets.getModelData({ filePath: lod.file_path }).then((data) => {
-                                if (data) setActiveModelUrl(data);
+                                if (data) setActiveModel(data);
                               }).catch(console.warn);
                             }
                           }}

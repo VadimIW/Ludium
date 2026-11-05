@@ -20,12 +20,17 @@ pub struct ProjectSnapshot {
 }
 
 pub async fn load_snapshot(state: &AppState, project_id: Uuid) -> Result<ProjectSnapshot> {
-    let project = ProjectRepository::get(state.storage.as_ref(), project_id)
-        .await?
-        .ok_or_else(|| LudiumError::NotFound(format!("Project {project_id} not found")))?;
-    let gdd = GddRepository::get_for_project(state.storage.as_ref(), project_id).await?;
+    // Independent reads: run them concurrently on the connection pool
+    let storage = state.storage.as_ref();
+    let (project, gdd, assets) = tokio::try_join!(
+        ProjectRepository::get(storage, project_id),
+        GddRepository::get_for_project(storage, project_id),
+        AssetRepository::list_for_project(storage, project_id),
+    )?;
+    let project =
+        project.ok_or_else(|| LudiumError::NotFound(format!("Project {project_id} not found")))?;
+    // May create the project's empty guide, so it runs once the project is known to exist
     let style = style_service::get_style(state, project_id).await?;
-    let assets = AssetRepository::list_for_project(state.storage.as_ref(), project_id).await?;
     Ok(ProjectSnapshot {
         project,
         gdd,
