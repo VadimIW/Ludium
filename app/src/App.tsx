@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Sidebar } from './components/layout/sidebar';
 import { Topbar } from './components/layout/topbar';
+import { Footer } from './components/layout/footer';
 import { Outlet } from 'react-router-dom';
 import { useProjectStore } from './stores/project';
 
@@ -11,14 +12,17 @@ export default function App() {
     loadProjects();
   }, [loadProjects]);
   return (
-    <div className="flex h-screen w-full bg-obsidian text-marble overflow-hidden">
-      <Sidebar />
-      <div className="flex-1 flex flex-col min-w-0">
-        <Topbar />
-        <main className="flex-1 overflow-hidden flex flex-col">
-          <Outlet />
-        </main>
+    <div className="flex h-screen w-full flex-col overflow-hidden text-marble">
+      <div className="flex min-h-0 flex-1">
+        <Sidebar />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <Topbar />
+          <main className="flex flex-1 flex-col overflow-hidden">
+            <Outlet />
+          </main>
+        </div>
       </div>
+      <Footer />
     </div>
   );
 }
