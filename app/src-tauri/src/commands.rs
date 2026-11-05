@@ -53,9 +53,10 @@ fn sanitize_filename(filename: Option<String>) -> String {
 
     filename
         .and_then(|f| {
-            let p = std::path::Path::new(&f);
-            p.file_name()
-                .and_then(|os| os.to_str())
+            // Last component of a Windows or POSIX path, whatever OS this runs on
+            f.rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
         })
         .filter(|s| {
