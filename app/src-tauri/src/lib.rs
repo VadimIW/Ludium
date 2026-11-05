@@ -97,6 +97,7 @@ pub fn run() {
             export_asset,
             decimate_asset,
             generate_lods,
+            list_version_lods,
             scan_project_assets,
             list_asset_versions,
             create_asset_variation,

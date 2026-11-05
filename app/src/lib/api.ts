@@ -246,6 +246,20 @@ export interface DecimateResult {
   decimated_faces: number;
   reduction_ratio: number;
   output_path: string;
+  /** New current version holding the decimated mesh */
+  version_id?: string | null;
+}
+
+/** A stored level of detail of an asset version (level 0 = full mesh) */
+export interface AssetLod {
+  id: string;
+  version_id: string;
+  level: number;
+  file_path: string;
+  ratio: number;
+  face_count: number;
+  vertex_count: number;
+  created_at: string;
 }
 
 export interface LodInfo {
@@ -258,6 +272,8 @@ export interface LodInfo {
 export interface LodGenerationResult {
   asset_id: string;
   lods: LodInfo[];
+  /** Version the LODs were generated from and stored for */
+  version_id?: string | null;
 }
 
 export interface AssetVersionWithProvenance {
@@ -1176,6 +1192,11 @@ export const api = {
           output_path: `assets/${assetId}_decimated.glb`,
         })
       );
+    },
+
+    /** LODs stored for an asset version */
+    listLods: async (versionId: string): Promise<AssetLod[]> => {
+      return callIpc<AssetLod[]>('list_version_lods', { versionId }, () => []);
     },
 
     generateLods: async (

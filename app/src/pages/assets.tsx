@@ -128,6 +128,10 @@ export function Assets() {
     try {
       const rep = await api.doctor.repairAsset(assetId);
       setHealthReport(rep);
+      // The repaired mesh is a new current version
+      const data = await api.assets.getModelData({ assetId });
+      setActiveModelUrl(data || null);
+      setVersions(await api.assets.listVersions(assetId));
     } catch (e) {
       console.warn("Repair warning:", e);
     } finally {
@@ -320,6 +324,7 @@ export function Assets() {
     try {
       const res = await api.doctor.generateLods(activePreviewAsset.id);
       setLodResult(res);
+      setSelectedLodLevel(0);
     } catch (err: any) {
       alert(`LOD generation failed: ${err.message || err}`);
     } finally {

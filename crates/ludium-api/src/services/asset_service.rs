@@ -204,6 +204,65 @@ pub async fn add_asset_version(
     Ok(version)
 }
 
+/// Records `output` (made from `parent` by a processing step such as repair or decimation) as
+/// the asset's new current version, so every step can be inspected and undone (PRD §22, §28).
+///
+/// The new version inherits the parent's provenance (generator, model, seed, prompt, references)
+/// with `step` appended to its processing pipeline; `details` and the parent id are kept under
+/// `generation_parameters.processing_steps`.
+pub async fn record_processing_step(
+    state: &AppState,
+    parent: &AssetVersion,
+    output: &Path,
+    step: String,
+    details: serde_json::Value,
+) -> Result<AssetVersion> {
+    let mut prov = ProvenanceRepository::get_for_version(state.storage.as_ref(), parent.id)
+        .await?
+        .unwrap_or_else(|| Provenance {
+            id: Uuid::nil(),
+            version_id: Uuid::nil(),
+            generator: "external".into(),
+            model: String::new(),
+            model_version: String::new(),
+            seed: None,
+            prompt: String::new(),
+            asset_spec_version: 0,
+            reference_images: vec![],
+            generation_parameters: serde_json::json!({}),
+            processing_pipeline: vec![],
+            created_at: Utc::now(),
+        });
+    prov.processing_pipeline.push(step.clone());
+    if !prov.generation_parameters.is_object() {
+        prov.generation_parameters = serde_json::json!({});
+    }
+    let entry = serde_json::json!({
+        "step": step,
+        "parent_version_id": parent.id.to_string(),
+        "parent_version_number": parent.version_number,
+        "details": details,
+    });
+    match prov.generation_parameters.get_mut("processing_steps") {
+        Some(serde_json::Value::Array(steps)) => steps.push(entry),
+        _ => prov.generation_parameters["processing_steps"] = serde_json::json!([entry]),
+    }
+    let format = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_else(|| parent.file_format.clone());
+    add_asset_version(
+        state,
+        parent.asset_id,
+        VersionSource::Optimized,
+        output.to_string_lossy().into_owned(),
+        format,
+        Some(prov),
+    )
+    .await
+}
+
 /// Makes an earlier (or later) version the asset's current one, e.g. to restore a previous model.
 pub async fn set_current_version(state: &AppState, asset_id: Uuid, version_id: Uuid) -> Result<Asset> {
     let mut asset = AssetRepository::get(state.storage.as_ref(), asset_id)
