@@ -887,6 +887,30 @@ pub async fn generate_lods(
         .map_err(|e| e.to_string())
 }
 
+/// The stored Asset Doctor report of the asset's current version (None if never inspected).
+#[tauri::command]
+pub async fn get_asset_health(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<Option<AssetHealthReport>, String> {
+    let id = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    doctor_service::latest_health_report(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Every saved version of an asset's specification, oldest first.
+#[tauri::command]
+pub async fn list_spec_revisions(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<Vec<ludium_core::domain::asset_spec::AssetSpecRevision>, String> {
+    let id = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    planner_service::list_spec_revisions(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// LODs stored for an asset version (empty until generate_lods ran for it).
 #[tauri::command]
 pub async fn list_version_lods(

@@ -2,12 +2,13 @@ use crate::domain::{
     art_style::ArtStyleGuide,
     asset::{Asset, AssetCategory, AssetSource, AssetStatus, AssetType},
     asset_spec::{
-        AssetSpec, DimensionsSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec,
-        VisualSpec,
+        AssetSpec, AssetSpecRevision, DimensionsSpec, GenerationMode, GeometrySpec,
+        GeometryTarget, TextureSpec, VisualSpec,
     },
     asset_version::{AssetLod, AssetVersion, Provenance, VersionSource},
     conversation::{ConversationMessage, MessageRole},
     gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
+    health::{AssetHealthReport, HealthCheck, HealthStatus},
     job::{Job, JobStatus, JobType},
     project::{CreateProjectRequest, GameEngine, Project, ProjectStage, UpdateProjectRequest},
     reference::{AssetReference, ReferenceSource, ReferenceStatus},
@@ -16,7 +17,8 @@ use crate::error::{LudiumError, Result};
 use crate::storage::repository::{
     ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
     ConversationRepository,
-    DesignGapRepository, GddRepository, JobRepository, LodRepository, ProjectRepository,
+    DesignGapRepository, GddRepository, HealthReportRepository, JobRepository, LodRepository,
+    ProjectRepository,
     ProvenanceRepository, ReferenceRepository, SettingsRepository,
 };
 use async_trait::async_trait;
@@ -595,9 +597,34 @@ impl AssetSpecRepository for SqliteStorage {
         row.map(|r| parse_asset_spec(&r)).transpose()
     }
 
-    async fn save_spec(&self, spec: &AssetSpec) -> Result<()> {
+    async fn save_spec(&self, spec: &AssetSpec) -> Result<u32> {
         let to_json =
             |v: serde_json::Result<String>| v.map_err(|e| LudiumError::Parse(e.to_string()));
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(db)?;
+
+        let previous = sqlx::query("SELECT * FROM asset_specs WHERE asset_id = ?")
+            .bind(spec.asset_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .map(|r| parse_asset_spec(&r))
+            .transpose()?;
+        let mut latest: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) FROM asset_spec_revisions WHERE asset_id = ?",
+        )
+        .bind(spec.asset_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        // A spec saved before revisions existed becomes revision 1
+        if latest == 0
+            && let Some(prev) = previous
+        {
+            insert_spec_revision(&mut tx, &prev, 1).await?;
+            latest = 1;
+        }
+
         let dims = spec.dimensions.as_ref();
         sqlx::query(
             "INSERT INTO asset_specs (id, asset_id, description, visual_style, visual_references,
@@ -632,10 +659,153 @@ impl AssetSpecRepository for SqliteStorage {
         .bind(to_json(serde_json::to_string(&spec.engine_targets))?)
         .bind(spec.preferred_generation_mode.to_string())
         .bind(to_json(serde_json::to_string(&spec.reference_image_ids))?)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+
+        let version = (latest + 1) as u32;
+        insert_spec_revision(&mut tx, spec, version).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(version)
+    }
+
+    async fn current_spec_version(&self, asset_id: Uuid) -> Result<u32> {
+        let latest: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) FROM asset_spec_revisions WHERE asset_id = ?",
+        )
+        .bind(asset_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        if latest > 0 {
+            return Ok(latest as u32);
+        }
+        // A spec from before revisions existed counts as revision 1
+        Ok(u32::from(AssetSpecRepository::get_for_asset(self, asset_id).await?.is_some()))
+    }
+
+    async fn list_spec_revisions(&self, asset_id: Uuid) -> Result<Vec<AssetSpecRevision>> {
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let rows = sqlx::query(
+            "SELECT * FROM asset_spec_revisions WHERE asset_id = ? ORDER BY version ASC",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let version: i64 = row.try_get("version").map_err(db)?;
+                let json: String = row.try_get("spec_json").map_err(db)?;
+                Ok(AssetSpecRevision {
+                    asset_id,
+                    version: version as u32,
+                    spec: serde_json::from_str(&json)
+                        .map_err(|e| LudiumError::Parse(format!("Invalid stored spec: {e}")))?,
+                    created_at: row.try_get("created_at").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+}
+
+async fn insert_spec_revision(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    spec: &AssetSpec,
+    version: u32,
+) -> Result<()> {
+    let json = serde_json::to_string(spec).map_err(|e| LudiumError::Parse(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO asset_spec_revisions (id, asset_id, version, spec_json, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(spec.asset_id.to_string())
+    .bind(version as i64)
+    .bind(json)
+    .bind(Utc::now())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| LudiumError::Database(e.to_string()))?;
+    Ok(())
+}
+
+fn parse_health_report(row: &sqlx::sqlite::SqliteRow) -> Result<AssetHealthReport> {
+    let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+    let uuid = |field: &str| -> Result<Uuid> {
+        let v: String = row.try_get(field).map_err(db)?;
+        Uuid::parse_str(&v).map_err(|_| LudiumError::Parse(format!("Invalid {field}: {v}")))
+    };
+    let check = |name: &str| -> Result<HealthCheck> {
+        let status: String = row.try_get(format!("{name}_status").as_str()).map_err(db)?;
+        Ok(HealthCheck {
+            status: HealthStatus::from_str(&status)
+                .map_err(|_| LudiumError::Parse(format!("Invalid health status: {status}")))?,
+            details: row.try_get(format!("{name}_details").as_str()).map_err(db)?,
+        })
+    };
+    let score: i64 = row.try_get("overall_score").map_err(db)?;
+    Ok(AssetHealthReport {
+        id: uuid("id")?,
+        asset_id: uuid("asset_id")?,
+        version_id: uuid("version_id")?,
+        overall_score: score as u32,
+        geometry: check("geometry")?,
+        normals: check("normals")?,
+        uv: check("uv")?,
+        materials: check("materials")?,
+        created_at: row.try_get("created_at").map_err(db)?,
+    })
+}
+
+#[async_trait]
+impl HealthReportRepository for SqliteStorage {
+    async fn save_health_report(&self, r: &AssetHealthReport) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO health_reports (id, asset_id, version_id, overall_score,
+                geometry_status, geometry_details, normals_status, normals_details,
+                uv_status, uv_details, materials_status, materials_details, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(r.id.to_string())
+        .bind(r.asset_id.to_string())
+        .bind(r.version_id.to_string())
+        .bind(r.overall_score as i64)
+        .bind(r.geometry.status.to_string())
+        .bind(&r.geometry.details)
+        .bind(r.normals.status.to_string())
+        .bind(&r.normals.details)
+        .bind(r.uv.status.to_string())
+        .bind(&r.uv.details)
+        .bind(r.materials.status.to_string())
+        .bind(&r.materials.details)
+        .bind(r.created_at)
         .execute(&self.pool)
         .await
         .map_err(|e| LudiumError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    async fn latest_health_report(&self, version_id: Uuid) -> Result<Option<AssetHealthReport>> {
+        let row = sqlx::query(
+            "SELECT * FROM health_reports WHERE version_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(version_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        row.as_ref().map(parse_health_report).transpose()
+    }
+
+    async fn list_health_reports(&self, asset_id: Uuid) -> Result<Vec<AssetHealthReport>> {
+        let rows = sqlx::query(
+            "SELECT * FROM health_reports WHERE asset_id = ? ORDER BY created_at DESC, rowid DESC",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        rows.iter().map(parse_health_report).collect()
     }
 }
 
@@ -1502,9 +1672,15 @@ mod tests {
             preferred_generation_mode: GenerationMode::ImageTo3D,
             reference_image_ids: vec![],
         };
-        AssetSpecRepository::save_spec(&storage, &spec).await.expect("save spec");
+        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset_id).await.unwrap(), 0);
+        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.expect("save spec"), 1);
         spec.description = "Wooden barrel, iron bands".into();
-        AssetSpecRepository::save_spec(&storage, &spec).await.expect("upsert spec");
+        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.expect("upsert spec"), 2);
+        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset_id).await.unwrap(), 2);
+        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset_id).await.unwrap();
+        assert_eq!(revisions.iter().map(|r| r.version).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(revisions[0].spec.description, "Wooden barrel");
+        assert_eq!(revisions[1].spec.description, "Wooden barrel, iron bands");
         let loaded = AssetSpecRepository::get_for_asset(&storage, asset_id)
             .await
             .unwrap()
@@ -1705,6 +1881,94 @@ mod tests {
         // Deleting the asset removes its references
         AssetRepository::delete(&storage, asset.id).await.unwrap();
         assert!(storage.get_reference(reference.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_legacy_spec_becomes_revision_one_and_health_reports() {
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let project = storage
+            .create(CreateProjectRequest {
+                name: "Legacy".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let asset = Asset {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            name: "Lantern".into(),
+            asset_type: AssetType::Prop,
+            category: AssetCategory::Props,
+            status: AssetStatus::SpecReady,
+            source: AssetSource::AiPlanned,
+            reusable: false,
+            style: String::new(),
+            current_version_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        AssetRepository::save(&storage, &asset).await.unwrap();
+
+        // A spec written before revisions existed (directly into asset_specs)
+        sqlx::query(
+            "INSERT INTO asset_specs (id, asset_id, description, visual_style, visual_references,
+                geometry_target, geometry_manifold_preferred, textures_resolution, textures_pbr,
+                engine_targets, preferred_generation_mode, reference_image_ids)
+             VALUES (?, ?, 'old lantern', '', '[]', 'GameReady', 1, 1024, 1, '[]', 'ImageTo3D', '[]')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(asset.id.to_string())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset.id).await.unwrap(), 1);
+        let mut spec = AssetSpecRepository::get_for_asset(&storage, asset.id).await.unwrap().unwrap();
+        spec.description = "new lantern".into();
+        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.unwrap(), 2);
+        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset.id).await.unwrap();
+        assert_eq!(revisions[0].spec.description, "old lantern");
+        assert_eq!(revisions[1].spec.description, "new lantern");
+
+        // Health reports per version
+        let version = AssetVersion {
+            id: Uuid::new_v4(),
+            asset_id: asset.id,
+            version_number: 1,
+            source: VersionSource::Generated,
+            file_path: "/tmp/x.glb".into(),
+            file_format: "glb".into(),
+            created_at: now,
+        };
+        AssetVersionRepository::create_version(&storage, &version).await.unwrap();
+        let check = |status, details: &str| HealthCheck { status, details: details.into() };
+        let mut report = AssetHealthReport {
+            id: Uuid::new_v4(),
+            asset_id: asset.id,
+            version_id: version.id,
+            overall_score: 60,
+            geometry: check(HealthStatus::Warning, "holes"),
+            normals: check(HealthStatus::Fail, "missing"),
+            uv: check(HealthStatus::Ok, "uv ok"),
+            materials: check(HealthStatus::Ok, "1 material"),
+            created_at: now,
+        };
+        storage.save_health_report(&report).await.unwrap();
+        report.id = Uuid::new_v4();
+        report.overall_score = 92;
+        report.normals = check(HealthStatus::Fixed, "recalculated");
+        report.created_at = now + chrono::Duration::seconds(1);
+        storage.save_health_report(&report).await.unwrap();
+
+        let latest = storage.latest_health_report(version.id).await.unwrap().unwrap();
+        assert_eq!(latest.overall_score, 92);
+        assert_eq!(latest.normals.status, HealthStatus::Fixed);
+        let all = storage.list_health_reports(asset.id).await.unwrap();
+        assert_eq!(all.iter().map(|r| r.overall_score).collect::<Vec<_>>(), vec![92, 60]);
     }
 }
 

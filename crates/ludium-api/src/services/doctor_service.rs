@@ -10,8 +10,8 @@ use ludium_core::{
     },
     error::{LudiumError, Result},
     storage::repository::{
-        AssetRepository, AssetVersionRepository, LodRepository, ProjectRepository,
-        SettingsRepository,
+        AssetRepository, AssetVersionRepository, HealthReportRepository, LodRepository,
+        ProjectRepository, SettingsRepository,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -827,14 +827,51 @@ fn report_from_blender_analysis(asset_id: Uuid, parsed: &BlenderAnalysisJson) ->
 }
 
 /// Inspect asset mesh with Blender, or by parsing GLB/OBJ directly when Blender is not installed
+/// Inspects the asset's current version (or `file_path`). Reports on an asset version are
+/// stored with it (`report.version_id`); for other files `version_id` is nil.
 pub async fn inspect_asset(
     state: &AppState,
     asset_id: Uuid,
     file_path: Option<PathBuf>,
 ) -> Result<AssetHealthReport> {
-    let target_path = resolve_asset_path(state, asset_id, file_path).await;
-    require_model_file(asset_id, &target_path)?;
+    let source = resolve_model_source(state, asset_id, file_path).await?;
+    let mut report = analyze_model(state, asset_id, &source.path).await?;
+    report.version_id = source.version.as_ref().map(|v| v.id).unwrap_or_else(Uuid::nil);
+    if source.version.is_some() {
+        HealthReportRepository::save_health_report(state.storage.as_ref(), &report).await?;
+    }
+    Ok(report)
+}
 
+/// The stored report of the asset's current version, if it was ever inspected.
+pub async fn latest_health_report(
+    state: &AppState,
+    asset_id: Uuid,
+) -> Result<Option<AssetHealthReport>> {
+    let Some(version_id) = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .and_then(|a| a.current_version_id)
+    else {
+        return Ok(None);
+    };
+    HealthReportRepository::latest_health_report(state.storage.as_ref(), version_id).await
+}
+
+/// Stores `report` as the inspection of `version_id`.
+pub async fn store_health_report(
+    state: &AppState,
+    report: &mut AssetHealthReport,
+    version_id: Uuid,
+) -> Result<()> {
+    report.version_id = version_id;
+    HealthReportRepository::save_health_report(state.storage.as_ref(), report).await
+}
+
+async fn analyze_model(
+    state: &AppState,
+    asset_id: Uuid,
+    target_path: &Path,
+) -> Result<AssetHealthReport> {
     if let Some(blender_bin) = find_blender_binary_with_state(state).await {
         let value = run_blender_script(
             &blender_bin,
@@ -848,10 +885,9 @@ pub async fn inspect_asset(
         return Ok(report_from_blender_analysis(asset_id, &parsed));
     }
 
-    let (mut report, _) = analyze_fallback(&target_path)?;
+    let (mut report, _) = analyze_fallback(target_path)?;
     report.asset_id = asset_id;
     report.id = Uuid::new_v4();
-    report.version_id = Uuid::new_v4();
     report.created_at = Utc::now();
     Ok(report)
 }
@@ -1013,6 +1049,7 @@ pub async fn repair_asset(
             serde_json::to_value(stats).unwrap_or_default(),
         )
         .await?;
+        // Stored after the notes below are added
         report.version_id = version.id;
     } else {
         report.geometry.details = format!("Repaired copy: {}. {}", output.display(), report.geometry.details);
@@ -1028,6 +1065,9 @@ pub async fn repair_asset(
             status: HealthStatus::Fixed,
             details: format!("Recalculated {} face normals outward.", stats.normals_recalculated),
         };
+    }
+    if source.version.is_some() {
+        HealthReportRepository::save_health_report(state.storage.as_ref(), &report).await?;
     }
     Ok(report)
 }
@@ -1934,6 +1974,17 @@ f -3 -2 -1
         assert_eq!(step["details"]["doubles_removed"], 4);
         assert_eq!(prov.generation_parameters["mode"], "image_to_3d");
         assert_eq!(report.normals.status, HealthStatus::Fixed);
+        // The report is stored with the new version and is what the asset shows now
+        let stored = latest_health_report(&state, asset.id).await.unwrap().unwrap();
+        assert_eq!((stored.id, stored.version_id), (report.id, v2.version.id));
+        assert_eq!(stored.normals.status, HealthStatus::Fixed);
+
+        // Inspecting an outside file stores nothing and reports a nil version
+        let outside = dir.join("loose.glb");
+        std::fs::write(&outside, b"glTF-loose").unwrap();
+        let loose = inspect_asset(&state, asset.id, Some(outside)).await.unwrap();
+        assert!(loose.version_id.is_nil());
+        assert_eq!(latest_health_report(&state, asset.id).await.unwrap().unwrap().id, report.id);
 
         // Decimate the repaired version: a third version whose pipeline has both steps
         let dec = decimate_asset(&state, asset.id, Some(0.5), None, None).await.unwrap();

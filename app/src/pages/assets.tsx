@@ -104,6 +104,8 @@ export function Assets() {
 
   // Asset specification (source of truth for generation)
   const [spec, setSpec] = useState<AssetSpec | null>(null);
+  const [specVersion, setSpecVersion] = useState(0);
+  const [switchingVersionId, setSwitchingVersionId] = useState<string | null>(null);
   const [isWritingSpec, setIsWritingSpec] = useState(false);
   const [specError, setSpecError] = useState<string | null>(null);
 
@@ -468,7 +470,9 @@ export function Assets() {
 
   useEffect(() => {
     setSpec(null);
+    setSpecVersion(0);
     setSpecError(null);
+    setHealthReport(null);
     if (!activePreviewAsset?.id) return;
     let cancelled = false;
     api.assets
@@ -477,10 +481,23 @@ export function Assets() {
         if (!cancelled) setSpec(s);
       })
       .catch(() => {});
+    api.assets
+      .listSpecRevisions(activePreviewAsset.id)
+      .then((revs) => {
+        if (!cancelled) setSpecVersion(revs.length ? revs[revs.length - 1].version : 0);
+      })
+      .catch(() => {});
+    // The last inspection of the current version, without running a new one
+    api.doctor
+      .getLatestReport(activePreviewAsset.id)
+      .then((r) => {
+        if (!cancelled && r) setHealthReport(r);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [activePreviewAsset?.id]);
+  }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id]);
 
   const handleWriteSpec = async () => {
     if (!activePreviewAsset || !currentProject) return;
@@ -494,6 +511,7 @@ export function Assets() {
         category: activePreviewAsset.category,
       });
       setSpec(written);
+      setSpecVersion((v) => v + 1);
       await loadAssets(currentProject.id);
     } catch (err: any) {
       setSpecError(err.message || String(err));
@@ -809,7 +827,9 @@ export function Assets() {
             <div className="space-y-4">
               <div className="p-3 bg-obsidian border border-bronze/30 rounded space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-marble-dim uppercase">Specification</span>
+                  <span className="text-xs font-semibold text-marble-dim uppercase">
+                    Specification{specVersion > 0 && <span className="ml-1.5 font-mono normal-case text-stone">rev {specVersion}</span>}
+                  </span>
                   <button
                     type="button"
                     onClick={handleWriteSpec}
@@ -1122,31 +1142,71 @@ export function Assets() {
                     No prior versions tracked yet.
                   </div>
                 ) : (
-                  versions.map((ver) => (
-                    <div
-                      key={ver.version_id}
-                      className="p-3 rounded bg-obsidian border border-bronze/20 space-y-1.5 text-xs font-mono"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-gold">v{ver.version_number}</span>
-                        <span className="text-[10px] text-stone">
-                          {ver.worker ? ver.worker.toUpperCase() : 'TRELLIS'}
-                        </span>
+                  [...versions].reverse().map((ver) => {
+                    const isCurrent = activePreviewAsset?.current_version_id === ver.version_id;
+                    const steps = ver.provenance?.processing_pipeline ?? [];
+                    return (
+                      <div
+                        key={ver.version_id}
+                        className={`p-3 rounded bg-obsidian border space-y-1.5 text-xs font-mono ${
+                          isCurrent ? "border-gold/60" : "border-bronze/20"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2">
+                            <span className="font-bold text-gold">v{ver.version_number}</span>
+                            <span className="text-[10px] text-marble-dim">{ver.source}</span>
+                            {isCurrent && (
+                              <span className="text-[10px] px-1.5 rounded border border-gold/50 text-gold">current</span>
+                            )}
+                          </span>
+                          {ver.health_score != null && (
+                            <span
+                              title="Asset Doctor score"
+                              className={`text-[10px] ${ver.health_score >= 80 ? "text-laurel" : ver.health_score >= 50 ? "text-gold" : "text-crimson"}`}
+                            >
+                              health {ver.health_score}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-stone">
+                          {ver.provenance?.model || (ver.worker ? ver.worker.toUpperCase() : "external file")}
+                          {ver.seed != null && ` · seed ${ver.seed}`}
+                          {ver.provenance && ver.provenance.asset_spec_version > 0 && ` · spec rev ${ver.provenance.asset_spec_version}`}
+                        </div>
+                        {steps.length > 0 && (
+                          <ol className="text-[10px] text-marble-dim list-decimal list-inside space-y-0.5">
+                            {steps.map((step, i) => (
+                              <li key={i} className="truncate" title={step}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                        {!isCurrent && (
+                          <button
+                            type="button"
+                            disabled={switchingVersionId !== null}
+                            onClick={async () => {
+                              if (!activePreviewAsset || !currentProject) return;
+                              setSwitchingVersionId(ver.version_id);
+                              try {
+                                await api.assets.setCurrentVersion(activePreviewAsset.id, ver.version_id);
+                                await loadAssets(currentProject.id);
+                                const data = await api.assets.getModelData({ assetId: activePreviewAsset.id });
+                                setActiveModelUrl(data || null);
+                              } catch (err: any) {
+                                setFeedbackMessage(`Could not switch version: ${err.message || err}`);
+                              } finally {
+                                setSwitchingVersionId(null);
+                              }
+                            }}
+                            className="text-[11px] text-gold hover:underline disabled:opacity-50"
+                          >
+                            {switchingVersionId === ver.version_id ? "Switching…" : "Make current"}
+                          </button>
+                        )}
                       </div>
-                      <div className="flex justify-between text-[11px] text-marble-dim">
-                        <span>Faces: {ver.triangle_count ?? 10240}</span>
-                        <span>Verts: {ver.vertex_count ?? 5120}</span>
-                      </div>
-                      {ver.prompt && (
-                        <p className="text-[11px] text-marble italic line-clamp-2">
-                          "{ver.prompt}"
-                        </p>
-                      )}
-                      {ver.seed !== undefined && (
-                        <div className="text-[10px] text-stone">Seed: {ver.seed}</div>
-                      )}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

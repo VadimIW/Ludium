@@ -123,7 +123,7 @@ Auto-generates a complete `AssetSpec` (polycount target, bounding box dimensions
   - `project_id` *(string, required)*: Project UUID.
   - `title` *(string, required)*: Asset concept name.
   - `category` *(string, optional)*: Asset category.
-  - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification and a `Planned` asset moves to `SpecReady`.
+  - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification (a new revision; earlier ones stay in `asset.history`) and a `Planned` asset moves to `SpecReady`. Generated versions record the spec revision they were made from.
 
 #### `asset.generate_reference`
 Generates candidate reference images for an asset with the local image model (Stable Diffusion XL by default). The prompt is compiled from the asset spec and the Art Style Guide: one object, three-quarter view, plain background, with the guide's "avoid" list as negative prompt. Returns a job; the candidates appear as `Candidate` references when it is `Ready`.
@@ -151,10 +151,18 @@ Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRE
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
-Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unwrapping, PBR materials) and returns a health score (0-100).
+Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unwrapping, PBR materials) and returns a health score (0-100). Reports on the current version are stored with it (see `asset.history`).
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
+
+#### `asset.history`
+An asset's history: every version (source, file, provenance with its processing pipeline, latest health score, LODs, which one is `current`), every saved revision of its specification, and the stored Asset Doctor report of the current version.
+- **Arguments**: `asset_id` *(string, required)*.
+
+#### `asset.set_version`
+Makes a version the asset's current one, e.g. to undo a repair or decimation by switching back to its parent. Export, inspection and processing always use the current version.
+- **Arguments**: `asset_id`, `version_id` *(strings, required)*.
 
 #### `asset.optimize`
 Repairs the asset's current version (merge duplicate vertices, dissolve degenerate faces, recalculate normals). The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.

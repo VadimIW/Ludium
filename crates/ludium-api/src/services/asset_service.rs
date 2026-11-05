@@ -8,7 +8,8 @@ use ludium_core::{
     },
     error::{LudiumError, Result},
     storage::repository::{
-        AssetRepository, AssetVersionRepository, ProjectRepository, ProvenanceRepository,
+        AssetRepository, AssetVersionRepository, HealthReportRepository, ProjectRepository,
+        ProvenanceRepository,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,9 @@ pub struct AssetVersionWithProvenance {
     pub vertex_count: Option<u64>,
     pub version: AssetVersion,
     pub provenance: Option<Provenance>,
+    /// Score of the version's latest Asset Doctor inspection
+    #[serde(default)]
+    pub health_score: Option<u32>,
 }
 
 pub async fn list_asset_versions(
@@ -141,6 +145,10 @@ pub async fn list_asset_versions(
     let mut result = Vec::new();
     for v in versions {
         let prov = ProvenanceRepository::get_for_version(state.storage.as_ref(), v.id).await?;
+        let health_score =
+            HealthReportRepository::latest_health_report(state.storage.as_ref(), v.id)
+                .await?
+                .map(|r| r.overall_score);
         let worker = prov.as_ref().map(|p| p.generator.clone());
         let prompt = prov.as_ref().map(|p| p.prompt.clone());
         let seed = prov.as_ref().and_then(|p| p.seed);
@@ -159,6 +167,7 @@ pub async fn list_asset_versions(
             vertex_count: None,
             version: v,
             provenance: prov,
+            health_score,
         });
     }
     Ok(result)

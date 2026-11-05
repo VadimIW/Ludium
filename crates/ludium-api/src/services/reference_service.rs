@@ -65,13 +65,25 @@ pub async fn reference_prompts(state: &AppState, asset: &Asset) -> Result<Refere
     })
 }
 
+/// A minimal spec for tests of other modules.
+#[cfg(test)]
+pub(crate) fn tests_support_spec(asset_id: Uuid) -> AssetSpec {
+    let mut spec = spec_from_name_parts(asset_id, "A sturdy oak barrel with iron bands", "");
+    spec.id = Uuid::new_v4();
+    spec
+}
+
 fn spec_from_name(asset: &Asset) -> AssetSpec {
+    spec_from_name_parts(asset.id, &asset.name, &asset.style)
+}
+
+fn spec_from_name_parts(asset_id: Uuid, description: &str, style: &str) -> AssetSpec {
     AssetSpec {
         id: Uuid::nil(),
-        asset_id: asset.id,
-        description: asset.name.clone(),
+        asset_id,
+        description: description.to_string(),
         visual: VisualSpec {
-            style: asset.style.clone(),
+            style: style.to_string(),
             references: vec![],
         },
         geometry: GeometrySpec {
