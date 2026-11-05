@@ -4,6 +4,8 @@ use ludium_mcp::server::McpServer;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8765";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Write all logs to stderr so stdout remains exclusively JSON-RPC 2.0
@@ -78,6 +80,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!("[ludium-mcp] Data directory: {:?}", data_dir);
     let state = AppState::new(Arc::new(storage)).with_data_dir(data_dir);
     let server = McpServer::new(state);
+
+    // `--http [ADDR]` (or LUDIUM_MCP_HTTP=ADDR) serves Streamable HTTP; stdio otherwise
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let http_addr = match args.iter().position(|a| a == "--http") {
+        Some(i) => Some(
+            args.get(i + 1)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_HTTP_ADDR.to_string()),
+        ),
+        None => std::env::var("LUDIUM_MCP_HTTP").ok().filter(|a| !a.is_empty()),
+    };
+    if let Some(addr) = http_addr {
+        let addr: std::net::SocketAddr = addr
+            .parse()
+            .map_err(|e| format!("Invalid --http address '{addr}': {e}"))?;
+        eprintln!("[ludium-mcp] Server ready on http://{addr}{}", ludium_mcp::http::MCP_PATH);
+        return ludium_mcp::http::serve(Arc::new(server), addr).await;
+    }
 
     eprintln!("[ludium-mcp] Server ready. Listening for JSON-RPC 2.0 messages on stdio...");
     server.run_stdio().await?;

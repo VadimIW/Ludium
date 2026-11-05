@@ -7,7 +7,7 @@ description: AI Game Studio Agent Skill for Ludium. Exposes game design document
 
 This skill equips AI agents (such as Codex, Claude Code, Antigravity, and custom LLM copilots) to collaborate directly with game developers using **Ludium Studio**.
 
-Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or HTTP/SSE), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
+Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or Streamable HTTP), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
 
 ---
 
@@ -27,8 +27,16 @@ In your client configuration (e.g. `claude_desktop_config.json` or MCP agent con
 }
 ```
 
-### HTTP / SSE Transport
-For remote orchestration, Ludium exposes JSON-RPC 2.0 endpoints over HTTP with Server-Sent Events (SSE) for real-time progress notifications.
+### Streamable HTTP
+For clients that connect by URL, run the server with `--http` (or set `LUDIUM_MCP_HTTP`):
+```bash
+cargo run -p ludium-mcp -- --http 127.0.0.1:8765
+```
+and point the client at `http://127.0.0.1:8765/mcp`:
+```json
+{ "mcpServers": { "ludium": { "type": "http", "url": "http://127.0.0.1:8765/mcp" } } }
+```
+JSON-RPC messages (and batches) are POSTed to `/mcp` and answered with JSON. The server never pushes messages, so progress is read by polling `jobs.get`. It only listens on loopback addresses and refuses browser requests from other origins: it has no authentication.
 
 ---
 

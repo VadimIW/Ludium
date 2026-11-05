@@ -1,9 +1,10 @@
 //! Ludium MCP Server
 //!
-//! Model Context Protocol (MCP) server implementing JSON-RPC 2.0 over stdio
-//! and HTTP/SSE transports, connecting external AI agents directly to Ludium's
+//! Model Context Protocol (MCP) server implementing JSON-RPC 2.0 over stdio and Streamable
+//! HTTP (`POST /mcp`, loopback only), connecting external AI agents directly to Ludium's
 //! game design, asset planning, and 3D generation capabilities.
 
+pub mod http;
 pub mod protocol;
 pub mod server;
 pub mod tools;
@@ -534,10 +535,6 @@ mod tests {
                 .unwrap()
                 .contains("No model file")
         );
-
-        // 9. SSE format helper test
-        let sse = McpServer::format_sse_event("mcp-message", "{\"data\": 123}");
-        assert!(sse.starts_with("event: mcp-message\ndata: {\"data\": 123}\n\n"));
     }
 
     #[tokio::test]
