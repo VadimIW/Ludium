@@ -4,6 +4,9 @@ use ludium_api::app_state::AppState;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// MCP protocol revisions this server can speak, oldest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
 pub struct McpServer {
     state: AppState,
 }
@@ -48,8 +51,18 @@ impl McpServer {
                 if is_notification {
                     return None;
                 }
+                // Answer with the client's version when it is one we speak (tools only:
+                // tools/list and tools/call are the same in all of them), else our newest
+                let requested = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|v| v.as_str());
+                let version = requested
+                    .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                    .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.len() - 1]);
                 let result = json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": version,
                     "capabilities": {
                         "tools": {
                             "listChanged": false
@@ -153,21 +166,5 @@ impl McpServer {
         }
 
         Ok(())
-    }
-
-    /// Formats an event for Server-Sent Events (SSE) stream transport
-    pub fn format_sse_event(event: &str, data: &str) -> String {
-        format!("event: {}\ndata: {}\n\n", event, data)
-    }
-
-    /// Handles a HTTP POST request with a JSON-RPC payload
-    pub async fn handle_http(&self, body: &str) -> String {
-        self.handle_message(body).await.unwrap_or_else(|| {
-            serde_json::to_string(&json!({
-                "jsonrpc": "2.0",
-                "result": null
-            }))
-            .unwrap_or_default()
-        })
     }
 }
