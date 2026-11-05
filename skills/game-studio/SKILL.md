@@ -1,0 +1,212 @@
+---
+name: game-studio
+description: AI Game Studio Agent Skill for Ludium. Exposes game design document editing, art direction management, asset planning, and 3D generation/optimization pipelines via the Model Context Protocol (MCP).
+---
+
+# Ludium Game Studio — Agent Skill Pack
+
+This skill equips AI agents (such as Codex, Claude Code, Antigravity, and custom LLM copilots) to collaborate directly with game developers using **Ludium Studio**.
+
+Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or HTTP/SSE), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
+
+---
+
+## 1. Connecting to the MCP Server
+
+### Stdio Configuration
+In your client configuration (e.g. `claude_desktop_config.json` or MCP agent config):
+```json
+{
+  "mcpServers": {
+    "ludium": {
+      "command": "cargo",
+      "args": ["run", "-p", "ludium-mcp", "--quiet"],
+      "cwd": "/path/to/Ludium"
+    }
+  }
+}
+```
+
+### HTTP / SSE Transport
+For remote orchestration, Ludium exposes JSON-RPC 2.0 endpoints over HTTP with Server-Sent Events (SSE) for real-time progress notifications.
+
+---
+
+## 2. MCP Tool Reference
+
+### Game & Design Documents
+
+#### `game.get_project`
+Retrieves project details, current engine targets, and production stage (`Prototype`, `MVP`, `VerticalSlice`, `Production`).
+- **Arguments**:
+  - `project_id` *(string, optional)*: Project UUID. If omitted, uses the currently active project.
+
+#### `game.get_design`
+Retrieves the Living GDD containing all hierarchical sections, status badges, and gameplay mechanics.
+- **Arguments**:
+  - `project_id` *(string, optional)*: Project UUID.
+
+#### `game.update_design`
+Updates or appends content to a specific GDD section.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+  - `section_id` *(string, required)*: Section UUID.
+  - `title` *(string, optional)*: Section title.
+  - `content` *(string, optional)*: Markdown content.
+  - `status` *(string, optional)*: `"Draft"` | `"InProgress"` | `"Review"` | `"Approved"`.
+
+---
+
+### Art Direction & Style Guide
+
+#### `style.get`
+Fetches the Art Style Guide for the project.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+- **Returns**: `ArtStyleGuide` with `style_description`, `geometry`, `textures`, `characters`, `environment`, `avoid`, and reference image IDs.
+
+#### `style.update`
+Refines the project's art direction guidelines.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+  - `style_description` *(string, optional)*: Visual theme, color palette, lighting.
+  - `geometry` *(string, optional)*: Topology, edge rules, polycount budgets.
+  - `textures` *(string, optional)*: PBR material standards.
+  - `characters` *(string, optional)*: Silhouettes, armor, proportions.
+  - `environment` *(string, optional)*: Architecture and landscape motifs.
+  - `avoid` *(string, optional)*: Negative guidance (e.g. "no flat shading, no modern plastics").
+
+---
+
+### Asset Planning & Registry
+
+#### `asset.list`
+Lists all assets in the project registry.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+
+#### `asset.get`
+Fetches details of a single asset.
+- **Arguments**:
+  - `id` *(string, required)*: Asset UUID.
+
+#### `asset.create`
+Registers a planned asset.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+  - `name` *(string, required)*: Asset name.
+  - `asset_type` *(string, optional)*: `"Model3D"`, `"Prop"`, `"Weapon"`, `"Character"`, `"Building"`, `"Environment"`.
+  - `category` *(string, optional)*: `"Characters"`, `"Weapons"`, `"Props"`, `"Buildings"`, `"Environment"`.
+
+#### `asset.update`
+Updates an asset's state, status, or properties.
+- **Arguments**:
+  - `id` *(string, required)*: Asset UUID.
+  - `name` *(string, optional)*
+  - `status` *(string, optional)*: `"Planned"` | `"SpecReady"` | `"ReadyToGenerate"` | `"Generating"` | `"Generated"` | `"Processing"` | `"Review"` | `"Approved"` | `"Exported"`
+  - `reusable` *(boolean, optional)*
+  - `style` *(string, optional)*
+
+#### `asset.search`
+Fuzzy searches assets by name or visual style.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+  - `query` *(string, required)*: Keyword query.
+
+---
+
+### Generation, Optimization & Export
+
+#### `asset.generate_spec`
+Auto-generates a complete `AssetSpec` (polycount target, bounding box dimensions, PBR texture resolution, generation mode) based on category rules and art style guide.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+  - `title` *(string, required)*: Asset concept name.
+  - `category` *(string, optional)*: Asset category.
+  - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification and a `Planned` asset moves to `SpecReady`.
+
+#### `asset.generate`
+Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs at least one reference image; text-only generation is not supported. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID (create it with `asset.create` first).
+  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s); at least one is required. Several images are used as multiple views.
+  - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
+
+#### `asset.inspect`
+Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unwrapping, PBR materials) and returns a health score (0-100).
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID.
+  - `file_path` *(string, optional)*: Optional local file path.
+
+#### `asset.optimize`
+Runs the automated repair and decimation pipeline to fix non-manifold edges, dissolve duplicate vertices, and recalculate normals.
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID.
+  - `file_path` *(string, optional)*: Optional local file path.
+
+#### `asset.export`
+Exports an approved asset to game-ready formats (`glb`, `obj`, `fbx`) and updates pipeline status to `Exported`.
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID.
+  - `format` *(string, optional)*: `"glb"` | `"obj"` | `"fbx"` (default: `"glb"`).
+  - `target_path` *(string, optional)*: Destination directory.
+
+---
+
+### Job Queue
+
+#### `jobs.list`
+Lists generation and optimization jobs for a project.
+- **Arguments**:
+  - `project_id` *(string, required)*: Project UUID.
+
+#### `jobs.get`
+Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Ready`, or end as `Failed` (see `error`) / `Cancelled`.
+- **Arguments**:
+  - `id` *(string, required)*: Job UUID.
+
+#### `jobs.cancel`
+Cancels a queued or running job and stops the TRELLIS worker process.
+- **Arguments**:
+  - `id` *(string, required)*: Job UUID.
+
+---
+
+## 3. End-to-End Agent Workflow Pattern
+
+When assisting a developer with game design and asset production:
+
+```
++-------------------------------------------------------------------+
+| 1. Game Design & Analysis                                         |
+|    - Call `game.get_project` to determine Stage & Engine.          |
+|    - Call `game.get_design` to examine current mechanics.          |
+|    - Update sections or resolve gaps via `game.update_design`.     |
++-------------------------------------------------------------------+
+                                 |
+                                 v
++-------------------------------------------------------------------+
+| 2. Art Direction & Asset Planning                                 |
+|    - Inspect Art Style Guide with `style.get`.                     |
+|    - Call `asset.create`, then `asset.generate_spec` with its id  |
+|      (saves the spec, asset moves to 'SpecReady').                |
++-------------------------------------------------------------------+
+                                 |
+                                 v
++-------------------------------------------------------------------+
+| 3. Local 3D Generation & Quality Assurance                       |
+|    - Get a reference image of the asset (from the user or an     |
+|      image generator; Ludium does not create images yet).         |
+|    - Dispatch generation with `asset.generate` (asset + image).   |
+|    - Poll `jobs.get` every few seconds until Ready / Failed.      |
+|    - On Ready the asset is in 'Review'; check `asset.inspect`.    |
+|    - If health score < 90, run `asset.optimize`.                  |
++-------------------------------------------------------------------+
+                                 |
+                                 v
++-------------------------------------------------------------------+
+| 4. Review & Game Engine Export                                    |
+|    - Transition status to 'Approved' with `asset.update`.         |
+|    - Export asset with `asset.export`.                            |
++-------------------------------------------------------------------+
+```

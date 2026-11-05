@@ -1,0 +1,25 @@
+{
+  "productName": "Ludium",
+  "version": "0.1.0",
+  "identifier": "com.ludium.dev",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Ludium — AI-native Game Design Studio",
+        "width": 1440,
+        "height": 900,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: https: data: blob:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://localhost:* http://127.0.0.1:* https:;"
+    }
+  }
+}

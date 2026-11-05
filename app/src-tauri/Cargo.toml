@@ -1,0 +1,24 @@
+[package]
+name = "ludium-app"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { workspace = true, features = [] }
+
+[dependencies]
+tauri = { workspace = true, features = [] }
+tauri-plugin-shell = { workspace = true }
+ludium-core = { path = "../../crates/ludium-core" }
+ludium-api = { path = "../../crates/ludium-api" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+base64 = "0.22"
+uuid = { workspace = true }
+
+[lib]
+name = "ludium_app_lib"
+crate-type = ["lib", "cdylib", "staticlib"]

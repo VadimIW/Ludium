@@ -1,0 +1,18 @@
+[package]
+name = "ludium-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+strum = { version = "0.26", features = ["derive"] }
+strum_macros = "0.26"
+async-trait = "0.1"

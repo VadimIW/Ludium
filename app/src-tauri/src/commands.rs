@@ -1,0 +1,1067 @@
+use base64::prelude::*;
+use ludium_api::{
+    app_state::AppState,
+    providers::{WorkerHealth, WorkerType},
+    services::{
+        asset_service, doctor_service, gdd_service, generation_service, job_service,
+        llm_service::{self, ChatAiRequest, ChatAiResponse},
+        planner_service::{self, AssetPlanItem, CompiledPrompts, PromptTarget, ReuseSuggestion},
+        project_service,
+        style_service::{self, UpdateStyleRequest},
+    },
+};
+use ludium_core::{
+    domain::{
+        art_style::ArtStyleGuide,
+        asset::{Asset, AssetCategory, AssetSource, AssetStatus, AssetType},
+        asset_spec::AssetSpec,
+        conversation::ConversationMessage,
+        gdd::{GameDesignDocument, GddSection, SectionStatus},
+        health::AssetHealthReport,
+        job::{Job, JobType},
+        project::{GameEngine, Project, ProjectStage, UpdateProjectRequest},
+    },
+};
+use std::path::PathBuf;
+use std::str::FromStr;
+use tauri::{Emitter, Manager, State};
+use uuid::Uuid;
+
+
+fn parse_worker_type(worker: &str) -> Result<WorkerType, String> {
+    match worker.to_lowercase().as_str() {
+        "trellis" => Ok(WorkerType::Trellis),
+        "stable_fast_3d" | "sf3d" | "stablefast3d" => Ok(WorkerType::StableFast3D),
+        other => Err(format!("Unknown worker type: {}", other)),
+    }
+}
+
+/// Parses an optional enum argument. Unrecognized values are rejected instead of being
+/// silently replaced by a default or dropped.
+fn parse_enum<T: FromStr>(field: &str, value: Option<&str>) -> Result<Option<T>, String> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(|v| T::from_str(v).map_err(|_| format!("Invalid {field}: '{v}'")))
+        .transpose()
+}
+
+fn sanitize_filename(filename: Option<String>) -> String {
+    const RESERVED_DOS_NAMES: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+
+    filename
+        .and_then(|f| {
+            let p = std::path::Path::new(&f);
+            p.file_name()
+                .and_then(|os| os.to_str())
+                .map(|s| s.to_string())
+        })
+        .filter(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.contains("..")
+                || trimmed.contains('\0')
+                || trimmed.contains(':')
+            {
+                return false;
+            }
+            let stem = trimmed.split('.').next().unwrap_or("").to_uppercase();
+            !RESERVED_DOS_NAMES.contains(&stem.as_str())
+        })
+        .unwrap_or_else(|| "input.png".to_string())
+}
+
+// ---------------- Project Commands ----------------
+
+#[tauri::command]
+pub async fn create_project(
+    state: State<'_, AppState>,
+    name: String,
+    description: String,
+    engine: Option<String>,
+    stage: Option<String>,
+) -> Result<Project, String> {
+    let eng = parse_enum::<GameEngine>("engine", engine.as_deref())?
+        .unwrap_or(GameEngine::Godot);
+
+    let stg = parse_enum::<ProjectStage>("stage", stage.as_deref())?
+        .unwrap_or(ProjectStage::Prototype);
+
+    let project = project_service::create_project(&state, name, description, eng, stg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state.set_current_project(project.id).await;
+
+    // Automatically create a starter GDD for this project
+    let _ = gdd_service::create_default_gdd(&state, project.id, &project.name).await;
+
+    Ok(project)
+}
+
+#[tauri::command]
+pub async fn get_project(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<Project>, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    project_service::get_project(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    project_service::list_projects(&state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_project(
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+    description: Option<String>,
+    stage: Option<String>,
+    engine: Option<String>,
+    project_path: Option<String>,
+    assets_path: Option<String>,
+) -> Result<Project, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    let req = UpdateProjectRequest {
+        name,
+        description,
+        stage: parse_enum::<ProjectStage>("stage", stage.as_deref())?,
+        engine: parse_enum::<GameEngine>("engine", engine.as_deref())?,
+        project_path: project_path.map(|p| {
+            if p.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            }
+        }),
+        assets_path: assets_path.map(|p| {
+            if p.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            }
+        }),
+    };
+    project_service::update_project(&state, uuid, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_current_project(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    state.set_current_project(uuid).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_current_project_id(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let opt = state.current_project_id().await;
+    Ok(opt.map(|u| u.to_string()))
+}
+
+// ---------------- GDD Commands ----------------
+
+#[tauri::command]
+pub async fn get_design(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Option<GameDesignDocument>, String> {
+    let uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    gdd_service::get_design(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_design(
+    state: State<'_, AppState>,
+    gdd: GameDesignDocument,
+) -> Result<(), String> {
+    gdd_service::save_design(&state, &gdd)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_default_gdd(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+) -> Result<GameDesignDocument, String> {
+    let uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    gdd_service::create_default_gdd(&state, uuid, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_design(
+    state: State<'_, AppState>,
+    project_id: String,
+    section_id: String,
+    title: Option<String>,
+    content: Option<String>,
+    status: Option<String>,
+) -> Result<GddSection, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let sec_uuid = Uuid::parse_str(&section_id).map_err(|e| e.to_string())?;
+    let st = parse_enum::<SectionStatus>("status", status.as_deref())?;
+    gdd_service::update_section(&state, proj_uuid, sec_uuid, title, content, st)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- Asset Commands ----------------
+
+#[tauri::command]
+pub async fn list_assets(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<Asset>, String> {
+    let uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    asset_service::list_assets(&state, uuid, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_asset(state: State<'_, AppState>, id: String) -> Result<Option<Asset>, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    asset_service::get_asset(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_asset(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+    asset_type: Option<String>,
+    category: Option<String>,
+) -> Result<Asset, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let at = parse_enum::<AssetType>("asset_type", asset_type.as_deref())?
+        .unwrap_or(AssetType::Prop);
+
+    let cat = parse_enum::<AssetCategory>("category", category.as_deref())?
+        .unwrap_or(AssetCategory::Props);
+
+    asset_service::create_asset(&state, proj_uuid, name, at, cat)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_asset(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    asset_service::delete_asset(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn search_assets(
+    state: State<'_, AppState>,
+    project_id: String,
+    query: String,
+) -> Result<Vec<Asset>, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    asset_service::search_assets(&state, proj_uuid, query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_asset(
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+    asset_type: Option<String>,
+    category: Option<String>,
+    status: Option<String>,
+    source: Option<String>,
+    reusable: Option<bool>,
+    style: Option<String>,
+) -> Result<Asset, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    let req = asset_service::UpdateAssetRequest {
+        name,
+        asset_type: parse_enum::<AssetType>("asset_type", asset_type.as_deref())?,
+        category: parse_enum::<AssetCategory>("category", category.as_deref())?,
+        status: parse_enum::<AssetStatus>("status", status.as_deref())?,
+        source: parse_enum::<AssetSource>("source", source.as_deref())?,
+        reusable,
+        style,
+    };
+    asset_service::update_asset(&state, uuid, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- Job Commands ----------------
+
+#[tauri::command]
+pub async fn list_jobs(state: State<'_, AppState>, project_id: String) -> Result<Vec<Job>, String> {
+    let uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    job_service::list_jobs(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_job(state: State<'_, AppState>, id: String) -> Result<Option<Job>, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    job_service::get_job(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_job(
+    state: State<'_, AppState>,
+    project_id: String,
+    asset_id: Option<String>,
+    job_type: Option<String>,
+) -> Result<Job, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let asset_uuid = asset_id.and_then(|s| Uuid::parse_str(&s).ok());
+    let jt = parse_enum::<JobType>("job_type", job_type.as_deref())?
+        .unwrap_or(JobType::Generate3D);
+
+    job_service::create_job(&state, proj_uuid, asset_uuid, jt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_job(state: State<'_, AppState>, id: String) -> Result<Job, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    job_service::cancel_job(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- AI Worker / Docker Commands ----------------
+
+#[tauri::command]
+pub async fn check_worker_health(
+    state: State<'_, AppState>,
+    worker: String,
+) -> Result<WorkerHealth, String> {
+    let wt = parse_worker_type(&worker)?;
+    state
+        .docker_bridge
+        .check_health(wt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn decode_base64_image(data: &str) -> Result<Vec<u8>, String> {
+    // Strip data URL prefix if present: "data:image/png;base64,..."
+    let clean = match data.find(";base64,") {
+        Some(idx) => &data[idx + 8..],
+        None => data,
+    };
+    BASE64_STANDARD
+        .decode(clean.trim())
+        .map_err(|e| format!("Invalid base64 image data: {}", e))
+}
+
+/// Starts a 3D generation for an asset from one or more reference images. The backend runs the
+/// whole pipeline (GPU lock, TRELLIS, download, Asset Doctor, new version); poll `list_jobs`.
+#[tauri::command]
+pub async fn generate_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+    images_base64: Vec<String>,
+    filenames: Option<Vec<String>>,
+    seed: Option<i64>,
+) -> Result<Job, String> {
+    let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let filenames = filenames.unwrap_or_default();
+    let images = images_base64
+        .iter()
+        .enumerate()
+        .map(|(i, data)| {
+            Ok(generation_service::ReferenceImage {
+                bytes: decode_base64_image(data)?,
+                filename: sanitize_filename(filenames.get(i).cloned()),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    generation_service::start_generation(
+        &state,
+        generation_service::GenerateAssetRequest {
+            asset_id: asset_uuid,
+            images,
+            seed,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+// ---------------- Asset Doctor Commands ----------------
+
+async fn resolve_asset_file_path(
+    app_handle: &tauri::AppHandle,
+    asset_id: &str,
+    file_path: Option<String>,
+) -> Option<PathBuf> {
+    if let Some(p) = file_path {
+        let pb = PathBuf::from(p);
+        if tokio::fs::try_exists(&pb).await.unwrap_or(false) {
+            return Some(pb);
+        }
+    }
+
+    let app_data_dir = app_handle.path().app_data_dir().ok()?;
+    let supported_exts = ["glb", "obj", "gltf", "fbx"];
+
+    for ext in supported_exts {
+        let direct = app_data_dir.join(format!("{}.{}", asset_id, ext));
+        if tokio::fs::try_exists(&direct).await.unwrap_or(false) {
+            return Some(direct);
+        }
+    }
+
+    let projects_dir = app_data_dir.join("projects");
+    if let Ok(mut entries) = tokio::fs::read_dir(projects_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            for ext in supported_exts {
+                let candidate = entry
+                    .path()
+                    .join("assets")
+                    .join(format!("{}.{}", asset_id, ext));
+                if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[tauri::command]
+pub async fn inspect_asset(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    asset_id: String,
+    file_path: Option<String>,
+) -> Result<AssetHealthReport, String> {
+    let uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let path = resolve_asset_file_path(&app_handle, &asset_id, file_path).await;
+
+    doctor_service::inspect_asset(&state, uuid, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn repair_asset(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    asset_id: String,
+    file_path: Option<String>,
+) -> Result<AssetHealthReport, String> {
+    let uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let path = resolve_asset_file_path(&app_handle, &asset_id, file_path).await;
+
+    doctor_service::repair_asset(&state, uuid, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- AI Interview & Chat Commands ----------------
+
+#[tauri::command]
+pub async fn chat_ai(
+    state: State<'_, AppState>,
+    project_id: String,
+    message: String,
+    provider: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<ChatAiResponse, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let req = ChatAiRequest {
+        project_id: proj_uuid,
+        message,
+        provider,
+        model,
+        base_url,
+        api_key,
+    };
+    llm_service::chat_ai(&state, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_messages(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ConversationMessage>, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    llm_service::list_messages(&state, proj_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- Style Commands ----------------
+
+#[tauri::command]
+pub async fn get_style(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ArtStyleGuide, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    style_service::get_style(&state, proj_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_style(
+    state: State<'_, AppState>,
+    project_id: String,
+    style_description: Option<String>,
+    geometry: Option<String>,
+    textures: Option<String>,
+    characters: Option<String>,
+    environment: Option<String>,
+    avoid: Option<String>,
+) -> Result<ArtStyleGuide, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let req = UpdateStyleRequest {
+        style_description,
+        geometry,
+        textures,
+        characters,
+        environment,
+        avoid,
+        reference_image_ids: None,
+    };
+    style_service::update_style(&state, proj_uuid, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- Asset Planner Commands ----------------
+
+#[tauri::command]
+pub async fn plan_assets_from_gdd(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<AssetPlanItem>, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    planner_service::plan_assets_from_gdd(&state, proj_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn compile_asset_prompt(
+    state: State<'_, AppState>,
+    project_id: String,
+    spec: AssetSpec,
+    target: Option<String>,
+) -> Result<CompiledPrompts, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let style = style_service::get_style(&state, proj_uuid)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let pt = match target.as_deref() {
+        Some("trellis") => PromptTarget::Trellis,
+        Some("sf3d") => PromptTarget::StableFast3D,
+        Some("reference") => PromptTarget::ReferenceImage,
+        _ => PromptTarget::All,
+    };
+
+    Ok(planner_service::compile_prompt(&spec, &style, pt))
+}
+
+#[tauri::command]
+pub async fn generate_asset_spec(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    category: Option<String>,
+    asset_id: Option<String>,
+) -> Result<AssetSpec, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let a_uuid = asset_id.and_then(|s| Uuid::parse_str(&s).ok());
+    let cat = parse_enum::<AssetCategory>("category", category.as_deref())?
+        .unwrap_or(AssetCategory::Props);
+
+    planner_service::generate_asset_spec(&state, proj_uuid, a_uuid, &title, cat)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn detect_asset_reuse(
+    state: State<'_, AppState>,
+    project_id: String,
+    proposed_names: Vec<String>,
+) -> Result<Vec<ReuseSuggestion>, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    planner_service::detect_asset_reuse(&state, proj_uuid, proposed_names)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct GpuStatusResponse {
+    pub state: String,
+    pub metrics: ludium_api::services::gpu_scheduler::VramMetrics,
+    pub active_profile: ludium_api::services::runtime_manager::AiProfile,
+}
+
+#[tauri::command]
+pub async fn get_runtime_health(
+    state: State<'_, AppState>,
+) -> Result<ludium_api::services::runtime_manager::RuntimeHealthReport, String> {
+    let trellis = ludium_api::providers::TrellisProvider::new((*state.docker_bridge).clone());
+    let llm = ludium_api::services::llm_config::resolve_llm(&state).await;
+    let report = state
+        .runtime_manager
+        .run_runtime_health_check(llm.provider.as_ref(), &llm.model, &trellis, &state.gpu_scheduler)
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn get_gpu_status(state: State<'_, AppState>) -> Result<GpuStatusResponse, String> {
+    let state_enum = state.gpu_scheduler.current_state().await;
+    let metrics = state.gpu_scheduler.query_actual_vram().await;
+    let profile = state.runtime_manager.active_profile().await;
+
+    Ok(GpuStatusResponse {
+        state: format!("{:?}", state_enum),
+        metrics,
+        active_profile: profile,
+    })
+}
+
+#[tauri::command]
+pub async fn get_ai_memory(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ludium_api::services::context_manager::AiMemoryUsage, String> {
+    let uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    llm_service::get_ai_memory_usage(&state, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Manually moves the GPU between the LLM and the 3D runtime.
+/// TRELLIS is never kept resident: it is loaded inside each generation job.
+#[tauri::command]
+pub async fn swap_model(state: State<'_, AppState>, target: String) -> Result<String, String> {
+    use ludium_api::services::gpu_scheduler::VramState;
+    let llm = ludium_api::services::llm_config::resolve_llm(&state).await;
+    let _lease = state
+        .gpu_scheduler
+        .try_acquire()
+        .map_err(|e| e.to_string())?
+        .ok_or("The GPU is busy with a 3D generation; try again when it finishes")?;
+    match target.to_lowercase().as_str() {
+        "llm" | "qwen" => {
+            llm.provider
+                .load_model(&llm.model)
+                .await
+                .map_err(|e| e.to_string())?;
+            state
+                .gpu_scheduler
+                .transition_state(VramState::LlmActive)
+                .await
+                .or_else(|_| Ok::<(), String>(()))?;
+            Ok(format!("Loaded LLM: {}", llm.model))
+        }
+        "trellis" | "3d" => {
+            llm.provider
+                .unload_model(&llm.model)
+                .await
+                .map_err(|e| e.to_string())?;
+            state.gpu_scheduler.force_reset_to_idle().await;
+            Ok("LLM unloaded from VRAM; TRELLIS loads on demand for each generation job".into())
+        }
+        other => Err(format!(
+            "Unknown swap target: {other}. Expected 'llm' or 'trellis'."
+        )),
+    }
+}
+
+// ---------------- Boost Extended Commands ----------------
+
+#[tauri::command]
+pub async fn export_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+    target_engine: Option<String>,
+    format: Option<String>,
+    destination_dir: Option<String>,
+) -> Result<doctor_service::ExportAssetResult, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let eng = parse_enum::<GameEngine>("target_engine", target_engine.as_deref())?;
+    let dest = destination_dir.map(PathBuf::from);
+
+    doctor_service::export_asset(&state, a_uuid, eng, format, dest)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn decimate_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+    ratio: Option<f32>,
+    target_faces: Option<u64>,
+    file_path: Option<String>,
+) -> Result<doctor_service::DecimateResult, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let path = file_path.map(PathBuf::from);
+
+    doctor_service::decimate_asset(&state, a_uuid, ratio, target_faces, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_lods(
+    state: State<'_, AppState>,
+    asset_id: String,
+    file_path: Option<String>,
+) -> Result<doctor_service::LodGenerationResult, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let path = file_path.map(PathBuf::from);
+
+    doctor_service::generate_lods(&state, a_uuid, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn scan_project_assets(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    custom_path: Option<String>,
+) -> Result<Vec<Asset>, String> {
+    let proj_uuid = match project_id {
+        Some(ref pid) => Uuid::parse_str(pid).map_err(|e| e.to_string())?,
+        None => state
+            .current_project_id()
+            .await
+            .ok_or_else(|| "No active project".to_string())?,
+    };
+    let path = custom_path.map(PathBuf::from);
+
+    asset_service::scan_and_import_project_assets(&state, proj_uuid, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_asset_versions(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<Vec<asset_service::AssetVersionWithProvenance>, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    asset_service::list_asset_versions(&state, a_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_current_asset_version(
+    state: State<'_, AppState>,
+    asset_id: String,
+    version_id: String,
+) -> Result<Asset, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let v_uuid = Uuid::parse_str(&version_id).map_err(|e| e.to_string())?;
+    asset_service::set_current_version(&state, a_uuid, v_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_asset_spec(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<Option<AssetSpec>, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    planner_service::get_asset_spec(&state, a_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_asset_variation(
+    state: State<'_, AppState>,
+    asset_id: String,
+    prompt: String,
+    seed: Option<i64>,
+    worker: Option<String>,
+) -> Result<Job, String> {
+    let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    asset_service::create_asset_variation(&state, a_uuid, prompt, seed, worker)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn audit_gdd(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<gdd_service::GddAuditReport, String> {
+    let proj_uuid = match project_id {
+        Some(ref pid) => Uuid::parse_str(pid).map_err(|e| e.to_string())?,
+        None => state
+            .current_project_id()
+            .await
+            .ok_or_else(|| "No active project".to_string())?,
+    };
+
+    gdd_service::audit_gdd(&state, proj_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_asset_model_data(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    asset_id: Option<String>,
+    job_id: Option<String>,
+    file_path: Option<String>,
+) -> Result<String, String> {
+    // 1. Try explicit path if exists
+    if let Some(ref fp) = file_path {
+        let p = PathBuf::from(fp);
+        if p.exists() {
+            if let Ok(bytes) = tokio::fs::read(&p).await {
+                return Ok(format!(
+                    "data:model/gltf-binary;base64,{}",
+                    BASE64_STANDARD.encode(&bytes)
+                ));
+            }
+        }
+    }
+
+    // 2. Try app_data_dir/projects/{proj_id}/assets/{asset_id or job_id}.glb
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let id_candidates: Vec<String> = [asset_id.clone(), job_id.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    for id in &id_candidates {
+        if let Ok(uuid) = Uuid::parse_str(id) {
+            let resolved = doctor_service::resolve_asset_path(&state, uuid, None).await;
+            if resolved.exists() {
+                if let Ok(bytes) = tokio::fs::read(&resolved).await {
+                    return Ok(format!(
+                        "data:model/gltf-binary;base64,{}",
+                        BASE64_STANDARD.encode(&bytes)
+                    ));
+                }
+            }
+        }
+
+        // Search in app_data_dir projects
+        let projects_dir = app_data_dir.join("projects");
+        if let Ok(mut entries) = tokio::fs::read_dir(&projects_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let p = entry.path().join("assets").join(format!("{}.glb", id));
+                if p.exists() {
+                    if let Ok(bytes) = tokio::fs::read(&p).await {
+                        return Ok(format!(
+                            "data:model/gltf-binary;base64,{}",
+                            BASE64_STANDARD.encode(&bytes)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok("".to_string())
+}
+
+#[tauri::command]
+pub async fn get_app_settings(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    use ludium_core::storage::repository::SettingsRepository;
+    SettingsRepository::get_all_settings(state.storage.as_ref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_app_settings(
+    state: State<'_, AppState>,
+    settings: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    use ludium_core::storage::repository::SettingsRepository;
+    for (k, v) in &settings {
+        SettingsRepository::set_setting(state.storage.as_ref(), k, v)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    state.gpu_scheduler.update_from_settings(state.storage.as_ref()).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn chat_ai_stream(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    message: String,
+) -> Result<ChatAiResponse, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let req = ChatAiRequest {
+        project_id: proj_uuid,
+        message,
+        provider: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+
+    // Forward answer tokens to the UI as the model generates them
+    let emit = |token: &str| {
+        let _ = app_handle.emit(
+            "llm:token",
+            serde_json::json!({
+                "conversation_id": project_id,
+                "token": token,
+                "is_finished": false,
+                "isFinished": false,
+            }),
+        );
+    };
+    let response = llm_service::chat_ai_streaming(&state, req, Some(&emit))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app_handle.emit(
+        "llm:token",
+        serde_json::json!({
+            "conversation_id": project_id,
+            "token": "",
+            "is_finished": true,
+            "isFinished": true,
+        }),
+    );
+
+    Ok(response)
+}
+
+/// Adds the accepted asset-plan items to the registry (status Planned).
+#[tauri::command]
+pub async fn apply_asset_plan(
+    state: State<'_, AppState>,
+    project_id: String,
+    items: Vec<AssetPlanItem>,
+) -> Result<Vec<Asset>, String> {
+    let proj_uuid = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    planner_service::apply_asset_plan(&state, proj_uuid, items)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_worker_type() {
+        assert_eq!(parse_worker_type("trellis").unwrap(), WorkerType::Trellis);
+        assert_eq!(parse_worker_type("TRELLIS").unwrap(), WorkerType::Trellis);
+        assert_eq!(parse_worker_type("sf3d").unwrap(), WorkerType::StableFast3D);
+        assert_eq!(
+            parse_worker_type("stable_fast_3d").unwrap(),
+            WorkerType::StableFast3D
+        );
+        assert_eq!(
+            parse_worker_type("stablefast3d").unwrap(),
+            WorkerType::StableFast3D
+        );
+        assert!(parse_worker_type("unknown_worker").is_err());
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_unknown_values() {
+        assert_eq!(
+            parse_enum::<AssetStatus>("status", Some("Approved")).unwrap(),
+            Some(AssetStatus::Approved)
+        );
+        assert_eq!(parse_enum::<AssetStatus>("status", None).unwrap(), None);
+        assert_eq!(parse_enum::<AssetStatus>("status", Some("")).unwrap(), None);
+        let err = parse_enum::<AssetStatus>("status", Some("MeshGenerated")).unwrap_err();
+        assert!(err.contains("MeshGenerated"));
+    }
+
+    #[test]
+    fn test_clean_base64_data_url_strip() {
+        let raw_data = "data:image/png;base64,aGVsbG8gd29ybGQ=";
+        let clean = if let Some(idx) = raw_data.find(";base64,") {
+            &raw_data[idx + 8..]
+        } else {
+            raw_data
+        };
+        assert_eq!(clean, "aGVsbG8gd29ybGQ=");
+        let decoded = BASE64_STANDARD.decode(clean.trim()).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn test_sanitize_filename() {
+        assert_eq!(sanitize_filename(Some("hero.png".into())), "hero.png");
+        assert_eq!(
+            sanitize_filename(Some("path/to/texture.jpg".into())),
+            "texture.jpg"
+        );
+        assert_eq!(
+            sanitize_filename(Some(r"C:\Windows\System32\cmd.exe".into())),
+            "cmd.exe"
+        );
+        assert_eq!(sanitize_filename(Some("CON.png".into())), "input.png");
+        assert_eq!(sanitize_filename(Some("NUL".into())), "input.png");
+        assert_eq!(
+            sanitize_filename(Some("file.png:stream".into())),
+            "input.png"
+        );
+        assert_eq!(
+            sanitize_filename(Some("../../../etc/passwd".into())),
+            "passwd"
+        );
+        assert_eq!(sanitize_filename(None), "input.png");
+    }
+}
