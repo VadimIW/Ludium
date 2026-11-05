@@ -125,11 +125,29 @@ Auto-generates a complete `AssetSpec` (polycount target, bounding box dimensions
   - `category` *(string, optional)*: Asset category.
   - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification and a `Planned` asset moves to `SpecReady`.
 
+#### `asset.generate_reference`
+Generates candidate reference images for an asset with the local image model (Stable Diffusion XL by default). The prompt is compiled from the asset spec and the Art Style Guide: one object, three-quarter view, plain background, with the guide's "avoid" list as negative prompt. Returns a job; the candidates appear as `Candidate` references when it is `Ready`.
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID.
+  - `count` *(integer, optional)*: Number of candidates, 1-4 (default 4).
+  - `seed` *(integer, optional)*: Base seed; candidate *i* uses `seed + i`. Always recorded.
+  - `prompt`, `negative_prompt` *(string, optional)*: Replace the compiled prompts.
+
+#### `asset.list_references`
+Lists an asset's reference images: `status` (`Candidate` / `Approved` / `Rejected`), `source` (`Generated` / `Uploaded`), `file_path`, prompt, seed, model and exact model revision.
+- **Arguments**: `asset_id` *(string, required)*.
+
+#### `asset.review_reference`
+Approves, rejects or deletes a reference. Approving a generated candidate makes it the asset's only approved reference (different seeds are different designs) and moves the asset to `ReadyToGenerate`. Uploaded references stay approved together and are used as multiple views of one object.
+- **Arguments**:
+  - `reference_id` *(string, required)*
+  - `decision` *(string, required)*: `"approve"` | `"reject"` | `"delete"`.
+
 #### `asset.generate`
-Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs at least one reference image; text-only generation is not supported. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
+Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs reference images; text-only generation is not supported. Without image arguments, the asset's approved references are used. Images passed here are stored as approved, uploaded references and used as they are. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID (create it with `asset.create` first).
-  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s); at least one is required. Several images are used as multiple views.
+  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s), optional when the asset has an approved reference. Several images are used as multiple views.
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
@@ -161,12 +179,12 @@ Lists generation and optimization jobs for a project.
   - `project_id` *(string, required)*: Project UUID.
 
 #### `jobs.get`
-Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Ready`, or end as `Failed` (see `error`) / `Cancelled`.
+Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
 #### `jobs.cancel`
-Cancels a queued or running job and stops the TRELLIS worker process.
+Cancels a queued or running job and stops the worker process (TRELLIS or the image model).
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
@@ -194,10 +212,12 @@ When assisting a developer with game design and asset production:
                                  |
                                  v
 +-------------------------------------------------------------------+
-| 3. Local 3D Generation & Quality Assurance                       |
-|    - Get a reference image of the asset (from the user or an     |
-|      image generator; Ludium does not create images yet).         |
-|    - Dispatch generation with `asset.generate` (asset + image).   |
+| 3. Reference Image, Local 3D Generation & Quality Assurance      |
+|    - `asset.generate_reference`, poll `jobs.get` until Ready.     |
+|    - `asset.list_references`; show the candidates to the user    |
+|      and approve the chosen one with `asset.review_reference`.   |
+|      (Or pass the user's own image to `asset.generate`.)         |
+|    - Dispatch generation with `asset.generate` (asset only).      |
 |    - Poll `jobs.get` every few seconds until Ready / Failed.      |
 |    - On Ready the asset is in 'Review'; check `asset.inspect`.    |
 |    - If health score < 90, run `asset.optimize`.                  |

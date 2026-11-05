@@ -1,0 +1,15 @@
+# torch 2.4.0 (CUDA 12.1) comes from the base image; do not reinstall it.
+
+# --- Ludium supervisor API ---
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+pydantic==2.9.0
+huggingface-hub==0.25.2
+
+# --- Diffusion runtime ---
+diffusers==0.30.3
+transformers==4.46.3
+accelerate==0.34.2
+safetensors==0.4.5
+numpy==1.26.4
+Pillow==10.4.0

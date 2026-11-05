@@ -3,7 +3,8 @@ pub mod llm_provider;
 pub mod traits;
 
 pub use docker_bridge::{
-    DockerBridge, DockerBridgeConfig, Sf3dProvider, TrellisGenerateTextRequest, TrellisProvider,
+    DockerBridge, DockerBridgeConfig, ImageGenProvider, ImageGenerateRequest, Sf3dProvider,
+    TrellisGenerateTextRequest, TrellisProvider,
 };
 pub use llm_provider::{
     ChatMessage, ChatRequest, ChatResponse, ContextUsage, GenerateRequest, GenerateResponse,

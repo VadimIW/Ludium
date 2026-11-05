@@ -7,10 +7,14 @@
 //!
 //! Progress, cancellation and liveness go through the jobs table, so another process sharing
 //! the database (e.g. the MCP server) sees and can cancel the same job.
+//!
+//! The reference images come from the request or, when it has none, from the asset's approved
+//! references (see `reference_service`). The job-runner helpers here are shared with it.
 
 use crate::AppState;
-use crate::providers::{DockerBridge, DockerBridgeConfig, WorkerType};
-use crate::services::{asset_service, doctor_service};
+use crate::providers::{DockerBridge, WorkerType};
+use crate::services::gpu_scheduler::GpuLease;
+use crate::services::{asset_service, doctor_service, reference_service};
 use chrono::{Duration as ChronoDuration, Utc};
 use ludium_core::{
     domain::{
@@ -50,13 +54,10 @@ pub struct GenerateAssetRequest {
 }
 
 /// Validates the request, creates the job and starts the runner in the background.
+///
+/// Images in the request are stored as approved, uploaded references of the asset and used as
+/// they are. Without images, the asset's approved references are used.
 pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Result<Job> {
-    if req.images.is_empty() {
-        return Err(LudiumError::ValidationError(
-            "TRELLIS-image-large generates 3D models from reference images; attach at least one image"
-                .into(),
-        ));
-    }
     if req.images.len() > MAX_REFERENCE_IMAGES {
         return Err(LudiumError::ValidationError(format!(
             "At most {MAX_REFERENCE_IMAGES} reference images are supported"
@@ -76,8 +77,27 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
         )));
     }
 
+    let references = if req.images.is_empty() {
+        let approved = reference_service::approved_references(state, asset.id).await?;
+        if approved.is_empty() {
+            return Err(LudiumError::ValidationError(format!(
+                "TRELLIS-image-large generates 3D models from reference images, and asset '{}' has \
+                 no approved reference image. Generate references and approve one, or attach an image.",
+                asset.name
+            )));
+        }
+        approved.into_iter().take(MAX_REFERENCE_IMAGES).collect()
+    } else {
+        reference_service::add_uploaded_references(state, &asset, &req.images).await?
+    };
+    let reference_paths: Vec<PathBuf> = references.iter().map(|r| PathBuf::from(&r.file_path)).collect();
+    let reference_ids: Vec<Uuid> = references.iter().map(|r| r.id).collect();
+    // Registering uploads may have moved the asset to ReadyToGenerate
+    let asset = AssetRepository::get(state.storage.as_ref(), asset.id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", req.asset_id)))?;
+
     let job_id = Uuid::new_v4();
-    let reference_paths = save_reference_images(state, &asset, job_id, &req.images).await?;
 
     let now = Utc::now();
     let job = Job {
@@ -102,7 +122,16 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
     let runner_state = state.clone();
     let seed = req.seed;
     tokio::spawn(async move {
-        run_generation(runner_state, job_id, asset, previous_status, reference_paths, seed).await;
+        run_generation(
+            runner_state,
+            job_id,
+            asset,
+            previous_status,
+            reference_paths,
+            reference_ids,
+            seed,
+        )
+        .await;
     });
 
     Ok(job)
@@ -125,9 +154,14 @@ pub async fn cancel_generation(state: &AppState, job_id: Uuid) -> Result<Job> {
     job.completed_at = Some(Utc::now());
     JobRepository::save(state.storage.as_ref(), &job).await?;
 
-    if let Some(ref worker_job_id) = job.worker_job_id {
-        let bridge = trellis_bridge(state).await;
-        if let Err(e) = bridge.cancel_job(WorkerType::Trellis, worker_job_id).await {
+    let worker = match job.job_type {
+        JobType::GenerateReference => Some(WorkerType::ImageGen),
+        JobType::Generate3D => Some(WorkerType::Trellis),
+        _ => None,
+    };
+    if let (Some(worker), Some(worker_job_id)) = (worker, job.worker_job_id.as_ref()) {
+        let bridge = worker_bridge(state).await;
+        if let Err(e) = bridge.cancel_job(worker, worker_job_id).await {
             tracing::warn!("Worker cancel for job {job_id} failed (runner will retry): {e}");
         }
     }
@@ -152,7 +186,7 @@ pub async fn fail_stale_jobs(state: &AppState) -> Result<u64> {
 
 // ---------------- Runner ----------------
 
-enum RunError {
+pub(crate) enum RunError {
     Cancelled,
     Failed(String),
 }
@@ -178,9 +212,11 @@ async fn run_generation(
     asset: Asset,
     previous_status: AssetStatus,
     reference_paths: Vec<PathBuf>,
+    reference_ids: Vec<Uuid>,
     seed: Option<i64>,
 ) {
-    let outcome = drive_generation(&state, job_id, &asset, &reference_paths, seed).await;
+    let outcome =
+        drive_generation(&state, job_id, &asset, &reference_paths, &reference_ids, seed).await;
     let (status, error) = match outcome {
         Ok(()) => return,
         Err(RunError::Cancelled) => (JobStatus::Cancelled, "Cancelled by user".to_string()),
@@ -205,16 +241,11 @@ async fn drive_generation(
     job_id: Uuid,
     asset: &Asset,
     reference_paths: &[PathBuf],
+    reference_ids: &[Uuid],
     seed: Option<i64>,
 ) -> std::result::Result<(), RunError> {
     // 1. Wait for the GPU (another generation or an LLM inference may hold it)
-    let lease = loop {
-        heartbeat(state, job_id, JobStatus::Queued, 0.0).await?;
-        if let Some(lease) = state.gpu_scheduler.try_acquire()? {
-            break lease;
-        }
-        tokio::time::sleep(GPU_WAIT_POLL).await;
-    };
+    let lease = wait_for_gpu(state, job_id).await?;
 
     // 2. Exclusive GPU section: unload LLM, admission control, TRELLIS, VRAM release, LLM reload
     let llm = crate::services::llm_config::resolve_llm(state).await;
@@ -281,6 +312,7 @@ async fn drive_generation(
             "worker_job_id": output.worker_job_id,
             "worker_url": output.worker_url,
             "job_id": job_id.to_string(),
+            "reference_ids": reference_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
         }),
         processing_pipeline: vec![format!("trellis.{mode}"), doctor_step],
         created_at: Utc::now(),
@@ -313,7 +345,7 @@ async fn run_on_worker(
     reference_paths: &[PathBuf],
     seed: Option<i64>,
 ) -> std::result::Result<WorkerOutput, RunError> {
-    let bridge = trellis_bridge(state).await;
+    let bridge = worker_bridge(state).await;
     let worker_url = bridge.config.trellis_url.clone();
 
     let status = bridge
@@ -430,47 +462,41 @@ async fn run_on_worker(
 
 // ---------------- Helpers ----------------
 
-/// TRELLIS client honoring the `trellis_url` setting.
-async fn trellis_bridge(state: &AppState) -> DockerBridge {
-    match SettingsRepository::get_setting(state.storage.as_ref(), "trellis_url").await {
-        Ok(Some(url)) if !url.trim().is_empty() => DockerBridge::new(DockerBridgeConfig {
-            trellis_url: url.trim().trim_end_matches('/').to_string(),
-            ..state.docker_bridge.config.clone()
-        }),
-        _ => (*state.docker_bridge).clone(),
-    }
-}
-
-async fn save_reference_images(
-    state: &AppState,
-    asset: &Asset,
-    job_id: Uuid,
-    images: &[ReferenceImage],
-) -> Result<Vec<PathBuf>> {
-    let dir = state.project_dir(asset.project_id).join("references");
-    tokio::fs::create_dir_all(&dir).await?;
-    let mut paths = Vec::with_capacity(images.len());
-    for (i, img) in images.iter().enumerate() {
-        if img.bytes.is_empty() {
-            return Err(LudiumError::ValidationError(format!(
-                "Reference image #{} is empty",
-                i + 1
-            )));
+/// Worker client honoring the `trellis_url` and `image_gen_url` settings.
+pub async fn worker_bridge(state: &AppState) -> DockerBridge {
+    let mut config = state.docker_bridge.config.clone();
+    let setting = |key: &'static str| async move {
+        match SettingsRepository::get_setting(state.storage.as_ref(), key).await {
+            Ok(Some(url)) if !url.trim().is_empty() => {
+                Some(url.trim().trim_end_matches('/').to_string())
+            }
+            _ => None,
         }
-        let ext = std::path::Path::new(&img.filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
-            .unwrap_or_else(|| "png".into());
-        let path = dir.join(format!("{}_{}_{}.{ext}", asset.id.simple(), job_id.simple(), i + 1));
-        tokio::fs::write(&path, &img.bytes).await?;
-        paths.push(path);
+    };
+    if let Some(url) = setting("trellis_url").await {
+        config.trellis_url = url;
     }
-    Ok(paths)
+    if let Some(url) = setting("image_gen_url").await {
+        config.image_gen_url = url;
+    }
+    DockerBridge::new(config)
 }
 
-async fn set_asset_status(state: &AppState, asset_id: Uuid, status: AssetStatus) -> Result<()> {
+/// Waits until this process can take the GPU lease, sending heartbeats meanwhile.
+pub(crate) async fn wait_for_gpu(
+    state: &AppState,
+    job_id: Uuid,
+) -> std::result::Result<GpuLease, RunError> {
+    loop {
+        heartbeat(state, job_id, JobStatus::Queued, 0.0).await?;
+        if let Some(lease) = state.gpu_scheduler.try_acquire()? {
+            return Ok(lease);
+        }
+        tokio::time::sleep(GPU_WAIT_POLL).await;
+    }
+}
+
+pub(crate) async fn set_asset_status(state: &AppState, asset_id: Uuid, status: AssetStatus) -> Result<()> {
     let mut asset = AssetRepository::get(state.storage.as_ref(), asset_id)
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
@@ -479,7 +505,7 @@ async fn set_asset_status(state: &AppState, asset_id: Uuid, status: AssetStatus)
     AssetRepository::save(state.storage.as_ref(), &asset).await
 }
 
-async fn update_job(state: &AppState, job_id: Uuid, f: impl FnOnce(&mut Job)) -> Result<Job> {
+pub(crate) async fn update_job(state: &AppState, job_id: Uuid, f: impl FnOnce(&mut Job)) -> Result<Job> {
     let mut job = JobRepository::get(state.storage.as_ref(), job_id)
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Job {job_id} not found")))?;
@@ -488,7 +514,7 @@ async fn update_job(state: &AppState, job_id: Uuid, f: impl FnOnce(&mut Job)) ->
     Ok(job)
 }
 
-async fn is_cancelled(state: &AppState, job_id: Uuid) -> Result<bool> {
+pub(crate) async fn is_cancelled(state: &AppState, job_id: Uuid) -> Result<bool> {
     Ok(JobRepository::get(state.storage.as_ref(), job_id)
         .await?
         .map(|j| j.status == JobStatus::Cancelled)
@@ -496,7 +522,7 @@ async fn is_cancelled(state: &AppState, job_id: Uuid) -> Result<bool> {
 }
 
 /// Records progress and proves the runner is alive. Stops the run if the job was cancelled.
-async fn heartbeat(
+pub(crate) async fn heartbeat(
     state: &AppState,
     job_id: Uuid,
     status: JobStatus,
@@ -527,7 +553,7 @@ async fn heartbeat(
     Ok(())
 }
 
-async fn finish_job(
+pub(crate) async fn finish_job(
     state: &AppState,
     job_id: Uuid,
     status: JobStatus,
@@ -760,6 +786,13 @@ mod tests {
         assert_eq!(prov.model, "microsoft/TRELLIS-image-large");
         assert_eq!(prov.model_version, "rev-test");
         assert!(std::path::Path::new(&prov.reference_images[0]).is_file());
+        let refs = reference_service::list_references(&state, asset.id).await.unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].file_path, prov.reference_images[0]);
+        assert_eq!(
+            prov.generation_parameters["reference_ids"][0].as_str(),
+            Some(refs[0].id.to_string().as_str())
+        );
         assert!(prov.processing_pipeline.iter().any(|s| s.starts_with("doctor.inspect")));
 
         // The GPU was given back
@@ -785,8 +818,9 @@ mod tests {
         let done = wait_terminal(&state, job.id).await;
         assert_eq!(done.status, JobStatus::Failed);
         assert!(done.error.as_deref().unwrap().contains("CUDA_OOM"));
+        // The uploaded image stays as an approved reference, so the asset is ready to retry
         let asset = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
-        assert_eq!(asset.status, AssetStatus::SpecReady);
+        assert_eq!(asset.status, AssetStatus::ReadyToGenerate);
         assert!(asset_service::list_asset_versions(&state, asset.id).await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -826,7 +860,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("reference image"));
+        assert!(err.to_string().contains("no approved reference image"), "{err}");
 
         // Hold the GPU so the first job stays queued, then try a second one
         let lease = state.gpu_scheduler.try_acquire().unwrap().unwrap();
@@ -860,7 +894,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(submits.load(Ordering::SeqCst), 0);
         let asset = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
-        assert_eq!(asset.status, AssetStatus::SpecReady);
+        assert_eq!(asset.status, AssetStatus::ReadyToGenerate);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_without_images_uses_approved_references() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let url = fake_trellis(Outcome::Completes, submits.clone()).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        let uploaded = reference_service::add_uploaded_references(&state, &asset, &[png()])
+            .await
+            .unwrap();
+
+        let job = start_generation(
+            &state,
+            GenerateAssetRequest {
+                asset_id: asset.id,
+                images: vec![],
+                seed: None,
+            },
+        )
+        .await
+        .unwrap();
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Ready, "{:?}", done.error);
+        assert_eq!(submits.load(Ordering::SeqCst), 1);
+
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        let prov = versions[0].provenance.as_ref().unwrap();
+        assert_eq!(prov.reference_images, vec![uploaded[0].file_path.clone()]);
+        // No new reference was created for this run
+        assert_eq!(reference_service::list_references(&state, asset.id).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

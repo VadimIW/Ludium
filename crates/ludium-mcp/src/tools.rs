@@ -4,7 +4,7 @@ use ludium_api::{
     services::{
         asset_service::{self, UpdateAssetRequest},
         doctor_service, gdd_service, generation_service, job_service, planner_service,
-        project_service,
+        project_service, reference_service,
         style_service::{self, UpdateStyleRequest},
     },
 };
@@ -141,7 +141,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.generate".into(),
-            description: "Generate a 3D model for an existing asset from reference image(s) with local TRELLIS. Runs in the background: returns a job; poll jobs.get. On success the GLB becomes the asset's current version (with provenance) and the asset moves to Review.".into(),
+            description: "Generate a 3D model for an existing asset from reference image(s) with local TRELLIS. Without image arguments the asset's approved references are used (see asset.generate_reference / asset.review_reference); images passed here are stored as approved references. Runs in the background: returns a job; poll jobs.get. On success the GLB becomes the asset's current version (with provenance) and the asset moves to Review.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -152,6 +152,44 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "seed": { "type": "integer", "description": "Optional deterministic seed (the used seed is always recorded)." }
                 },
                 "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.generate_reference".into(),
+            description: "Generate candidate reference images for an asset with the local image model, from a prompt compiled from the asset spec and Art Style Guide (one object, three-quarter view, plain background). Runs in the background: returns a job; poll jobs.get, then list the candidates with asset.list_references and approve one with asset.review_reference.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." },
+                    "count": { "type": "integer", "minimum": 1, "maximum": reference_service::MAX_REFERENCE_COUNT, "description": "Number of candidates (default 4)." },
+                    "seed": { "type": "integer", "description": "Base seed; candidate i uses seed + i (always recorded)." },
+                    "prompt": { "type": "string", "description": "Replaces the compiled prompt (optional)." },
+                    "negative_prompt": { "type": "string", "description": "Replaces the compiled negative prompt (optional)." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.list_references".into(),
+            description: "List an asset's reference images (generated candidates and uploads) with status Candidate / Approved / Rejected, file path, prompt, seed and model. Approved references are what asset.generate uses.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.review_reference".into(),
+            description: "Approve, reject or delete a reference image. Approving a generated candidate makes it the asset's only approved reference (candidates are different designs) and moves the asset to ReadyToGenerate; uploaded references stay approved together as multiple views.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "reference_id": { "type": "string", "description": "UUID of the reference image." },
+                    "decision": { "type": "string", "enum": ["approve", "reject", "delete"] }
+                },
+                "required": ["reference_id", "decision"]
             }),
         },
         ToolDefinition {
@@ -327,7 +365,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "runtime.get_health".into(),
-            description: "Run the full 8-step runtime health check (GPU, Docker, Ollama, Qwen, TRELLIS supervisor, metrics, inference test).".into(),
+            description: "Run the full runtime health check (GPU, Docker, Ollama, Qwen, TRELLIS supervisor, metrics, inference test, reference image worker).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -744,6 +782,93 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             }
         }
 
+        // --- asset.generate_reference ---
+        "asset.generate_reference" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let count = match arguments.get("count") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n.min(u32::MAX as u64) as u32),
+                    None => return ToolCallResult::error("'count' must be a positive integer"),
+                },
+            };
+            let text = |key: &str| arguments.get(key).and_then(|v| v.as_str()).map(String::from);
+            match reference_service::start_reference_generation(
+                state,
+                reference_service::GenerateReferencesRequest {
+                    asset_id,
+                    count,
+                    seed: arguments.get("seed").and_then(|v| v.as_i64()),
+                    prompt: text("prompt"),
+                    negative_prompt: text("negative_prompt"),
+                },
+            )
+            .await
+            {
+                Ok(job) => ToolCallResult::text(format!(
+                    "Reference generation started as job {}. Poll jobs.get until Ready, then call \
+                     asset.list_references and approve one candidate with asset.review_reference.\n{}",
+                    job.id,
+                    serde_json::to_string_pretty(&job).unwrap_or_default()
+                )),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.list_references ---
+        "asset.list_references" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            match reference_service::list_references(state, asset_id).await {
+                Ok(refs) => ToolCallResult::text(serde_json::to_string_pretty(&refs).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.review_reference ---
+        "asset.review_reference" => {
+            let reference_id = match arguments
+                .get("reference_id")
+                .or_else(|| arguments.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| Uuid::parse_str(s.trim()))
+            {
+                Some(Ok(id)) => id,
+                Some(Err(_)) => return ToolCallResult::error("Invalid reference_id UUID"),
+                None => return ToolCallResult::error("Missing required argument 'reference_id'"),
+            };
+            let decision = arguments
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let result = match decision.as_str() {
+                "approve" => reference_service::approve_reference(state, reference_id)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default()),
+                "reject" => reference_service::reject_reference(state, reference_id)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default()),
+                "delete" => reference_service::delete_reference(state, reference_id)
+                    .await
+                    .map(|()| format!("Reference {reference_id} deleted")),
+                other => {
+                    return ToolCallResult::error(format!(
+                        "Invalid decision '{other}': use approve, reject or delete"
+                    ));
+                }
+            };
+            match result {
+                Ok(text) => ToolCallResult::text(text),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
         // --- asset.optimize ---
         "asset.optimize" => {
             let asset_id = match get_uuid_id_or_asset_id(arguments) {
@@ -1044,8 +1169,9 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
 
         // --- runtime.get_health ---
         "runtime.get_health" => {
-            let trellis =
-                ludium_api::providers::TrellisProvider::new((*state.docker_bridge).clone());
+            let bridge = generation_service::worker_bridge(state).await;
+            let trellis = ludium_api::providers::TrellisProvider::new(bridge.clone());
+            let image_gen = ludium_api::providers::ImageGenProvider::new(bridge);
             let llm = ludium_api::services::llm_config::resolve_llm(state).await;
             let report = state
                 .runtime_manager
@@ -1053,6 +1179,7 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                     llm.provider.as_ref(),
                     &llm.model,
                     &trellis,
+                    &image_gen,
                     &state.gpu_scheduler,
                 )
                 .await;

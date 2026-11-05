@@ -7,6 +7,7 @@ use crate::domain::{
     gdd::{DesignGap, GameDesignDocument},
     job::Job,
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
+    reference::AssetReference,
 };
 use crate::error::Result;
 use async_trait::async_trait;
@@ -94,3 +95,12 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
 }
 
+
+#[async_trait]
+pub trait ReferenceRepository: Send + Sync {
+    async fn get_reference(&self, id: Uuid) -> Result<Option<AssetReference>>;
+    /// Oldest first
+    async fn list_references_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetReference>>;
+    async fn save_reference(&self, reference: &AssetReference) -> Result<()>;
+    async fn delete_reference(&self, id: Uuid) -> Result<()>;
+}

@@ -21,12 +21,24 @@ pub struct WorkerJobResponse {
     /// Seed the worker actually used (reported even when none was requested)
     #[serde(default)]
     pub seed: Option<i64>,
+    /// Image worker: seed of each image of the batch, in result order
+    #[serde(default)]
+    pub seeds: Vec<i64>,
+    /// Image worker: number of images at /jobs/{id}/result/{index} once completed
+    #[serde(default)]
+    pub result_count: u32,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub model_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerType {
     Trellis,
     StableFast3D,
+    /// Text-to-image reference generator (workers/image_gen)
+    ImageGen,
 }
 
 #[async_trait]

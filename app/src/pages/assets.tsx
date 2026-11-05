@@ -20,7 +20,6 @@ import {
   ShieldCheck,
   RefreshCw,
   Download,
-  Upload,
   FolderSearch,
   GitBranch,
   Scissors,
@@ -34,6 +33,7 @@ import { useAssetStore } from "@/stores/asset";
 import { useProjectStore } from "@/stores/project";
 import { useGenerationStore } from "@/stores/generation";
 import { ModelViewer3D } from "@/components/ModelViewer3D";
+import { ReferencePanel } from "@/components/ReferencePanel";
 import {
   api,
   type AssetHealthReport,
@@ -91,9 +91,8 @@ export function Assets() {
   const [versions, setVersions] = useState<AssetVersionWithProvenance[]>([]);
   const [isLoadingVersions, setIsLoadingVersions] = useState(false);
 
-  // Image Upload for 3D Gen in Assets
-  const [uploadedGenImage, setUploadedGenImage] = useState<string | null>(null);
-  const [uploadedGenImageName, setUploadedGenImageName] = useState<string | null>(null);
+  // Approved reference images of the preview asset (what image-to-3D uses)
+  const [approvedReferenceCount, setApprovedReferenceCount] = useState(0);
 
   // Asset planning from the GDD (LLM)
   const [isPlanOpen, setIsPlanOpen] = useState(false);
@@ -139,7 +138,7 @@ export function Assets() {
   const kanbanColumns = [
     { id: "planned", label: "Planned", statuses: ["Planned", "NeedsSpec"], targetStatus: "Planned" as const, color: "border-stone/40" },
     { id: "spec_ready", label: "Spec Ready", statuses: ["SpecReady"], targetStatus: "SpecReady" as const, color: "border-stone" },
-    { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate", "ReferenceApproved"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
+    { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
     { id: "generating", label: "Generating", statuses: ["Generating"], targetStatus: "Generating" as const, color: "border-gold" },
     { id: "processing", label: "Processing", statuses: ["Processing", "Generated", "MeshGenerated", "Inspecting"], targetStatus: "Processing" as const, color: "border-bronze" },
     { id: "review", label: "In Review", statuses: ["Review", "ReadyForReview"], targetStatus: "Review" as const, color: "border-crimson" },
@@ -351,18 +350,18 @@ export function Assets() {
 
   const handleGenerateVersion = async () => {
     if (!activePreviewAsset || !currentProject) return;
-    if (!uploadedGenImage) {
-      setFeedbackMessage("Add a reference image first: TRELLIS generates 3D models from images.");
+    if (approvedReferenceCount === 0) {
+      setFeedbackMessage("Approve a reference image first: TRELLIS generates 3D models from images.");
       return;
     }
     setIsGeneratingVersion(true);
     setFeedbackMessage(null);
     try {
+      // No images: the backend uses the asset's approved references
       const job = await generateAsset({
         assetId: activePreviewAsset.id,
         projectId: currentProject.id,
-        imagesBase64: [uploadedGenImage],
-        filenames: [uploadedGenImageName || "reference.png"],
+        imagesBase64: [],
         seed: variationSeed,
       });
       setFeedbackMessage(`Generation queued (job ${job.id.slice(0, 8)}…). The model appears as a new version when it finishes.`);
@@ -833,71 +832,20 @@ export function Assets() {
                 {specError && <p className="text-xs text-crimson font-mono break-words">{specError}</p>}
               </div>
 
+                {activePreviewAsset && (
+                  <ReferencePanel
+                    asset={activePreviewAsset}
+                    jobs={jobs}
+                    onChanged={() => {
+                      if (!currentProject) return;
+                      loadJobs(currentProject.id);
+                      loadAssets(currentProject.id);
+                    }}
+                    onApprovedCountChange={setApprovedReferenceCount}
+                  />
+                )}
+
                 <div className="space-y-3">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Upload 2D Reference</label>
-                  {uploadedGenImage ? (
-                    <div className="p-3 bg-obsidian border border-gold/40 rounded flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <img src={uploadedGenImage} alt="Ref" className="w-12 h-12 object-cover rounded border" />
-                        <span className="text-xs text-marble truncate max-w-[160px]">{uploadedGenImageName}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setUploadedGenImage(null);
-                          setUploadedGenImageName(null);
-                        }}
-                        className="text-marble-dim hover:text-crimson p-1"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
-                    <label 
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }}
-                      onDragLeave={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const file = e.dataTransfer.files?.[0];
-                        if (file && file.type.startsWith('image/')) {
-                          const reader = new FileReader();
-                          reader.onload = () => {
-                            setUploadedGenImage(reader.result as string);
-                            setUploadedGenImageName(file.name);
-                          };
-                          reader.readAsDataURL(file);
-                        }
-                      }}
-                      className="p-6 border-2 border-dashed border-bronze/30 rounded-lg flex flex-col items-center justify-center cursor-pointer hover:border-gold/50 bg-obsidian/40 text-center"
-                    >
-                      <Upload className="w-6 h-6 text-gold mb-1" />
-                      <span className="text-xs text-marble font-medium">Click or drop reference image</span>
-                      <span className="text-[10px] text-marble-dim mt-0.5">PNG, JPG, WEBP</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              setUploadedGenImage(reader.result as string);
-                              setUploadedGenImageName(file.name);
-                            };
-                            reader.readAsDataURL(file);
-                          }
-                        }}
-                      />
-                    </label>
-                  )}
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-marble-dim">Seed:</span>
                     <input
@@ -931,13 +879,17 @@ export function Assets() {
                 disabled={
                   isGeneratingVersion ||
                   !activePreviewAsset ||
-                  !uploadedGenImage ||
+                  approvedReferenceCount === 0 ||
                   (activeAssetJob !== undefined && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status))
                 }
                 className="w-full border-gold/50 text-gold hover:bg-gold/10"
               >
                 <Sparkles className={`h-4 w-4 mr-2 ${isGeneratingVersion ? 'animate-spin' : ''}`} />
-                {isGeneratingVersion ? 'Generating in Background...' : '✦ Generate New Version'}
+                {isGeneratingVersion
+                  ? 'Generating in Background...'
+                  : versions.length > 0
+                    ? '✦ Generate New 3D Version'
+                    : '✦ Generate 3D Model'}
               </Button>
               {feedbackMessage && (
                 <p className="text-xs text-gold font-mono text-center">{feedbackMessage}</p>

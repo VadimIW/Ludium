@@ -6,7 +6,7 @@ use ludium_api::{
         asset_service, doctor_service, gdd_service, generation_service, job_service,
         llm_service::{self, ChatAiRequest, ChatAiResponse},
         planner_service::{self, AssetPlanItem, CompiledPrompts, PromptTarget, ReuseSuggestion},
-        project_service,
+        project_service, reference_service,
         style_service::{self, UpdateStyleRequest},
     },
 };
@@ -20,6 +20,7 @@ use ludium_core::{
         health::AssetHealthReport,
         job::{Job, JobType},
         project::{GameEngine, Project, ProjectStage, UpdateProjectRequest},
+        reference::AssetReference,
     },
 };
 use std::path::PathBuf;
@@ -32,6 +33,7 @@ fn parse_worker_type(worker: &str) -> Result<WorkerType, String> {
     match worker.to_lowercase().as_str() {
         "trellis" => Ok(WorkerType::Trellis),
         "stable_fast_3d" | "sf3d" | "stablefast3d" => Ok(WorkerType::StableFast3D),
+        "image_gen" | "imagegen" | "image" => Ok(WorkerType::ImageGen),
         other => Err(format!("Unknown worker type: {}", other)),
     }
 }
@@ -363,8 +365,9 @@ pub async fn check_worker_health(
     worker: String,
 ) -> Result<WorkerHealth, String> {
     let wt = parse_worker_type(&worker)?;
-    state
-        .docker_bridge
+    // Honors the trellis_url / image_gen_url settings
+    generation_service::worker_bridge(&state)
+        .await
         .check_health(wt)
         .await
         .map_err(|e| e.to_string())
@@ -381,8 +384,9 @@ fn decode_base64_image(data: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Invalid base64 image data: {}", e))
 }
 
-/// Starts a 3D generation for an asset from one or more reference images. The backend runs the
-/// whole pipeline (GPU lock, TRELLIS, download, Asset Doctor, new version); poll `list_jobs`.
+/// Starts a 3D generation for an asset from one or more reference images (none: the asset's
+/// approved references). The backend runs the whole pipeline (GPU lock, TRELLIS, download,
+/// Asset Doctor, new version); poll `list_jobs`.
 #[tauri::command]
 pub async fn generate_asset(
     state: State<'_, AppState>,
@@ -414,6 +418,120 @@ pub async fn generate_asset(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+// ---------------- Reference Image Commands ----------------
+
+/// Starts generating candidate reference images for an asset; poll `list_jobs`, then
+/// `list_asset_references`.
+#[tauri::command]
+pub async fn generate_asset_references(
+    state: State<'_, AppState>,
+    asset_id: String,
+    count: Option<u32>,
+    seed: Option<i64>,
+    prompt: Option<String>,
+    negative_prompt: Option<String>,
+) -> Result<Job, String> {
+    let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    reference_service::start_reference_generation(
+        &state,
+        reference_service::GenerateReferencesRequest {
+            asset_id: asset_uuid,
+            count,
+            seed,
+            prompt,
+            negative_prompt,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The prompts reference generation would use for this asset (spec + Art Style Guide).
+#[tauri::command]
+pub async fn get_reference_prompts(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<reference_service::ReferencePrompts, String> {
+    let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let asset = asset_service::get_asset(&state, asset_uuid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Asset {asset_id} not found"))?;
+    reference_service::reference_prompts(&state, &asset)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_asset_references(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<Vec<AssetReference>, String> {
+    let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    reference_service::list_references(&state, asset_uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `decision`: "approve", "reject" or "delete". Returns the updated reference (None when deleted).
+#[tauri::command]
+pub async fn review_asset_reference(
+    state: State<'_, AppState>,
+    reference_id: String,
+    decision: String,
+) -> Result<Option<AssetReference>, String> {
+    let id = Uuid::parse_str(&reference_id).map_err(|e| e.to_string())?;
+    match decision.to_ascii_lowercase().as_str() {
+        "approve" => reference_service::approve_reference(&state, id).await.map(Some),
+        "reject" => reference_service::reject_reference(&state, id).await.map(Some),
+        "delete" => reference_service::delete_reference(&state, id).await.map(|()| None),
+        other => return Err(format!("Invalid decision '{other}': use approve, reject or delete")),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Stores user-provided images as approved references of an asset.
+#[tauri::command]
+pub async fn upload_asset_references(
+    state: State<'_, AppState>,
+    asset_id: String,
+    images_base64: Vec<String>,
+    filenames: Option<Vec<String>>,
+) -> Result<Vec<AssetReference>, String> {
+    let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    let asset = asset_service::get_asset(&state, asset_uuid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Asset {asset_id} not found"))?;
+    let filenames = filenames.unwrap_or_default();
+    let images = images_base64
+        .iter()
+        .enumerate()
+        .map(|(i, data)| {
+            Ok(generation_service::ReferenceImage {
+                bytes: decode_base64_image(data)?,
+                filename: sanitize_filename(filenames.get(i).cloned()),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    reference_service::add_uploaded_references(&state, &asset, &images)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A reference image as a data URL for display.
+#[tauri::command]
+pub async fn get_reference_image_data(
+    state: State<'_, AppState>,
+    reference_id: String,
+) -> Result<String, String> {
+    let id = Uuid::parse_str(&reference_id).map_err(|e| e.to_string())?;
+    let (bytes, mime) = reference_service::read_reference_image(&state, id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&bytes)))
 }
 
 // ---------------- Asset Doctor Commands ----------------
@@ -641,11 +759,19 @@ pub struct GpuStatusResponse {
 pub async fn get_runtime_health(
     state: State<'_, AppState>,
 ) -> Result<ludium_api::services::runtime_manager::RuntimeHealthReport, String> {
-    let trellis = ludium_api::providers::TrellisProvider::new((*state.docker_bridge).clone());
+    let bridge = generation_service::worker_bridge(&state).await;
+    let trellis = ludium_api::providers::TrellisProvider::new(bridge.clone());
+    let image_gen = ludium_api::providers::ImageGenProvider::new(bridge);
     let llm = ludium_api::services::llm_config::resolve_llm(&state).await;
     let report = state
         .runtime_manager
-        .run_runtime_health_check(llm.provider.as_ref(), &llm.model, &trellis, &state.gpu_scheduler)
+        .run_runtime_health_check(
+            llm.provider.as_ref(),
+            &llm.model,
+            &trellis,
+            &image_gen,
+            &state.gpu_scheduler,
+        )
         .await;
     Ok(report)
 }
