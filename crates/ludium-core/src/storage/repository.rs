@@ -1,0 +1,96 @@
+use crate::domain::{
+    art_style::ArtStyleGuide,
+    asset::Asset,
+    asset_spec::AssetSpec,
+    asset_version::{AssetVersion, Provenance},
+    conversation::ConversationMessage,
+    gdd::{DesignGap, GameDesignDocument},
+    job::Job,
+    project::{CreateProjectRequest, Project, UpdateProjectRequest},
+};
+use crate::error::Result;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+#[async_trait]
+pub trait ProjectRepository: Send + Sync {
+    async fn create(&self, req: CreateProjectRequest) -> Result<Project>;
+    async fn get(&self, id: Uuid) -> Result<Option<Project>>;
+    async fn list(&self) -> Result<Vec<Project>>;
+    async fn update(&self, id: Uuid, req: UpdateProjectRequest) -> Result<Project>;
+    async fn delete(&self, id: Uuid) -> Result<()>;
+}
+
+#[async_trait]
+pub trait GddRepository: Send + Sync {
+    async fn get_for_project(&self, project_id: Uuid) -> Result<Option<GameDesignDocument>>;
+    async fn save(&self, gdd: &GameDesignDocument) -> Result<()>;
+}
+
+#[async_trait]
+pub trait AssetRepository: Send + Sync {
+    async fn get(&self, id: Uuid) -> Result<Option<Asset>>;
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Asset>>;
+    async fn save(&self, asset: &Asset) -> Result<()>;
+    async fn delete(&self, id: Uuid) -> Result<()>;
+}
+
+#[async_trait]
+pub trait JobRepository: Send + Sync {
+    async fn get(&self, id: Uuid) -> Result<Option<Job>>;
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Job>>;
+    async fn save(&self, job: &Job) -> Result<()>;
+    /// Marks non-terminal jobs whose heartbeat is older than `cutoff` (or that never sent one
+    /// and were created before it) as failed. Returns how many jobs were updated.
+    async fn fail_stale_jobs(&self, cutoff: DateTime<Utc>, reason: &str) -> Result<u64>;
+}
+
+#[async_trait]
+pub trait AssetSpecRepository: Send + Sync {
+    async fn get_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetSpec>>;
+    /// Inserts or replaces the single spec of `spec.asset_id`.
+    async fn save_spec(&self, spec: &AssetSpec) -> Result<()>;
+}
+
+#[async_trait]
+pub trait ConversationRepository: Send + Sync {
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<ConversationMessage>>;
+    async fn list_recent(&self, project_id: Uuid, limit: u64) -> Result<Vec<ConversationMessage>>;
+    async fn add_message(&self, message: &ConversationMessage) -> Result<()>;
+}
+
+#[async_trait]
+pub trait ArtStyleRepository: Send + Sync {
+    async fn get_for_project(&self, project_id: Uuid) -> Result<Option<ArtStyleGuide>>;
+    async fn save(&self, style: &ArtStyleGuide) -> Result<()>;
+}
+
+#[async_trait]
+pub trait AssetVersionRepository: Send + Sync {
+    async fn get(&self, id: Uuid) -> Result<Option<AssetVersion>>;
+    async fn list_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetVersion>>;
+    async fn get_latest_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetVersion>>;
+    async fn create_version(&self, version: &AssetVersion) -> Result<()>;
+}
+
+#[async_trait]
+pub trait ProvenanceRepository: Send + Sync {
+    async fn get_for_version(&self, version_id: Uuid) -> Result<Option<Provenance>>;
+    async fn save(&self, provenance: &Provenance) -> Result<()>;
+}
+
+#[async_trait]
+pub trait DesignGapRepository: Send + Sync {
+    async fn list_for_gdd(&self, gdd_id: Uuid) -> Result<Vec<DesignGap>>;
+    async fn save_gaps(&self, gdd_id: Uuid, gaps: &[DesignGap]) -> Result<()>;
+}
+
+#[async_trait]
+pub trait SettingsRepository: Send + Sync {
+    async fn get_setting(&self, key: &str) -> Result<Option<String>>;
+    async fn set_setting(&self, key: &str, value: &str) -> Result<()>;
+    async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
+}
+

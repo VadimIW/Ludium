@@ -1,0 +1,28 @@
+# torch 2.4.0 / torchvision 0.19.0 (CUDA 12.1) come from the base image; do not reinstall them.
+
+# --- Ludium supervisor API ---
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+python-multipart==0.0.9
+pydantic==2.9.0
+huggingface-hub==0.25.2
+
+# --- TRELLIS runtime dependencies (setup.sh --basic, minus training/text-only extras) ---
+numpy==1.26.4
+Pillow==10.4.0
+safetensors==0.4.5
+imageio==2.35.1
+imageio-ffmpeg==0.5.1
+tqdm==4.66.5
+easydict==1.13
+opencv-python-headless==4.10.0.84
+scipy==1.14.1
+ninja==1.11.1.1
+rembg==2.0.59
+onnxruntime==1.19.2
+trimesh==4.4.9
+open3d==0.18.0
+xatlas==0.0.9
+pyvista==0.44.1
+pymeshfix==0.17.0
+igraph==0.11.6

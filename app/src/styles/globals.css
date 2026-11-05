@@ -1,0 +1,30 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-obsidian: #0B0B0F;
+  --color-obsidian-light: #14141A;
+  --color-obsidian-lighter: #1E1E28;
+  --color-marble: #F5EFE6;
+  --color-marble-dim: #B8B0A4;
+  --color-gold: #D4AF37;
+  --color-gold-dim: #A68B2A;
+  --color-crimson: #9B1C31;
+  --color-burgundy: #4B0E17;
+  --color-bronze: #8B6F47;
+  --color-laurel: #2E5D3B;
+  --color-stone: #6B72B0;
+  --color-purple: #2A1F3D;
+  
+  --font-display: 'Cinzel', serif;
+  --font-body: 'Inter', sans-serif;
+  
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+}
+
+@layer base {
+  body {
+    @apply bg-obsidian text-marble font-body antialiased m-0 p-0 overflow-hidden;
+  }
+}

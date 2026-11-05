@@ -1,0 +1,53 @@
+# --- Rust ---
+/target/
+**/*.rs.bk
+
+# --- Node / frontend ---
+node_modules/
+app/dist/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- Tauri ---
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+
+# --- Python workers ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Local data & secrets ---
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+
+# --- Generated 3D assets / model weights ---
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+
+# --- Editors & OS ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Claude Code local settings ---
+.claude/settings.local.json

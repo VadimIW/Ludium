@@ -1,0 +1,1494 @@
+use crate::domain::{
+    art_style::ArtStyleGuide,
+    asset::{Asset, AssetCategory, AssetSource, AssetStatus, AssetType},
+    asset_spec::{
+        AssetSpec, DimensionsSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec,
+        VisualSpec,
+    },
+    asset_version::{AssetVersion, Provenance, VersionSource},
+    conversation::{ConversationMessage, MessageRole},
+    gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
+    job::{Job, JobStatus, JobType},
+    project::{CreateProjectRequest, GameEngine, Project, ProjectStage, UpdateProjectRequest},
+};
+use crate::error::{LudiumError, Result};
+use crate::storage::repository::{
+    ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
+    ConversationRepository,
+    DesignGapRepository, GddRepository, JobRepository, ProjectRepository, ProvenanceRepository,
+    SettingsRepository,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct SqliteStorage {
+    pool: SqlitePool,
+}
+
+
+impl SqliteStorage {
+    pub async fn new<P: AsRef<Path>>(db_path: P) -> Result<Self> {
+        let path = db_path.as_ref();
+        let path_str = path.to_str().unwrap_or("ludium.db");
+
+        let pool = if path_str == ":memory:" {
+            let options = sqlx::sqlite::SqliteConnectOptions::from_str("sqlite::memory:")
+                .map_err(|e| LudiumError::Database(e.to_string()))?
+                .pragma("foreign_keys", "ON");
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .map_err(|e| LudiumError::Database(e.to_string()))?
+        } else {
+            // The desktop app and the MCP server open the same file concurrently:
+            // WAL lets readers run during writes, and the busy timeout makes writers wait
+            // instead of failing with "database is locked".
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(std::time::Duration::from_secs(10))
+                .pragma("foreign_keys", "ON");
+            SqlitePoolOptions::new()
+                .max_connections(5)
+                .connect_with(options)
+                .await
+                .map_err(|e| LudiumError::Database(e.to_string()))?
+        };
+
+        // Run migrations
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        // Backward compatibility migrations for existing disk databases
+        let _ = sqlx::query("ALTER TABLE design_gaps ADD COLUMN category TEXT").execute(&pool).await;
+        let _ = sqlx::query("ALTER TABLE design_gaps ADD COLUMN suggested_fix TEXT").execute(&pool).await;
+
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl ProjectRepository for SqliteStorage {
+    async fn create(&self, req: CreateProjectRequest) -> Result<Project> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let stage_str = req.stage.to_string();
+        let engine_str = req.engine.to_string();
+        let proj_path = req
+            .project_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let assets_path = req
+            .assets_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, stage, engine, project_path, assets_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(id.to_string())
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(&stage_str)
+        .bind(&engine_str)
+        .bind(&proj_path)
+        .bind(&assets_path)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(Project {
+            id,
+            name: req.name,
+            description: req.description,
+            stage: req.stage,
+            engine: req.engine,
+            project_path: req.project_path,
+            assets_path: req.assets_path,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get(&self, id: Uuid) -> Result<Option<Project>> {
+        let row = sqlx::query("SELECT * FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_project(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<Project>> {
+        let rows = sqlx::query("SELECT * FROM projects ORDER BY updated_at DESC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut projects = Vec::new();
+        for r in rows {
+            projects.push(parse_project(&r)?);
+        }
+        Ok(projects)
+    }
+
+    async fn update(&self, id: Uuid, req: UpdateProjectRequest) -> Result<Project> {
+        let mut proj = ProjectRepository::get(self, id)
+            .await?
+            .ok_or_else(|| LudiumError::NotFound("Project not found".into()))?;
+
+        if let Some(name) = req.name {
+            proj.name = name;
+        }
+        if let Some(desc) = req.description {
+            proj.description = desc;
+        }
+        if let Some(stage) = req.stage {
+            proj.stage = stage;
+        }
+        if let Some(engine) = req.engine {
+            proj.engine = engine;
+        }
+        if let Some(p) = req.project_path {
+            proj.project_path = p;
+        }
+        if let Some(a) = req.assets_path {
+            proj.assets_path = a;
+        }
+
+        proj.updated_at = Utc::now();
+
+        let stage_str = proj.stage.to_string();
+        let engine_str = proj.engine.to_string();
+        let proj_path = proj
+            .project_path
+            .as_ref()
+            .map(|p: &PathBuf| p.to_string_lossy().into_owned());
+        let assets_path = proj
+            .assets_path
+            .as_ref()
+            .map(|p: &PathBuf| p.to_string_lossy().into_owned());
+
+        sqlx::query(
+            "UPDATE projects SET name = ?, description = ?, stage = ?, engine = ?, project_path = ?, assets_path = ?, updated_at = ? WHERE id = ?"
+        )
+        .bind(&proj.name)
+        .bind(&proj.description)
+        .bind(&stage_str)
+        .bind(&engine_str)
+        .bind(&proj_path)
+        .bind(&assets_path)
+        .bind(proj.updated_at)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(proj)
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn parse_project(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let id = Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid UUID".into()))?;
+
+    let stage_str: String = row.try_get("stage").unwrap_or_else(|_| "Prototype".into());
+    let engine_str: String = row.try_get("engine").unwrap_or_else(|_| "Godot".into());
+
+    Ok(Project {
+        id,
+        name: row.try_get("name").unwrap_or_default(),
+        description: row.try_get("description").unwrap_or_default(),
+        stage: ProjectStage::from_str(&stage_str).unwrap_or(ProjectStage::Prototype),
+        engine: GameEngine::from_str(&engine_str).unwrap_or(GameEngine::Godot),
+        project_path: row
+            .try_get::<Option<String>, _>("project_path")
+            .unwrap_or(None)
+            .map(PathBuf::from),
+        assets_path: row
+            .try_get::<Option<String>, _>("assets_path")
+            .unwrap_or(None)
+            .map(PathBuf::from),
+        created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+        updated_at: row.try_get("updated_at").unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+#[async_trait]
+impl GddRepository for SqliteStorage {
+    async fn get_for_project(&self, project_id: Uuid) -> Result<Option<GameDesignDocument>> {
+        // Find GDD for project, then get sections
+        let row = sqlx::query("SELECT * FROM gdds WHERE project_id = ?")
+            .bind(project_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let gdd_row = match row {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+
+        let gdd_id_str: String = gdd_row
+            .try_get("id")
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        let gdd_id = Uuid::parse_str(&gdd_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid GDD UUID".into()))?;
+
+        let sections_rows =
+            sqlx::query("SELECT * FROM gdd_sections WHERE gdd_id = ? ORDER BY `order` ASC")
+                .bind(&gdd_id_str)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut sections = Vec::new();
+        for r in sections_rows {
+            let id_str: String = r
+                .try_get("id")
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+            let parent_id_str: Option<String> = r.try_get("parent_id").unwrap_or(None);
+            let status_str: String = r.try_get("status").unwrap_or_else(|_| "Draft".into());
+
+            sections.push(GddSection {
+                id: Uuid::parse_str(&id_str)
+                    .map_err(|_| LudiumError::Parse("Invalid section UUID".into()))?,
+                gdd_id,
+                parent_id: parent_id_str.and_then(|s| Uuid::parse_str(&s).ok()),
+                title: r.try_get("title").unwrap_or_default(),
+                content: r.try_get("content").unwrap_or_default(),
+                status: SectionStatus::from_str(&status_str).unwrap_or(SectionStatus::Draft),
+                order: r.try_get("order").unwrap_or(0),
+            });
+        }
+
+        Ok(Some(GameDesignDocument {
+            id: gdd_id,
+            project_id,
+            title: gdd_row.try_get("title").unwrap_or_default(),
+            tagline: gdd_row.try_get("tagline").unwrap_or(None),
+            description: gdd_row.try_get("description").unwrap_or(None),
+            genre: gdd_row.try_get("genre").unwrap_or(None),
+            style: gdd_row.try_get("style").unwrap_or(None),
+            sections,
+        }))
+    }
+
+    async fn save(&self, gdd: &GameDesignDocument) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        sqlx::query(
+            "INSERT INTO gdds (id, project_id, title, tagline, description, genre, style) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, tagline = excluded.tagline, description = excluded.description, genre = excluded.genre, style = excluded.style"
+        )
+        .bind(gdd.id.to_string())
+        .bind(gdd.project_id.to_string())
+        .bind(&gdd.title)
+        .bind(&gdd.tagline)
+        .bind(&gdd.description)
+        .bind(&gdd.genre)
+        .bind(&gdd.style)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let keep_ids: Vec<String> = gdd.sections.iter().map(|s| s.id.to_string()).collect();
+        if keep_ids.is_empty() {
+            sqlx::query("DELETE FROM gdd_sections WHERE gdd_id = ?")
+                .bind(gdd.id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+        } else {
+            let placeholders = keep_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let delete_query = format!(
+                "DELETE FROM gdd_sections WHERE gdd_id = ? AND id NOT IN ({})",
+                placeholders
+            );
+            let mut q = sqlx::query(&delete_query).bind(gdd.id.to_string());
+            for id in &keep_ids {
+                q = q.bind(id);
+            }
+            q.execute(&mut *tx)
+                .await
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+        }
+
+        for sec in &gdd.sections {
+            let status_str = sec.status.to_string();
+            let parent_id = sec.parent_id.map(|u| u.to_string());
+            sqlx::query(
+                "INSERT INTO gdd_sections (id, gdd_id, parent_id, title, content, status, `order`) VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, title = excluded.title, content = excluded.content, status = excluded.status, `order` = excluded.`order`"
+            )
+            .bind(sec.id.to_string())
+            .bind(gdd.id.to_string())
+            .bind(parent_id)
+            .bind(&sec.title)
+            .bind(&sec.content)
+            .bind(&status_str)
+            .bind(sec.order)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AssetRepository for SqliteStorage {
+    async fn get(&self, id: Uuid) -> Result<Option<Asset>> {
+        let row = sqlx::query("SELECT * FROM assets WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_asset(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Asset>> {
+        let rows = sqlx::query("SELECT * FROM assets WHERE project_id = ?")
+            .bind(project_id.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut assets = Vec::new();
+        for r in rows {
+            assets.push(parse_asset(&r)?);
+        }
+        Ok(assets)
+    }
+
+    async fn save(&self, asset: &Asset) -> Result<()> {
+        let type_str = asset.asset_type.to_string();
+        let cat_str = asset.category.to_string();
+        let status_str = asset.status.to_string();
+        let source_str = asset.source.to_string();
+        let cur_ver = asset.current_version_id.map(|u| u.to_string());
+
+        sqlx::query(
+            "INSERT INTO assets (id, project_id, name, asset_type, category, status, source, reusable, style, current_version_id, created_at, updated_at) 
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, asset_type = excluded.asset_type, category = excluded.category, status = excluded.status, source = excluded.source, reusable = excluded.reusable, style = excluded.style, current_version_id = excluded.current_version_id, updated_at = excluded.updated_at"
+        )
+        .bind(asset.id.to_string())
+        .bind(asset.project_id.to_string())
+        .bind(&asset.name)
+        .bind(&type_str)
+        .bind(&cat_str)
+        .bind(&status_str)
+        .bind(&source_str)
+        .bind(asset.reusable)
+        .bind(&asset.style)
+        .bind(cur_ver)
+        .bind(asset.created_at)
+        .bind(asset.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM assets WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn parse_asset(row: &sqlx::sqlite::SqliteRow) -> Result<Asset> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let proj_id_str: String = row
+        .try_get("project_id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+    let type_str: String = row
+        .try_get("asset_type")
+        .unwrap_or_else(|_| "Model3D".into());
+    let cat_str: String = row.try_get("category").unwrap_or_else(|_| "Props".into());
+    let status_str: String = row.try_get("status").unwrap_or_else(|_| "Planned".into());
+    let source_str: String = row.try_get("source").unwrap_or_else(|_| "AiPlanned".into());
+    let cur_ver_str: Option<String> = row.try_get("current_version_id").unwrap_or(None);
+
+    Ok(Asset {
+        id: Uuid::parse_str(&id_str)
+            .map_err(|_| LudiumError::Parse("Invalid asset UUID".into()))?,
+        project_id: Uuid::parse_str(&proj_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid project UUID".into()))?,
+        name: row.try_get("name").unwrap_or_default(),
+        asset_type: AssetType::from_str(&type_str).unwrap_or(AssetType::Model3D),
+        category: AssetCategory::from_str(&cat_str).unwrap_or(AssetCategory::Props),
+        status: AssetStatus::from_str(&status_str).unwrap_or(AssetStatus::Planned),
+        source: AssetSource::from_str(&source_str).unwrap_or(AssetSource::AiPlanned),
+        reusable: row.try_get("reusable").unwrap_or(false),
+        style: row.try_get("style").unwrap_or_default(),
+        current_version_id: cur_ver_str.and_then(|s| Uuid::parse_str(&s).ok()),
+        created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+        updated_at: row.try_get("updated_at").unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+#[async_trait]
+impl JobRepository for SqliteStorage {
+    async fn get(&self, id: Uuid) -> Result<Option<Job>> {
+        let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_job(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query("SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC")
+            .bind(project_id.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut jobs = Vec::new();
+        for r in rows {
+            jobs.push(parse_job(&r)?);
+        }
+        Ok(jobs)
+    }
+
+    async fn save(&self, job: &Job) -> Result<()> {
+        let type_str = job.job_type.to_string();
+        let status_str = job.status.to_string();
+        let asset_id = job.asset_id.map(|u| u.to_string());
+
+        sqlx::query(
+            "INSERT INTO jobs (id, project_id, asset_id, job_type, status, progress, error, created_at, started_at, completed_at, worker_job_id, heartbeat_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET asset_id = excluded.asset_id, status = excluded.status, progress = excluded.progress, error = excluded.error, started_at = excluded.started_at, completed_at = excluded.completed_at, worker_job_id = excluded.worker_job_id, heartbeat_at = excluded.heartbeat_at"
+        )
+        .bind(job.id.to_string())
+        .bind(job.project_id.to_string())
+        .bind(asset_id)
+        .bind(&type_str)
+        .bind(&status_str)
+        .bind(job.progress)
+        .bind(&job.error)
+        .bind(job.created_at)
+        .bind(job.started_at)
+        .bind(job.completed_at)
+        .bind(&job.worker_job_id)
+        .bind(job.heartbeat_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn fail_stale_jobs(&self, cutoff: DateTime<Utc>, reason: &str) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE jobs SET status = 'Failed', error = ?, completed_at = ?
+             WHERE status NOT IN ('Ready', 'Failed', 'Cancelled')
+               AND COALESCE(heartbeat_at, created_at) < ?",
+        )
+        .bind(reason)
+        .bind(Utc::now())
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+}
+
+fn parse_job(row: &sqlx::sqlite::SqliteRow) -> Result<Job> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let proj_id_str: String = row
+        .try_get("project_id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let asset_id_str: Option<String> = row.try_get("asset_id").unwrap_or(None);
+
+    let type_str: String = row
+        .try_get("job_type")
+        .unwrap_or_else(|_| "Generate3D".into());
+    let status_str: String = row.try_get("status").unwrap_or_else(|_| "Queued".into());
+
+    Ok(Job {
+        id: Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid job UUID".into()))?,
+        project_id: Uuid::parse_str(&proj_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid project UUID".into()))?,
+        asset_id: asset_id_str.and_then(|s| Uuid::parse_str(&s).ok()),
+        job_type: JobType::from_str(&type_str).unwrap_or(JobType::Generate3D),
+        status: JobStatus::from_str(&status_str).unwrap_or(JobStatus::Queued),
+        progress: row.try_get("progress").unwrap_or(0.0),
+        error: row.try_get("error").unwrap_or(None),
+        created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+        started_at: row.try_get("started_at").unwrap_or(None),
+        completed_at: row.try_get("completed_at").unwrap_or(None),
+        worker_job_id: row.try_get("worker_job_id").unwrap_or(None),
+        heartbeat_at: row.try_get("heartbeat_at").unwrap_or(None),
+    })
+}
+
+#[async_trait]
+impl AssetSpecRepository for SqliteStorage {
+    async fn get_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetSpec>> {
+        let row = sqlx::query("SELECT * FROM asset_specs WHERE asset_id = ?")
+            .bind(asset_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        row.map(|r| parse_asset_spec(&r)).transpose()
+    }
+
+    async fn save_spec(&self, spec: &AssetSpec) -> Result<()> {
+        let to_json =
+            |v: serde_json::Result<String>| v.map_err(|e| LudiumError::Parse(e.to_string()));
+        let dims = spec.dimensions.as_ref();
+        sqlx::query(
+            "INSERT INTO asset_specs (id, asset_id, description, visual_style, visual_references,
+                geometry_target, geometry_max_triangles, geometry_manifold_preferred,
+                dimensions_height, dimensions_width, dimensions_depth, textures_resolution,
+                textures_pbr, engine_targets, preferred_generation_mode, reference_image_ids)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(asset_id) DO UPDATE SET
+                description = excluded.description, visual_style = excluded.visual_style,
+                visual_references = excluded.visual_references, geometry_target = excluded.geometry_target,
+                geometry_max_triangles = excluded.geometry_max_triangles,
+                geometry_manifold_preferred = excluded.geometry_manifold_preferred,
+                dimensions_height = excluded.dimensions_height, dimensions_width = excluded.dimensions_width,
+                dimensions_depth = excluded.dimensions_depth, textures_resolution = excluded.textures_resolution,
+                textures_pbr = excluded.textures_pbr, engine_targets = excluded.engine_targets,
+                preferred_generation_mode = excluded.preferred_generation_mode,
+                reference_image_ids = excluded.reference_image_ids",
+        )
+        .bind(spec.id.to_string())
+        .bind(spec.asset_id.to_string())
+        .bind(&spec.description)
+        .bind(&spec.visual.style)
+        .bind(to_json(serde_json::to_string(&spec.visual.references))?)
+        .bind(spec.geometry.target.to_string())
+        .bind(spec.geometry.max_triangles.map(|v| v as i64))
+        .bind(spec.geometry.manifold_preferred)
+        .bind(dims.and_then(|d| d.height_m))
+        .bind(dims.and_then(|d| d.width_m))
+        .bind(dims.and_then(|d| d.depth_m))
+        .bind(spec.textures.resolution as i64)
+        .bind(spec.textures.pbr)
+        .bind(to_json(serde_json::to_string(&spec.engine_targets))?)
+        .bind(spec.preferred_generation_mode.to_string())
+        .bind(to_json(serde_json::to_string(&spec.reference_image_ids))?)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn parse_asset_spec(row: &sqlx::sqlite::SqliteRow) -> Result<AssetSpec> {
+    let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+    fn json<T: serde::de::DeserializeOwned>(name: &str, raw: String) -> Result<T> {
+        serde_json::from_str(&raw)
+            .map_err(|e| LudiumError::Parse(format!("asset_specs.{name}: {e}")))
+    }
+    let uuid = |raw: String| {
+        Uuid::parse_str(&raw).map_err(|_| LudiumError::Parse("Invalid asset spec UUID".into()))
+    };
+
+    let height: Option<f32> = row.try_get("dimensions_height").map_err(db)?;
+    let width: Option<f32> = row.try_get("dimensions_width").map_err(db)?;
+    let depth: Option<f32> = row.try_get("dimensions_depth").map_err(db)?;
+    let max_tris: Option<i64> = row.try_get("geometry_max_triangles").map_err(db)?;
+    let target: String = row.try_get("geometry_target").map_err(db)?;
+    let mode: String = row.try_get("preferred_generation_mode").map_err(db)?;
+    let resolution: i64 = row.try_get("textures_resolution").map_err(db)?;
+
+    Ok(AssetSpec {
+        id: uuid(row.try_get("id").map_err(db)?)?,
+        asset_id: uuid(row.try_get("asset_id").map_err(db)?)?,
+        description: row.try_get("description").map_err(db)?,
+        visual: VisualSpec {
+            style: row.try_get("visual_style").map_err(db)?,
+            references: json("visual_references", row.try_get("visual_references").map_err(db)?)?,
+        },
+        geometry: GeometrySpec {
+            target: GeometryTarget::from_str(&target)
+                .map_err(|_| LudiumError::Parse(format!("Unknown geometry target '{target}'")))?,
+            max_triangles: max_tris.map(|v| v as u32),
+            manifold_preferred: row.try_get("geometry_manifold_preferred").map_err(db)?,
+        },
+        dimensions: (height.is_some() || width.is_some() || depth.is_some()).then_some(
+            DimensionsSpec {
+                height_m: height,
+                width_m: width,
+                depth_m: depth,
+            },
+        ),
+        textures: TextureSpec {
+            resolution: resolution as u32,
+            pbr: row.try_get("textures_pbr").map_err(db)?,
+        },
+        engine_targets: json("engine_targets", row.try_get("engine_targets").map_err(db)?)?,
+        preferred_generation_mode: GenerationMode::from_str(&mode)
+            .map_err(|_| LudiumError::Parse(format!("Unknown generation mode '{mode}'")))?,
+        reference_image_ids: json(
+            "reference_image_ids",
+            row.try_get("reference_image_ids").map_err(db)?,
+        )?,
+    })
+}
+
+#[async_trait]
+impl ConversationRepository for SqliteStorage {
+    async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<ConversationMessage>> {
+        let rows = sqlx::query(
+            "SELECT * FROM conversation_messages WHERE project_id = ? ORDER BY created_at ASC",
+        )
+        .bind(project_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut msgs = Vec::new();
+        for r in rows {
+            let id_str: String = r
+                .try_get("id")
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+            let role_str: String = r.try_get("role").unwrap_or_else(|_| "User".into());
+
+            let metadata_str: Option<String> = r.try_get("metadata").unwrap_or(None);
+            let metadata = metadata_str.and_then(|s| serde_json::from_str(&s).ok());
+
+            msgs.push(ConversationMessage {
+                id: Uuid::parse_str(&id_str)
+                    .map_err(|_| LudiumError::Parse("Invalid message UUID".into()))?,
+                project_id,
+                role: MessageRole::from_str(&role_str).unwrap_or(MessageRole::User),
+                content: r.try_get("content").unwrap_or_default(),
+                metadata,
+                created_at: r.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+            });
+        }
+        Ok(msgs)
+    }
+
+    async fn list_recent(&self, project_id: Uuid, limit: u64) -> Result<Vec<ConversationMessage>> {
+        let rows = sqlx::query(
+            "SELECT * FROM (SELECT * FROM conversation_messages WHERE project_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC"
+        )
+        .bind(project_id.to_string())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut msgs = Vec::new();
+        for r in rows {
+            let id_str: String = r
+                .try_get("id")
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+            let role_str: String = r.try_get("role").unwrap_or_else(|_| "User".into());
+
+            let metadata_str: Option<String> = r.try_get("metadata").unwrap_or(None);
+            let metadata = metadata_str.and_then(|s| serde_json::from_str(&s).ok());
+
+            msgs.push(ConversationMessage {
+                id: Uuid::parse_str(&id_str)
+                    .map_err(|_| LudiumError::Parse("Invalid message UUID".into()))?,
+                project_id,
+                role: MessageRole::from_str(&role_str).unwrap_or(MessageRole::User),
+                content: r.try_get("content").unwrap_or_default(),
+                metadata,
+                created_at: r.try_get("created_at").unwrap_or_else(|_| Utc::now()),
+            });
+        }
+        Ok(msgs)
+    }
+
+    async fn add_message(&self, message: &ConversationMessage) -> Result<()> {
+        let role_str = message.role.to_string();
+        let metadata_str = message
+            .metadata
+            .as_ref()
+            .map(|v| serde_json::to_string(v).unwrap_or_default());
+
+        sqlx::query(
+            "INSERT INTO conversation_messages (id, project_id, role, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .bind(message.id.to_string())
+        .bind(message.project_id.to_string())
+        .bind(&role_str)
+        .bind(&message.content)
+        .bind(metadata_str)
+        .bind(message.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ArtStyleRepository for SqliteStorage {
+    async fn get_for_project(&self, project_id: Uuid) -> Result<Option<ArtStyleGuide>> {
+        let row = sqlx::query("SELECT * FROM art_style_guides WHERE project_id = ?")
+            .bind(project_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            let id_str: String = r
+                .try_get("id")
+                .map_err(|e| LudiumError::Database(e.to_string()))?;
+            let ref_ids_str: String = r
+                .try_get("reference_image_ids")
+                .unwrap_or_else(|_| "[]".into());
+            let ref_ids: Vec<Uuid> = serde_json::from_str(&ref_ids_str).unwrap_or_default();
+
+            Ok(Some(ArtStyleGuide {
+                id: Uuid::parse_str(&id_str)
+                    .map_err(|_| LudiumError::Parse("Invalid art style UUID".into()))?,
+                project_id,
+                style_description: r.try_get("style_description").unwrap_or_default(),
+                geometry: r.try_get("geometry").unwrap_or_default(),
+                textures: r.try_get("textures").unwrap_or_default(),
+                characters: r.try_get("characters").unwrap_or_default(),
+                environment: r.try_get("environment").unwrap_or_default(),
+                avoid: r.try_get("avoid").unwrap_or_default(),
+                reference_image_ids: ref_ids,
+                updated_at: r.try_get("updated_at").unwrap_or_else(|_| Utc::now()),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn save(&self, style: &ArtStyleGuide) -> Result<()> {
+        let ref_ids_json =
+            serde_json::to_string(&style.reference_image_ids).unwrap_or_else(|_| "[]".into());
+
+        sqlx::query(
+            "INSERT INTO art_style_guides (id, project_id, style_description, geometry, textures, characters, environment, avoid, reference_image_ids, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                style_description = excluded.style_description,
+                geometry = excluded.geometry,
+                textures = excluded.textures,
+                characters = excluded.characters,
+                environment = excluded.environment,
+                avoid = excluded.avoid,
+                reference_image_ids = excluded.reference_image_ids,
+                updated_at = excluded.updated_at"
+        )
+        .bind(style.id.to_string())
+        .bind(style.project_id.to_string())
+        .bind(&style.style_description)
+        .bind(&style.geometry)
+        .bind(&style.textures)
+        .bind(&style.characters)
+        .bind(&style.environment)
+        .bind(&style.avoid)
+        .bind(ref_ids_json)
+        .bind(style.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+}
+
+fn parse_asset_version(row: &sqlx::sqlite::SqliteRow) -> Result<AssetVersion> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let asset_id_str: String = row
+        .try_get("asset_id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let ver_num: i64 = row
+        .try_get("version_number")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let source_str: String = row.try_get("source").unwrap_or_else(|_| "Generated".into());
+    let file_path: String = row.try_get("file_path").unwrap_or_default();
+    let file_format: String = row.try_get("file_format").unwrap_or_else(|_| "glb".into());
+    let created_at: chrono::DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+
+    Ok(AssetVersion {
+        id: Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
+        asset_id: Uuid::parse_str(&asset_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid asset UUID".into()))?,
+        version_number: ver_num as u32,
+        source: VersionSource::from_str(&source_str).unwrap_or(VersionSource::Generated),
+        file_path,
+        file_format,
+        created_at,
+    })
+}
+
+fn parse_provenance(row: &sqlx::sqlite::SqliteRow) -> Result<Provenance> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let version_id_str: String = row
+        .try_get("version_id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let generator: String = row.try_get("generator").unwrap_or_default();
+    let model: String = row.try_get("model").unwrap_or_default();
+    let model_version: String = row.try_get("model_version").unwrap_or_default();
+    let seed: Option<i64> = row.try_get("seed").unwrap_or(None);
+    let prompt: String = row.try_get("prompt").unwrap_or_default();
+    let spec_ver: i64 = row.try_get("asset_spec_version").unwrap_or(1);
+    let ref_imgs_str: String = row.try_get("reference_images").unwrap_or_else(|_| "[]".into());
+    let gen_params_str: String = row
+        .try_get("generation_parameters")
+        .unwrap_or_else(|_| "{}".into());
+    let proc_pipe_str: String = row
+        .try_get("processing_pipeline")
+        .unwrap_or_else(|_| "[]".into());
+    let created_at: chrono::DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+
+    Ok(Provenance {
+        id: Uuid::parse_str(&id_str)
+            .map_err(|_| LudiumError::Parse("Invalid provenance UUID".into()))?,
+        version_id: Uuid::parse_str(&version_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
+        generator,
+        model,
+        model_version,
+        seed,
+        prompt,
+        asset_spec_version: spec_ver as u32,
+        reference_images: serde_json::from_str(&ref_imgs_str).unwrap_or_default(),
+        generation_parameters: serde_json::from_str(&gen_params_str)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        processing_pipeline: serde_json::from_str(&proc_pipe_str).unwrap_or_default(),
+        created_at,
+    })
+}
+
+fn parse_design_gap(row: &sqlx::sqlite::SqliteRow) -> Result<DesignGap> {
+    let id_str: String = row
+        .try_get("id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let gdd_id_str: String = row
+        .try_get("gdd_id")
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+    let title: String = row.try_get("title").unwrap_or_default();
+    let description: String = row.try_get("description").unwrap_or_default();
+    let sev_str: String = row.try_get("severity").unwrap_or_else(|_| "Medium".into());
+
+    let category_str: Option<String> = row.try_get::<Option<String>, _>("category").unwrap_or_default();
+    let fix_str: Option<String> = row.try_get::<Option<String>, _>("suggested_fix").unwrap_or_default();
+
+    Ok(DesignGap {
+        id: Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid gap UUID".into()))?,
+        gdd_id: Uuid::parse_str(&gdd_id_str)
+            .map_err(|_| LudiumError::Parse("Invalid GDD UUID".into()))?,
+        title,
+        description,
+        severity: GapSeverity::from_str(&sev_str).unwrap_or(GapSeverity::Medium),
+        category: category_str,
+        suggested_fix: fix_str,
+    })
+}
+
+#[async_trait]
+impl AssetVersionRepository for SqliteStorage {
+    async fn get(&self, id: Uuid) -> Result<Option<AssetVersion>> {
+        let row = sqlx::query("SELECT * FROM asset_versions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_asset_version(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn list_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetVersion>> {
+        let rows = sqlx::query(
+            "SELECT * FROM asset_versions WHERE asset_id = ? ORDER BY version_number ASC",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(parse_asset_version(&r)?);
+        }
+        Ok(list)
+    }
+
+    async fn get_latest_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetVersion>> {
+        let row = sqlx::query(
+            "SELECT * FROM asset_versions WHERE asset_id = ? ORDER BY version_number DESC LIMIT 1",
+        )
+        .bind(asset_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_asset_version(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn create_version(&self, version: &AssetVersion) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO asset_versions (id, asset_id, version_number, source, file_path, file_format, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                version_number = excluded.version_number,
+                source = excluded.source,
+                file_path = excluded.file_path,
+                file_format = excluded.file_format",
+        )
+        .bind(version.id.to_string())
+        .bind(version.asset_id.to_string())
+        .bind(version.version_number as i64)
+        .bind(version.source.to_string())
+        .bind(&version.file_path)
+        .bind(&version.file_format)
+        .bind(version.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ProvenanceRepository for SqliteStorage {
+    async fn get_for_version(&self, version_id: Uuid) -> Result<Option<Provenance>> {
+        let row = sqlx::query("SELECT * FROM provenance WHERE version_id = ?")
+            .bind(version_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            Ok(Some(parse_provenance(&r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn save(&self, prov: &Provenance) -> Result<()> {
+        let ref_imgs_json =
+            serde_json::to_string(&prov.reference_images).unwrap_or_else(|_| "[]".into());
+        let gen_params_json =
+            serde_json::to_string(&prov.generation_parameters).unwrap_or_else(|_| "{}".into());
+        let proc_pipe_json =
+            serde_json::to_string(&prov.processing_pipeline).unwrap_or_else(|_| "[]".into());
+
+        sqlx::query(
+            "INSERT INTO provenance (id, version_id, generator, model, model_version, seed, prompt, asset_spec_version, reference_images, generation_parameters, processing_pipeline, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                generator = excluded.generator,
+                model = excluded.model,
+                model_version = excluded.model_version,
+                seed = excluded.seed,
+                prompt = excluded.prompt,
+                asset_spec_version = excluded.asset_spec_version,
+                reference_images = excluded.reference_images,
+                generation_parameters = excluded.generation_parameters,
+                processing_pipeline = excluded.processing_pipeline",
+        )
+        .bind(prov.id.to_string())
+        .bind(prov.version_id.to_string())
+        .bind(&prov.generator)
+        .bind(&prov.model)
+        .bind(&prov.model_version)
+        .bind(prov.seed)
+        .bind(&prov.prompt)
+        .bind(prov.asset_spec_version as i64)
+        .bind(ref_imgs_json)
+        .bind(gen_params_json)
+        .bind(proc_pipe_json)
+        .bind(prov.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DesignGapRepository for SqliteStorage {
+    async fn list_for_gdd(&self, gdd_id: Uuid) -> Result<Vec<DesignGap>> {
+        let rows = sqlx::query("SELECT * FROM design_gaps WHERE gdd_id = ?")
+            .bind(gdd_id.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(parse_design_gap(&r)?);
+        }
+        Ok(list)
+    }
+
+    async fn save_gaps(&self, gdd_id: Uuid, gaps: &[DesignGap]) -> Result<()> {
+        sqlx::query("DELETE FROM design_gaps WHERE gdd_id = ?")
+            .bind(gdd_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        for gap in gaps {
+            sqlx::query(
+                "INSERT INTO design_gaps (id, gdd_id, title, description, severity, category, suggested_fix) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(gap.id.to_string())
+            .bind(gap.gdd_id.to_string())
+            .bind(&gap.title)
+            .bind(&gap.description)
+            .bind(gap.severity.to_string())
+            .bind(&gap.category)
+            .bind(&gap.suggested_fix)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SettingsRepository for SqliteStorage {
+    async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM app_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        if let Some(r) = row {
+            let val: String = r.try_get("value").unwrap_or_default();
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn get_all_settings(&self) -> Result<HashMap<String, String>> {
+        let rows = sqlx::query("SELECT key, value FROM app_settings")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+
+        let mut map = HashMap::new();
+        for r in rows {
+            let k: String = r.try_get("key").unwrap_or_default();
+            let v: String = r.try_get("value").unwrap_or_default();
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        asset::{AssetCategory, AssetSource, AssetStatus, AssetType},
+        asset_version::{AssetVersion, Provenance, VersionSource},
+        conversation::MessageRole,
+        gdd::{DesignGap, GapSeverity, GddSection, SectionStatus},
+        job::{JobStatus, JobType},
+        project::{CreateProjectRequest, GameEngine, ProjectStage},
+    };
+
+    #[tokio::test]
+    async fn test_sqlite_storage_lifecycle() {
+        let storage = SqliteStorage::new(":memory:")
+
+            .await
+            .expect("failed to init in-memory sqlite");
+
+        // Create project
+        let project = storage
+            .create(CreateProjectRequest {
+                name: "Test Project".into(),
+                description: "Test Desc".into(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .expect("failed to create project");
+
+        assert_eq!(project.name, "Test Project");
+
+        // List projects
+        let list = storage.list().await.expect("failed to list projects");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, project.id);
+
+        // Get project
+        let fetched: Option<Project> = ProjectRepository::get(&storage, project.id)
+            .await
+            .expect("failed to get project");
+        assert!(fetched.is_some());
+        assert_eq!(fetched.unwrap().id, project.id);
+
+        // Test GDD Repository
+        let gdd_id = Uuid::new_v4();
+        let gdd = GameDesignDocument {
+            id: gdd_id,
+            project_id: project.id,
+            title: "Test GDD".into(),
+            tagline: Some("A grand adventure".into()),
+            description: Some("Design doc description".into()),
+            genre: Some("RPG".into()),
+            style: Some("Grimdark".into()),
+            sections: vec![GddSection {
+                id: Uuid::new_v4(),
+                gdd_id,
+                parent_id: None,
+                title: "Section 1".into(),
+                content: "Content 1".into(),
+                status: SectionStatus::InProgress,
+                order: 1,
+            }],
+        };
+        GddRepository::save(&storage, &gdd).await.expect("save gdd");
+        let fetched_gdd = GddRepository::get_for_project(&storage, project.id)
+            .await
+            .expect("get gdd")
+            .expect("gdd must exist");
+        assert_eq!(fetched_gdd.title, "Test GDD");
+        assert_eq!(fetched_gdd.sections.len(), 1);
+        assert_eq!(fetched_gdd.sections[0].title, "Section 1");
+
+        // Test Asset Repository
+        let asset_id = Uuid::new_v4();
+        let asset = Asset {
+            id: asset_id,
+            project_id: project.id,
+            name: "Roman Pillar".into(),
+            asset_type: AssetType::Prop,
+            category: AssetCategory::Buildings,
+            status: AssetStatus::Planned,
+            source: AssetSource::AiPlanned,
+            reusable: true,
+            style: "Classical".into(),
+            current_version_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        AssetRepository::save(&storage, &asset)
+            .await
+            .expect("save asset");
+        let asset_list = AssetRepository::list_for_project(&storage, project.id)
+            .await
+            .expect("list assets");
+        assert_eq!(asset_list.len(), 1);
+        assert_eq!(asset_list[0].name, "Roman Pillar");
+        let fetched_asset = AssetRepository::get(&storage, asset_id)
+            .await
+            .expect("get asset")
+            .expect("asset exists");
+        assert_eq!(fetched_asset.id, asset_id);
+
+        // Test Job Repository
+        let job_id = Uuid::new_v4();
+        let job = Job {
+            id: job_id,
+            project_id: project.id,
+            asset_id: Some(asset_id),
+            job_type: JobType::Generate3D,
+            status: JobStatus::Queued,
+            progress: 0.0,
+            error: None,
+            created_at: Utc::now(),
+            started_at: None,
+            completed_at: None,
+            worker_job_id: None,
+            heartbeat_at: None,
+        };
+        JobRepository::save(&storage, &job).await.expect("save job");
+        let job_list = JobRepository::list_for_project(&storage, project.id)
+            .await
+            .expect("list jobs");
+        assert_eq!(job_list.len(), 1);
+        assert_eq!(job_list[0].id, job_id);
+
+        // Asset and worker linkage survive an update (asset_id used to be dropped on conflict)
+        let mut linked = job_list[0].clone();
+        linked.worker_job_id = Some("worker-123".into());
+        linked.heartbeat_at = Some(Utc::now());
+        JobRepository::save(&storage, &linked).await.expect("update job");
+        let reloaded = JobRepository::get(&storage, job_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.worker_job_id.as_deref(), Some("worker-123"));
+        assert_eq!(reloaded.asset_id, Some(asset_id));
+
+        // Fresh heartbeat: not stale. Cutoff in the future: stale -> Failed.
+        let n = JobRepository::fail_stale_jobs(&storage, Utc::now() - chrono::Duration::minutes(5), "gone")
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        let n = JobRepository::fail_stale_jobs(&storage, Utc::now() + chrono::Duration::minutes(5), "gone")
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let failed = JobRepository::get(&storage, job_id).await.unwrap().unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("gone"));
+
+        // Asset spec round-trip and upsert (one spec per asset)
+        let mut spec = AssetSpec {
+            id: Uuid::new_v4(),
+            asset_id,
+            description: "Wooden barrel".into(),
+            visual: VisualSpec {
+                style: "Stylized".into(),
+                references: vec!["PBR".into()],
+            },
+            geometry: GeometrySpec {
+                target: GeometryTarget::GameReady,
+                max_triangles: Some(8000),
+                manifold_preferred: true,
+            },
+            dimensions: Some(DimensionsSpec {
+                height_m: Some(1.1),
+                width_m: None,
+                depth_m: None,
+            }),
+            textures: TextureSpec {
+                resolution: 2048,
+                pbr: true,
+            },
+            engine_targets: vec![GameEngine::Godot],
+            preferred_generation_mode: GenerationMode::ImageTo3D,
+            reference_image_ids: vec![],
+        };
+        AssetSpecRepository::save_spec(&storage, &spec).await.expect("save spec");
+        spec.description = "Wooden barrel, iron bands".into();
+        AssetSpecRepository::save_spec(&storage, &spec).await.expect("upsert spec");
+        let loaded = AssetSpecRepository::get_for_asset(&storage, asset_id)
+            .await
+            .unwrap()
+            .expect("spec");
+        assert_eq!(loaded.description, "Wooden barrel, iron bands");
+        assert_eq!(loaded.geometry.max_triangles, Some(8000));
+        assert_eq!(loaded.engine_targets, vec![GameEngine::Godot]);
+        assert_eq!(loaded.dimensions.unwrap().height_m, Some(1.1));
+
+        // Test Conversation Repository
+        let msg = ConversationMessage {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            role: MessageRole::User,
+            content: "Hello AI".into(),
+            metadata: None,
+            created_at: Utc::now(),
+        };
+        ConversationRepository::add_message(&storage, &msg)
+            .await
+            .expect("add msg");
+        let msgs = ConversationRepository::list_for_project(&storage, project.id)
+            .await
+            .expect("list msgs");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "Hello AI");
+
+        // Test Art Style Repository
+        let style = ArtStyleGuide {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            style_description: "Classical Roman".into(),
+            geometry: "Clean manifold".into(),
+            textures: "PBR".into(),
+            characters: "Roman Legionnaires".into(),
+            environment: "Marble Forum".into(),
+            avoid: "Neon colors".into(),
+            reference_image_ids: vec![],
+            updated_at: Utc::now(),
+        };
+        ArtStyleRepository::save(&storage, &style)
+            .await
+            .expect("save art style");
+        let fetched_style = ArtStyleRepository::get_for_project(&storage, project.id)
+            .await
+            .expect("get art style")
+            .expect("style must exist");
+        assert_eq!(fetched_style.style_description, "Classical Roman");
+
+        // Test AssetVersion and Provenance Repository
+        let version_id = Uuid::new_v4();
+        let version = AssetVersion {
+            id: version_id,
+            asset_id,
+            version_number: 1,
+            source: VersionSource::Generated,
+            file_path: "data/assets/roman_pillar_v1.glb".into(),
+            file_format: "glb".into(),
+            created_at: Utc::now(),
+        };
+        AssetVersionRepository::create_version(&storage, &version)
+            .await
+            .expect("save asset version");
+
+        let versions = AssetVersionRepository::list_for_asset(&storage, asset_id)
+            .await
+            .expect("list versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version_number, 1);
+
+        let latest_ver = AssetVersionRepository::get_latest_for_asset(&storage, asset_id)
+            .await
+            .expect("get latest version")
+            .expect("must exist");
+        assert_eq!(latest_ver.id, version_id);
+
+        let prov = Provenance {
+            id: Uuid::new_v4(),
+            version_id,
+            generator: "trellis".into(),
+            model: "microsoft/TRELLIS-image-large".into(),
+            model_version: "v1".into(),
+            seed: Some(42),
+            prompt: "Roman pillar".into(),
+            asset_spec_version: 1,
+            reference_images: vec!["ref1.png".into()],
+            generation_parameters: serde_json::json!({"steps": 30}),
+            processing_pipeline: vec!["generate".into(), "decimate".into()],
+            created_at: Utc::now(),
+        };
+        ProvenanceRepository::save(&storage, &prov)
+            .await
+            .expect("save provenance");
+        let fetched_prov = ProvenanceRepository::get_for_version(&storage, version_id)
+            .await
+            .expect("get provenance")
+            .expect("must exist");
+        assert_eq!(fetched_prov.generator, "trellis");
+        assert_eq!(fetched_prov.seed, Some(42));
+
+        // Test DesignGap Repository
+        let gdd = GddRepository::get_for_project(&storage, project.id)
+            .await
+            .expect("get gdd")
+            .expect("gdd must exist");
+        let gaps = vec![DesignGap {
+            id: Uuid::new_v4(),
+            gdd_id: gdd.id,
+            title: "Missing Combat Poise Rules".into(),
+            description: "No balance specification for heavy armor poise damage".into(),
+            severity: GapSeverity::High,
+            category: Some("Combat".into()),
+            suggested_fix: Some("Define poise formulas and stagger thresholds".into()),
+        }];
+        DesignGapRepository::save_gaps(&storage, gdd.id, &gaps)
+            .await
+            .expect("save gaps");
+        let fetched_gaps = DesignGapRepository::list_for_gdd(&storage, gdd.id)
+            .await
+            .expect("list gaps");
+        assert_eq!(fetched_gaps.len(), 1);
+        assert_eq!(fetched_gaps[0].severity, GapSeverity::High);
+        assert_eq!(fetched_gaps[0].category.as_deref(), Some("Combat"));
+        assert_eq!(fetched_gaps[0].suggested_fix.as_deref(), Some("Define poise formulas and stagger thresholds"));
+
+        // Test Settings Repository
+        SettingsRepository::set_setting(&storage, "blender_path", "C:\\Blender\\blender.exe")
+            .await
+            .expect("save setting");
+        let fetched_setting = SettingsRepository::get_setting(&storage, "blender_path")
+            .await
+            .expect("get setting")
+            .expect("must exist");
+        assert_eq!(fetched_setting, "C:\\Blender\\blender.exe");
+
+        let all_settings = SettingsRepository::get_all_settings(&storage)
+            .await
+            .expect("get all settings");
+        assert_eq!(all_settings.get("blender_path").map(|s| s.as_str()), Some("C:\\Blender\\blender.exe"));
+    }
+}
+

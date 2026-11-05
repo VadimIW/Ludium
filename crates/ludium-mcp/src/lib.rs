@@ -1,0 +1,823 @@
+//! Ludium MCP Server
+//!
+//! Model Context Protocol (MCP) server implementing JSON-RPC 2.0 over stdio
+//! and HTTP/SSE transports, connecting external AI agents directly to Ludium's
+//! game design, asset planning, and 3D generation capabilities.
+
+pub mod protocol;
+pub mod server;
+pub mod tools;
+
+pub use protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, ToolCallResult, ToolDefinition};
+pub use server::McpServer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ludium_api::app_state::AppState;
+    use ludium_core::{
+        domain::project::{CreateProjectRequest, GameEngine, ProjectStage},
+        storage::{repository::ProjectRepository, sqlite::SqliteStorage},
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    async fn setup_test_server() -> (McpServer, uuid::Uuid) {
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let state = AppState::new(Arc::new(storage));
+
+        let project = state
+            .storage
+            .create(CreateProjectRequest {
+                name: "MCP Test Project".into(),
+                description: "Testing MCP protocol and tools".into(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+
+        state.set_current_project(project.id).await;
+
+        // Tests never reach a real LLM: point the provider at a closed port
+        ludium_core::storage::repository::SettingsRepository::set_setting(
+            state.storage.as_ref(),
+            "llm_base_url",
+            "http://127.0.0.1:9",
+        )
+        .await
+        .unwrap();
+
+        let _ = ludium_api::services::gdd_service::create_default_gdd(
+            &state,
+            project.id,
+            &project.name,
+        )
+        .await;
+
+        (McpServer::new(state), project.id)
+    }
+
+    #[tokio::test]
+    async fn test_mcp_initialize() {
+        let (server, _) = setup_test_server().await;
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        });
+
+        let resp_str = server
+            .handle_message(&req.to_string())
+            .await
+            .expect("response expected");
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["serverInfo"]["name"], "ludium-mcp");
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tools_list() {
+        let (server, _) = setup_test_server().await;
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+
+        let resp_str = server.handle_message(&req.to_string()).await.unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        assert!(tools.len() >= 16);
+
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"game.get_project"));
+        assert!(names.contains(&"game.get_design"));
+        assert!(names.contains(&"game.update_design"));
+        assert!(names.contains(&"asset.list"));
+        assert!(names.contains(&"asset.get"));
+        assert!(names.contains(&"asset.create"));
+        assert!(names.contains(&"asset.update"));
+        assert!(names.contains(&"asset.search"));
+        assert!(names.contains(&"asset.generate_spec"));
+        assert!(names.contains(&"asset.generate"));
+        assert!(names.contains(&"asset.optimize"));
+        assert!(names.contains(&"asset.inspect"));
+        assert!(names.contains(&"asset.export"));
+
+        assert!(names.contains(&"asset.decimate"));
+        assert!(names.contains(&"asset.lod"));
+        assert!(names.contains(&"asset.scan"));
+        assert!(names.contains(&"game.audit"));
+        assert!(names.contains(&"style.get"));
+        assert!(names.contains(&"style.update"));
+        assert!(names.contains(&"jobs.list"));
+        assert!(names.contains(&"jobs.get"));
+    }
+
+
+    #[tokio::test]
+    async fn test_mcp_game_and_asset_workflow() {
+        let (server, project_id) = setup_test_server().await;
+
+        // 1. game.get_project
+        let get_proj_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "game.get_project",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&get_proj_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("MCP Test Project")
+        );
+
+        // 2. game.get_design
+        let get_gdd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "game.get_design",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&get_gdd_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Core Loop")
+        );
+
+        // 3. asset.create
+        let create_asset_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.create",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "name": "Praetorian Shield",
+                    "asset_type": "Weapon",
+                    "category": "Weapons"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&create_asset_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let created_asset: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let asset_id = created_asset["id"].as_str().unwrap();
+
+        // 4. asset.get
+        let get_asset_req = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.get",
+                "arguments": { "id": asset_id }
+            }
+        });
+        let res_str = server
+            .handle_message(&get_asset_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Praetorian Shield")
+        );
+
+        // 5. asset.search
+        let search_req = json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.search",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "query": "Shield"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&search_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Praetorian Shield")
+        );
+
+        // 6. asset.generate_spec
+        let spec_req = json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.generate_spec",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "title": "Praetorian Shield",
+                    "category": "Weapons",
+                    "asset_id": asset_id
+                }
+            }
+        });
+        let res_str = server.handle_message(&spec_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        // Spec writing needs the LLM; without one the agent gets a clear error
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("needs the LLM")
+        );
+
+        // 7. style.get and style.update
+        let style_get_req = json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "style.get",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&style_get_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+
+        let style_upd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "style.update",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "style_description": "Imperial Gold and Blood Red aesthetic"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&style_upd_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Blood Red")
+        );
+
+        // 8. asset.export: the asset has no generated model yet, so export must fail
+        // instead of writing a placeholder file
+        let export_req = json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.export",
+                "arguments": {
+                    "asset_id": asset_id,
+                    "format": "glb"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&export_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("No model file")
+        );
+
+        // 9. SSE format helper test
+        let sse = McpServer::format_sse_event("mcp-message", "{\"data\": 123}");
+        assert!(sse.starts_with("event: mcp-message\ndata: {\"data\": 123}\n\n"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_edge_cases_and_robustness() {
+        let (server, project_id) = setup_test_server().await;
+
+        // 1. JSON-RPC parse error MUST include "id": null
+        let parse_err_resp = server
+            .handle_message("{not-valid-json")
+            .await
+            .expect("error response");
+        let parsed_err: serde_json::Value = serde_json::from_str(&parse_err_resp).unwrap();
+        assert_eq!(parsed_err["jsonrpc"], "2.0");
+        assert!(parsed_err.get("id").is_some());
+        assert!(parsed_err["id"].is_null());
+        assert_eq!(parsed_err["error"]["code"], -32700);
+
+        // 2. asset.create with empty name should error
+        let empty_name_req = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.create",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "name": "   "
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&empty_name_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("empty")
+        );
+
+        // 3. Create an asset to test updates and lookups
+        let create_req = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.create",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "name": "Heavy Ballista",
+                    "asset_type": "prop",
+                    "category": "props"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&create_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let created: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let asset_id = created["id"].as_str().unwrap();
+
+        // 4. asset.get using 'asset_id' instead of 'id'
+        let get_req = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.get",
+                "arguments": { "asset_id": asset_id }
+            }
+        });
+        let res_str = server.handle_message(&get_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Heavy Ballista")
+        );
+
+        // 5. asset.update with flexible status "In Review" / "in_review" using 'asset_id'
+        let upd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.update",
+                "arguments": {
+                    "asset_id": asset_id,
+                    "status": "In Review"
+                }
+            }
+        });
+        let res_str = server.handle_message(&upd_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Review")
+        );
+
+        // 6. asset.update with invalid status returns descriptive error
+        let bad_upd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.update",
+                "arguments": {
+                    "id": asset_id,
+                    "status": "BogusStatus123"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&bad_upd_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid status")
+        );
+
+        // 7. asset.list with category and status filter
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.list",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "category": "props",
+                    "status": "review"
+                }
+            }
+        });
+        let res_str = server.handle_message(&list_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let list: Vec<serde_json::Value> =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "Heavy Ballista");
+
+        // 8. asset.generate needs a target asset and at least one reference image
+        let no_asset_req = json!({
+            "jsonrpc": "2.0",
+            "id": 26,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.generate",
+                "arguments": { "prompt": "Test asset" }
+            }
+        });
+        let res_str = server.handle_message(&no_asset_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("asset_id")
+        );
+
+        let no_image_req = json!({
+            "jsonrpc": "2.0",
+            "id": 260,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.generate",
+                "arguments": { "asset_id": list[0]["id"] }
+            }
+        });
+        let res_str = server.handle_message(&no_image_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("reference image")
+        );
+
+        // 9. game.get_project with invalid UUID
+        let bad_proj_req = json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "tools/call",
+            "params": {
+                "name": "game.get_project",
+                "arguments": { "project_id": "not-a-valid-uuid" }
+            }
+        });
+        let res_str = server
+            .handle_message(&bad_proj_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid project_id UUID")
+        );
+
+        // 10. asset.list with invalid category returns error
+        let bad_cat_req = json!({
+            "jsonrpc": "2.0",
+            "id": 28,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.list",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "category": "totally_invalid_category"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&bad_cat_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid category")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_design_update_jobs_and_planner() {
+        let (server, project_id) = setup_test_server().await;
+
+        // 1. Fetch GDD to retrieve section ID
+        let get_gdd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "game.get_design",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&get_gdd_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let gdd_data: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let sections = gdd_data["sections"].as_array().expect("sections array");
+        assert!(!sections.is_empty());
+        let sec_id = sections[0]["id"].as_str().unwrap();
+
+        // 2. game.update_design with flexible status "in_progress"
+        let upd_sec_req = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "game.update_design",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "section_id": sec_id,
+                    "title": "Refined Gameplay Loop",
+                    "content": "Updated loop mechanics and details.",
+                    "status": "in_progress"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&upd_sec_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let sec_data: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sec_data["title"], "Refined Gameplay Loop");
+        assert_eq!(sec_data["status"], "InProgress");
+
+        // 3. Create asset and update with flexible source "ai_planned"
+        let create_asset_req = json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.create",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "name": "Plasma Blade",
+                    "category": "weapons"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&create_asset_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        let asset_data: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let asset_id = asset_data["id"].as_str().unwrap();
+
+        let upd_asset_req = json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.update",
+                "arguments": {
+                    "id": asset_id,
+                    "source": "ai_planned"
+                }
+            }
+        });
+        let res_str = server
+            .handle_message(&upd_asset_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let updated: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(updated["source"], "AiPlanned");
+
+        // 4. jobs.list and jobs.get
+        let jobs_list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 34,
+            "method": "tools/call",
+            "params": {
+                "name": "jobs.list",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&jobs_list_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+
+        // Create a job and test jobs.get
+        let job = ludium_api::services::job_service::create_job(
+            server.app_state(),
+            project_id,
+            Some(uuid::Uuid::parse_str(asset_id).unwrap()),
+            ludium_core::domain::job::JobType::Generate3D,
+        )
+        .await
+        .unwrap();
+        let job_id = job.id;
+
+        let job_get_req = json!({
+            "jsonrpc": "2.0",
+            "id": 35,
+            "method": "tools/call",
+            "params": {
+                "name": "jobs.get",
+                "arguments": { "id": job_id.to_string() }
+            }
+        });
+        let res_str = server
+            .handle_message(&job_get_req.to_string())
+            .await
+            .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let fetched_job: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fetched_job["id"], job_id.to_string());
+
+        // 5. asset.plan
+        let plan_req = json!({
+            "jsonrpc": "2.0",
+            "id": 36,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.plan",
+                "arguments": { "project_id": project_id.to_string() }
+            }
+        });
+        let res_str = server.handle_message(&plan_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("needs the LLM")
+        );
+
+        // 6. asset.detect_reuse
+        let reuse_req = json!({
+            "jsonrpc": "2.0",
+            "id": 37,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.detect_reuse",
+                "arguments": {
+                    "project_id": project_id.to_string(),
+                    "proposed_names": ["Plasma Blade Mk2", "Golden Plasma Blade"]
+                }
+            }
+        });
+        let res_str = server.handle_message(&reuse_req.to_string()).await.unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let reuse_suggestions: Vec<serde_json::Value> =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(!reuse_suggestions.is_empty());
+    }
+
+    #[test]
+    fn test_validate_safe_input_path_security() {
+        use crate::tools::validate_safe_input_path;
+
+        // Valid safe relative and nested paths
+        assert!(validate_safe_input_path("assets/textures/sword.png").is_ok());
+        assert!(validate_safe_input_path("models/character.glb").is_ok());
+        assert!(validate_safe_input_path("./exports/asset.obj").is_ok());
+
+        // Path traversal
+        assert!(validate_safe_input_path("../secret.txt").is_err());
+        assert!(validate_safe_input_path("models/../../passwords.txt").is_err());
+
+        // Windows UNC network shares and device namespaces
+        assert!(validate_safe_input_path(r"\\attacker.com\share\payload.png").is_err());
+        assert!(validate_safe_input_path("//evil-server/smb/file.glb").is_err());
+        assert!(validate_safe_input_path(r"\\?\C:\Windows\System32").is_err());
+
+        // Alternate Data Streams
+        assert!(validate_safe_input_path("model.glb:hidden_stream").is_err());
+
+        // Reserved DOS device names
+        assert!(validate_safe_input_path("CON.png").is_err());
+        assert!(validate_safe_input_path("path/to/NUL").is_err());
+        assert!(validate_safe_input_path("aux.obj").is_err());
+        assert!(validate_safe_input_path("COM1.txt").is_err());
+
+        // Windows system directories
+        assert!(validate_safe_input_path(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_safe_input_path("C:/Program Files/Game/test.png").is_err());
+
+        // Unix system directories & sensitive files
+        assert!(validate_safe_input_path("/etc/shadow").is_err());
+        assert!(validate_safe_input_path("config/.env").is_err());
+        assert!(validate_safe_input_path(".ssh/id_rsa").is_err());
+    }
+}
