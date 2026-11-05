@@ -71,4 +71,4 @@ A [`justfile`](justfile) wraps the common commands (`just --list`).
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
