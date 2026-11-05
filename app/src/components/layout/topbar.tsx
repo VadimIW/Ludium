@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
-import { Bell, ChevronDown, Check, Plus, FolderGit2 } from 'lucide-react';
+import { Bell, ChevronDown, Check, Plus, FolderGit2, Sparkles } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
+import { useChatDrawer } from '@/stores/chatDrawer';
 import { Input } from '@/components/ui/input';
 import { useProjectStore } from '@/stores/project';
 import { CreateProjectModal } from '@/components/CreateProjectModal';
@@ -8,6 +10,8 @@ export function Topbar() {
   const { projects, currentProject, currentProjectName, selectProject } = useProjectStore();
   const [isOpen, setIsOpen] = useState(false);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const { open: chatOpen, toggle: toggleChat } = useChatDrawer();
+  const onAssistantPage = useLocation().pathname === '/ai-assistant';
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -81,6 +85,21 @@ export function Topbar() {
           )}
         </div>
         
+        {!onAssistantPage && (
+          <button
+            type="button"
+            onClick={toggleChat}
+            aria-pressed={chatOpen}
+            className={`flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-sm border transition-colors ${
+              chatOpen
+                ? 'border-gold text-gold bg-gold/10'
+                : 'border-bronze/30 text-marble hover:border-gold/50'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            Ask AI
+          </button>
+        )}
         <button className="text-marble-dim hover:text-gold transition-colors relative">
           <Bell className="w-5 h-5" />
           <span className="absolute top-0 right-0 w-2 h-2 bg-crimson rounded-full border border-obsidian" />

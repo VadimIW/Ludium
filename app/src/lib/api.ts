@@ -42,11 +42,8 @@ export type AssetStatus =
   | 'ReadyToGenerate'
   | 'Generating'
   | 'Generated'
-  | 'MeshGenerated'
   | 'Processing'
-  | 'Inspecting'
   | 'Review'
-  | 'ReadyForReview'
   | 'Approved'
   | 'Exported';
 
@@ -612,7 +609,7 @@ const INITIAL_ASSETS: Asset[] = [
     name: 'Legionary Shield',
     asset_type: 'Weapon',
     category: 'Weapons',
-    status: 'ReadyForReview',
+    status: 'Review',
     source: 'AiPlanned',
     reusable: false,
     style: 'Roman Classical',
@@ -625,7 +622,7 @@ const INITIAL_ASSETS: Asset[] = [
     name: 'Centurion Helmet',
     asset_type: 'Character',
     category: 'Characters',
-    status: 'MeshGenerated',
+    status: 'Generated',
     source: 'AiPlanned',
     reusable: true,
     style: 'Roman Classical',
