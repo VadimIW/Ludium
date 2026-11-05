@@ -1,6 +1,7 @@
 use crate::AppState;
 use chrono::Utc;
 use crate::services::asset_service;
+use crate::services::doctor_checks::{self, DoctorBudget, MeshMetrics};
 use ludium_core::{
     domain::{
         asset::AssetStatus,
@@ -10,8 +11,8 @@ use ludium_core::{
     },
     error::{LudiumError, Result},
     storage::repository::{
-        AssetRepository, AssetVersionRepository, HealthReportRepository, LodRepository,
-        ProjectRepository, SettingsRepository,
+        AssetRepository, AssetSpecRepository, AssetVersionRepository, HealthReportRepository,
+        LodRepository, ProjectRepository, SettingsRepository,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -75,22 +76,8 @@ pub struct LodGenerationResult {
     pub version_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct BlenderAnalysisJson {
-    pub vertex_count: Option<u64>,
-    pub triangle_count: Option<u64>,
-    pub face_count: Option<u64>,
-    pub non_manifold_edges: Option<u64>,
-    pub holes: Option<u64>,
-    pub duplicate_vertices: Option<u64>,
-    pub degenerate_faces: Option<u64>,
-    pub has_uv: Option<bool>,
-    pub has_normals: Option<bool>,
-    pub material_count: Option<u64>,
-    pub overall_score: Option<u32>,
-    pub status: Option<String>,
-    pub error: Option<String>,
-}
+/// What `analyze.py` (or the Blender-free parser) measured.
+pub type BlenderAnalysisJson = MeshMetrics;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BlenderRepairSummary {
@@ -98,6 +85,11 @@ pub struct BlenderRepairSummary {
     pub degenerate_dissolved: Option<u64>,
     pub normals_recalculated: Option<u64>,
     pub processed_objects: Option<u64>,
+    pub loose_removed: Option<u64>,
+    pub transforms_applied: Option<u64>,
+    pub uv_unwrapped: Option<u64>,
+    pub custom_normals_cleared: Option<u64>,
+    pub pivot_offset_removed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -266,244 +258,109 @@ fn require_model_file(asset_id: Uuid, path: &Path) -> Result<()> {
 ///
 /// Only reads what the file declares (counts, normals, UVs, materials); topology checks
 /// (non-manifold edges, holes, doubles) need Blender, so geometry is reported as a warning.
-pub fn analyze_fallback(file_path: &Path) -> Result<(AssetHealthReport, BlenderAnalysisJson)> {
-    let dummy_id = Uuid::new_v4();
-    let now = Utc::now();
-
+/// Blender-free measurements of a GLB or OBJ file: counts and which attributes exist.
+/// Topology, transforms and textures need Blender and stay unmeasured.
+pub fn fallback_metrics(file_path: &Path) -> Result<MeshMetrics> {
     if !file_path.is_file() {
         return Err(LudiumError::NotFound(format!(
             "Model file not found: {}",
             file_path.display()
         )));
     }
-
-    let ext = file_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
+    let ext = extension_of(file_path);
     if ext == "glb"
         && let Ok(bytes) = std::fs::read(file_path)
+        && bytes.len() >= 20
+        && &bytes[0..4] == b"glTF"
     {
-        // Check GLB header (magic: 0x46546C67 = "glTF")
-        if bytes.len() >= 20 && &bytes[0..4] == b"glTF" {
-            let chunk_len =
-                u32::from_le_bytes(bytes[12..16].try_into().unwrap_or_default()) as usize;
-            let chunk_type = &bytes[16..20];
-            if chunk_type == b"JSON"
-                && bytes.len() >= 20 + chunk_len
-                && let Ok(gltf_json) =
-                    serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len])
-            {
-                let meshes = gltf_json.get("meshes").and_then(|v| v.as_array());
-                let materials = gltf_json.get("materials").and_then(|v| v.as_array());
-                let accessors = gltf_json.get("accessors").and_then(|v| v.as_array());
-
-                let mut vertex_count: u64 = 0;
-                let mut tri_count: u64 = 0;
-                let mut has_uv = false;
-                let mut has_normals = false;
-                let mut prim_count: u64 = 0;
-
-                if let Some(mesh_list) = meshes {
-                    for m in mesh_list {
-                        if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
-                            for p in prims {
-                                prim_count += 1;
-                                if let Some(attrs) = p.get("attributes").and_then(|v| v.as_object())
-                                {
-                                    if attrs.contains_key("POSITION")
-                                        && let Some(acc_idx) =
-                                            attrs.get("POSITION").and_then(|v| v.as_u64())
-                                        && let Some(accs) = accessors
-                                        && let Some(acc) = accs.get(acc_idx as usize)
-                                    {
-                                        vertex_count +=
-                                            acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    }
-                                    if attrs.contains_key("NORMAL") {
-                                        has_normals = true;
-                                    }
-                                    if attrs.contains_key("TEXCOORD_0") {
-                                        has_uv = true;
-                                    }
-                                }
-                                // Read triangle count from primitive indices or vertex count
-                                if let Some(indices_idx) = p.get("indices").and_then(|v| v.as_u64())
-                                    && let Some(accs) = accessors
-                                    && let Some(acc) = accs.get(indices_idx as usize)
-                                {
-                                    let idx_count =
-                                        acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    tri_count += idx_count / 3;
-                                }
-                            }
-                        }
-                    }
+        let chunk_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or_default()) as usize;
+        if &bytes[16..20] == b"JSON"
+            && bytes.len() >= 20 + chunk_len
+            && let Ok(gltf) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len])
+        {
+            let accessors = gltf.get("accessors").and_then(|v| v.as_array());
+            let count_of = |idx: Option<u64>| {
+                idx.and_then(|i| accessors?.get(i as usize))
+                    .and_then(|a| a.get("count"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            };
+            let (mut vertices, mut triangles, mut prims) = (0u64, 0u64, 0u64);
+            let (mut has_uv, mut has_normals) = (true, true);
+            for mesh in gltf.get("meshes").and_then(|v| v.as_array()).into_iter().flatten() {
+                for p in mesh.get("primitives").and_then(|v| v.as_array()).into_iter().flatten() {
+                    prims += 1;
+                    let attrs = p.get("attributes");
+                    let attr = |name: &str| attrs.and_then(|a| a.get(name)).and_then(|v| v.as_u64());
+                    let verts = count_of(attr("POSITION"));
+                    vertices += verts;
+                    has_normals &= attr("NORMAL").is_some();
+                    has_uv &= attr("TEXCOORD_0").is_some();
+                    triangles += match p.get("indices").and_then(|v| v.as_u64()) {
+                        Some(i) => count_of(Some(i)) / 3,
+                        None => verts / 3,
+                    };
                 }
-
-                if tri_count == 0 && vertex_count > 0 {
-                    tri_count = vertex_count / 3;
-                }
-
-                let mat_count = materials.map(|m| m.len() as u64).unwrap_or(0);
-
-                // Topology is unchecked without Blender, so never report a perfect score
-                let mut score = 90;
-                if !has_uv {
-                    score -= 15;
-                }
-                if !has_normals {
-                    score -= 10;
-                }
-
-                return Ok((
-                    AssetHealthReport {
-                        id: dummy_id,
-                        asset_id: dummy_id,
-                        version_id: dummy_id,
-                        overall_score: score,
-                        geometry: HealthCheck {
-                            status: HealthStatus::Warning,
-                            details: format!(
-                                "glTF declares {} vertices, {} triangles, {} primitives. Topology not checked (Blender unavailable).",
-                                vertex_count, tri_count, prim_count
-                            ),
-                        },
-                        normals: HealthCheck {
-                            status: if has_normals {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: if has_normals {
-                                "Vertex normals verified".into()
-                            } else {
-                                "Missing vertex normals".into()
-                            },
-                        },
-                        uv: HealthCheck {
-                            status: if has_uv {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: if has_uv {
-                                "Primary UV set verified (TEXCOORD_0)".into()
-                            } else {
-                                "No UV layers detected".into()
-                            },
-                        },
-                        materials: HealthCheck {
-                            status: if mat_count > 0 {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: format!("{} material(s) declared", mat_count),
-                        },
-                        created_at: now,
-                    },
-                    BlenderAnalysisJson {
-                        vertex_count: Some(vertex_count),
-                        triangle_count: Some(tri_count),
-                        has_uv: Some(has_uv),
-                        has_normals: Some(has_normals),
-                        material_count: Some(mat_count),
-                        overall_score: Some(score),
-                        status: Some("Ok".into()),
-                        ..Default::default()
-                    },
-                ));
             }
+            if prims == 0 {
+                has_uv = false;
+                has_normals = false;
+            }
+            let materials = gltf
+                .get("materials")
+                .and_then(|v| v.as_array())
+                .map(|m| m.len() as u64)
+                .unwrap_or(0);
+            return Ok(MeshMetrics {
+                vertex_count: Some(vertices),
+                triangle_count: Some(triangles),
+                has_uv: Some(has_uv),
+                has_normals: Some(has_normals),
+                material_count: Some(materials),
+                analyzer: Some("gltf".into()),
+                ..Default::default()
+            });
         }
     }
-
     if ext == "obj"
         && let Ok(content) = std::fs::read_to_string(file_path)
     {
-        let mut v_count = 0u64;
-        let mut vn_count = 0u64;
-        let mut vt_count = 0u64;
-        let mut f_count = 0u64;
-
+        let (mut v, mut vn, mut vt, mut triangles, mut faces) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("v ") || trimmed.starts_with("v\t") {
-                v_count += 1;
-            } else if trimmed.starts_with("vn ") || trimmed.starts_with("vn\t") {
-                vn_count += 1;
-            } else if trimmed.starts_with("vt ") || trimmed.starts_with("vt\t") {
-                vt_count += 1;
-            } else if trimmed.starts_with("f ") || trimmed.starts_with("f\t") {
-                f_count += 1;
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("v") => v += 1,
+                Some("vn") => vn += 1,
+                Some("vt") => vt += 1,
+                Some("f") => {
+                    faces += 1;
+                    triangles += (parts.count() as u64).saturating_sub(2);
+                }
+                _ => {}
             }
         }
-
-        let has_uv = vt_count > 0;
-        let has_normals = vn_count > 0;
-        // Topology is unchecked without Blender, so never report a perfect score
-        let score = if has_uv && has_normals {
-            90
-        } else if has_uv || has_normals {
-            80
-        } else {
-            70
-        };
-
-        return Ok((
-            AssetHealthReport {
-                id: dummy_id,
-                asset_id: dummy_id,
-                version_id: dummy_id,
-                overall_score: score,
-                geometry: HealthCheck {
-                    status: HealthStatus::Warning,
-                    details: format!(
-                        "Wavefront OBJ: {} vertices, {} faces. Topology not checked (Blender unavailable).",
-                        v_count, f_count
-                    ),
-                },
-                normals: HealthCheck {
-                    status: if has_normals {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: format!("{} normal vectors declared", vn_count),
-                },
-                uv: HealthCheck {
-                    status: if has_uv {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: format!("{} texture coordinates declared", vt_count),
-                },
-                materials: HealthCheck {
-                    status: HealthStatus::Warning,
-                    details: "MTL materials not checked (Blender unavailable)".into(),
-                },
-                created_at: now,
-            },
-            BlenderAnalysisJson {
-                vertex_count: Some(v_count),
-                face_count: Some(f_count),
-                has_uv: Some(has_uv),
-                has_normals: Some(has_normals),
-                overall_score: Some(score),
-                status: Some("Ok".into()),
-                ..Default::default()
-            },
-        ));
+        return Ok(MeshMetrics {
+            vertex_count: Some(v),
+            triangle_count: Some(triangles),
+            face_count: Some(faces),
+            has_uv: Some(vt > 0),
+            has_normals: Some(vn > 0),
+            analyzer: Some("obj".into()),
+            ..Default::default()
+        });
     }
-
     Err(LudiumError::ValidationError(format!(
         "Cannot analyze {} without Blender: only valid .glb and .obj files can be parsed directly. {}",
         file_path.display(),
         BLENDER_REQUIRED_HINT
     )))
+}
+
+/// Blender-free inspection of a GLB or OBJ file (no spec budget).
+pub fn analyze_fallback(file_path: &Path) -> Result<(AssetHealthReport, MeshMetrics)> {
+    let metrics = fallback_metrics(file_path)?;
+    let report = doctor_checks::build_report(Uuid::nil(), &metrics, &DoctorBudget::default());
+    Ok((report, metrics))
 }
 
 /// Fallback mesh repair for OBJ files welding duplicate vertices and dissolving degenerate faces
@@ -757,75 +614,6 @@ pub async fn resolve_asset_path(
     file_path.unwrap_or_else(|| PathBuf::from(format!("{}.glb", asset_id)))
 }
 
-/// Builds a health report from Blender's `analyze.py` output.
-fn report_from_blender_analysis(asset_id: Uuid, parsed: &BlenderAnalysisJson) -> AssetHealthReport {
-    let triangles = parsed.triangle_count.unwrap_or(0);
-    let non_manifold = parsed.non_manifold_edges.unwrap_or(0);
-    let holes = parsed.holes.unwrap_or(0);
-    let doubles = parsed.duplicate_vertices.unwrap_or(0);
-    let degenerate = parsed.degenerate_faces.unwrap_or(0);
-    let has_uv = parsed.has_uv.unwrap_or(false);
-    let materials = parsed.material_count.unwrap_or(0);
-
-    let (geom_status, score) = if triangles == 0 {
-        (HealthStatus::Fail, 0)
-    } else if non_manifold > 0 || degenerate > 0 || doubles > 0 || holes > 0 {
-        (HealthStatus::Warning, parsed.overall_score.unwrap_or(0))
-    } else {
-        (HealthStatus::Ok, parsed.overall_score.unwrap_or(0))
-    };
-
-    AssetHealthReport {
-        id: Uuid::new_v4(),
-        asset_id,
-        version_id: Uuid::new_v4(),
-        overall_score: score,
-        geometry: HealthCheck {
-            status: geom_status,
-            details: if triangles == 0 {
-                "No mesh geometry found in file".into()
-            } else {
-                format!(
-                    "Vertices: {}, Triangles: {}, Non-manifold edges: {}, Boundary edges: {}, Doubles: {}, Degenerate: {}",
-                    parsed.vertex_count.unwrap_or(0),
-                    triangles,
-                    non_manifold,
-                    holes,
-                    doubles,
-                    degenerate
-                )
-            },
-        },
-        normals: HealthCheck {
-            // analyze.py does not inspect normal orientation yet
-            status: HealthStatus::Warning,
-            details: "Normal orientation not checked by the analyzer".into(),
-        },
-        uv: HealthCheck {
-            status: if has_uv {
-                HealthStatus::Ok
-            } else {
-                HealthStatus::Warning
-            },
-            details: if has_uv {
-                "UV layers present on all meshes"
-            } else {
-                "At least one mesh has no UV layer"
-            }
-            .into(),
-        },
-        materials: HealthCheck {
-            status: if materials > 0 {
-                HealthStatus::Ok
-            } else {
-                HealthStatus::Warning
-            },
-            details: format!("Material slots: {}", materials),
-        },
-        created_at: Utc::now(),
-    }
-}
-
 /// Inspect asset mesh with Blender, or by parsing GLB/OBJ directly when Blender is not installed
 /// Inspects the asset's current version (or `file_path`). Reports on an asset version are
 /// stored with it (`report.version_id`); for other files `version_id` is nil.
@@ -872,7 +660,7 @@ async fn analyze_model(
     asset_id: Uuid,
     target_path: &Path,
 ) -> Result<AssetHealthReport> {
-    if let Some(blender_bin) = find_blender_binary_with_state(state).await {
+    let metrics = if let Some(blender_bin) = find_blender_binary_with_state(state).await {
         let value = run_blender_script(
             &blender_bin,
             "analyze.py",
@@ -880,16 +668,17 @@ async fn analyze_model(
             &["--input".as_ref(), target_path.as_os_str()],
         )
         .await?;
-        let parsed: BlenderAnalysisJson = serde_json::from_value(value)
+        let mut parsed: MeshMetrics = serde_json::from_value(value)
             .map_err(|e| LudiumError::Parse(format!("Unexpected analyze.py output: {e}")))?;
-        return Ok(report_from_blender_analysis(asset_id, &parsed));
-    }
-
-    let (mut report, _) = analyze_fallback(target_path)?;
-    report.asset_id = asset_id;
-    report.id = Uuid::new_v4();
-    report.created_at = Utc::now();
-    Ok(report)
+        parsed.analyzer.get_or_insert_with(|| "blender".into());
+        parsed
+    } else {
+        fallback_metrics(target_path)?
+    };
+    // The spec supplies the triangle budget, intended size and texture resolution
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
+    let budget = DoctorBudget::from_spec(spec.as_ref());
+    Ok(doctor_checks::build_report(asset_id, &metrics, &budget))
 }
 
 /// The model file an operation reads, and the asset version it belongs to (if any).
@@ -966,6 +755,14 @@ pub struct RepairStats {
     pub doubles_removed: u64,
     pub degenerate_dissolved: u64,
     pub normals_recalculated: u64,
+    #[serde(default)]
+    pub loose_removed: u64,
+    #[serde(default)]
+    pub transforms_applied: u64,
+    #[serde(default)]
+    pub uv_unwrapped: u64,
+    #[serde(default)]
+    pub pivot_offset_removed: f64,
 }
 
 /// Repairs `input` into `output` with Blender (any supported format) or, without Blender, the
@@ -998,6 +795,10 @@ pub async fn repair_file(state: &AppState, input: &Path, output: &Path) -> Resul
             doubles_removed: summary.doubles_removed.unwrap_or(0),
             degenerate_dissolved: summary.degenerate_dissolved.unwrap_or(0),
             normals_recalculated: summary.normals_recalculated.unwrap_or(0),
+            loose_removed: summary.loose_removed.unwrap_or(0),
+            transforms_applied: summary.transforms_applied.unwrap_or(0),
+            uv_unwrapped: summary.uv_unwrapped.unwrap_or(0),
+            pivot_offset_removed: summary.pivot_offset_removed.unwrap_or(0.0),
         })
     } else if ext == "obj" {
         tokio::fs::copy(input, output).await?;
@@ -1006,6 +807,7 @@ pub async fn repair_file(state: &AppState, input: &Path, output: &Path) -> Resul
             doubles_removed: doubles,
             degenerate_dissolved: degen,
             normals_recalculated: norms,
+            ..Default::default()
         })
     } else {
         Err(LudiumError::ValidationError(format!(
@@ -1030,41 +832,67 @@ pub async fn repair_asset(
     let stats = repair_file(state, &source.path, &output).await?;
 
     let mut report = inspect_asset(state, asset_id, Some(output.clone())).await?;
-    let repair_note = format!(
-        "Repair: {} duplicate vertices merged, {} degenerate faces dissolved.",
-        stats.doubles_removed, stats.degenerate_dissolved
+    let mut changes = Vec::new();
+    if stats.transforms_applied > 0 {
+        changes.push("rotation/scale applied".to_string());
+    }
+    if stats.pivot_offset_removed > 0.0 {
+        changes.push(format!("pivot moved {:.2} m to the bottom center", stats.pivot_offset_removed));
+    }
+    if stats.doubles_removed > 0 {
+        changes.push(format!("{} vertices welded", stats.doubles_removed));
+    }
+    if stats.degenerate_dissolved > 0 {
+        changes.push(format!("{} degenerate faces dissolved", stats.degenerate_dissolved));
+    }
+    if stats.loose_removed > 0 {
+        changes.push(format!("{} loose vertices/edges removed", stats.loose_removed));
+    }
+    if stats.normals_recalculated > 0 {
+        changes.push("winding made consistent and outward".to_string());
+    }
+    if stats.uv_unwrapped > 0 {
+        changes.push("UVs unwrapped".to_string());
+    }
+    let summary = if changes.is_empty() {
+        "nothing to change".to_string()
+    } else {
+        changes.join(", ")
+    };
+
+    // A check that is fine now because of the repair is reported as Fixed
+    let fixed = |check: &mut HealthCheck, repaired: bool, what: &str| {
+        if repaired && check.status == HealthStatus::Ok {
+            check.status = HealthStatus::Fixed;
+            check.details = format!("Fixed: {what}. {}", check.details);
+        }
+    };
+    fixed(
+        &mut report.geometry,
+        stats.doubles_removed + stats.degenerate_dissolved + stats.loose_removed > 0,
+        "duplicate, degenerate and loose geometry cleaned up",
     );
+    fixed(&mut report.normals, stats.normals_recalculated > 0, "winding recalculated");
+    fixed(
+        &mut report.transform,
+        stats.transforms_applied > 0 || stats.pivot_offset_removed > 0.0,
+        "transforms applied and pivot centered",
+    );
+    fixed(&mut report.uv, stats.uv_unwrapped > 0, "UVs unwrapped");
+    doctor_checks::rescore(&mut report);
+
     if let Some(parent) = &source.version {
         let version = asset_service::record_processing_step(
             state,
             parent,
             &output,
-            format!(
-                "doctor.repair: {} doubles merged, {} degenerate dissolved, {} normals recalculated; score {}",
-                stats.doubles_removed,
-                stats.degenerate_dissolved,
-                stats.normals_recalculated,
-                report.overall_score
-            ),
+            format!("doctor.repair: {summary}; score {}", report.overall_score),
             serde_json::to_value(stats).unwrap_or_default(),
         )
         .await?;
-        // Stored after the notes below are added
         report.version_id = version.id;
     } else {
         report.geometry.details = format!("Repaired copy: {}. {}", output.display(), report.geometry.details);
-    }
-    report.geometry.details = format!("{repair_note} {}", report.geometry.details);
-    if stats.doubles_removed + stats.degenerate_dissolved > 0
-        && report.geometry.status == HealthStatus::Ok
-    {
-        report.geometry.status = HealthStatus::Fixed;
-    }
-    if stats.normals_recalculated > 0 {
-        report.normals = HealthCheck {
-            status: HealthStatus::Fixed,
-            details: format!("Recalculated {} face normals outward.", stats.normals_recalculated),
-        };
     }
     if source.version.is_some() {
         HealthReportRepository::save_health_report(state.storage.as_ref(), &report).await?;
@@ -1538,12 +1366,14 @@ f 1/1/1 3/3/1 4/4/1
         let (report, json) = analyze_fallback(&obj_path).unwrap();
         let _ = std::fs::remove_file(&obj_path);
 
-        // Topology is not checked without Blender
-        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        // Topology, transforms and materials are not checked without Blender
+        assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert_eq!(report.transform.status, HealthStatus::NotChecked);
         assert_eq!(report.normals.status, HealthStatus::Ok);
         assert_eq!(report.uv.status, HealthStatus::Ok);
         assert_eq!(json.vertex_count, Some(4));
         assert_eq!(json.face_count, Some(2));
+        assert_eq!(json.triangle_count, Some(2));
         assert_eq!(report.overall_score, 90);
     }
 
@@ -1637,7 +1467,8 @@ f 1 3 2
         let _ = std::fs::remove_file(&glb_path);
 
         assert_eq!(report.overall_score, 90);
-        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert_eq!(json.analyzer.as_deref(), Some("gltf"));
         assert_eq!(json.vertex_count, Some(12));
         assert_eq!(json.triangle_count, Some(6));
         assert_eq!(json.has_uv, Some(true));
@@ -1817,7 +1648,7 @@ f -3 -2 -1
 
         // Register a real GLB file as the asset's current version
         let model_path = work_dir.join("gladius.glb");
-        std::fs::write(&model_path, b"glTF      ").unwrap();
+        std::fs::write(&model_path, b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00").unwrap();
         asset_service::add_asset_version(
             &state,
             asset.id,
@@ -1968,7 +1799,12 @@ f -3 -2 -1
         let prov = v2.provenance.as_ref().unwrap();
         assert_eq!((prov.seed, prov.generator.as_str()), (Some(7), "trellis"));
         assert_eq!(prov.processing_pipeline[0], "trellis.image_to_3d");
-        assert!(prov.processing_pipeline[1].starts_with("doctor.repair: 4 doubles merged"));
+        assert!(
+            prov.processing_pipeline[1].starts_with("doctor.repair: rotation/scale applied, pivot moved 0.50 m"),
+            "{}",
+            prov.processing_pipeline[1]
+        );
+        assert!(prov.processing_pipeline[1].contains("4 vertices welded"));
         let step = &prov.generation_parameters["processing_steps"][0];
         assert_eq!(step["parent_version_id"], v1.id.to_string());
         assert_eq!(step["details"]["doubles_removed"], 4);
@@ -2079,7 +1915,14 @@ f -3 -2 -1
         .unwrap();
 
         let report = repair_asset(&state, asset.id, None).await.unwrap();
-        assert!(report.geometry.details.contains("16 duplicate vertices merged"), "{}", report.geometry.details);
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        let step = versions[1].provenance.as_ref().unwrap().processing_pipeline.last().unwrap().clone();
+        assert!(step.contains("16 vertices welded"), "{step}");
+        // Blender measured everything; the cube is clean after the repair
+        assert_eq!(report.geometry.status, HealthStatus::Fixed, "{}", report.geometry.details);
+        assert_eq!(report.uv.status, HealthStatus::Fixed, "{}", report.uv.details);
+        assert_eq!(report.metrics["analyzer"], "blender");
+        assert_eq!(report.metrics["holes"], 0);
         let dec = decimate_asset(&state, asset.id, Some(0.5), None, None).await.unwrap();
         assert!(dec.version_id.is_some());
         let lods = generate_lods(&state, asset.id, None).await.unwrap();
@@ -2087,6 +1930,89 @@ f -3 -2 -1
         let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
         assert_eq!(versions.len(), 3);
         assert!(versions.iter().all(|v| Path::new(&v.version.file_path).is_file()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Real Blender: every fixture of workers/blender/tests/make_fixtures.py gets the expected
+    /// verdict, and repair fixes what it can.
+    /// `cargo test -p ludium-api real_blender -- --ignored` (needs Blender 4.x)
+    #[tokio::test]
+    #[ignore]
+    async fn test_real_blender_fixture_verdicts() {
+        use crate::services::project_service;
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            project::ProjectStage,
+        };
+        use ludium_core::storage::sqlite::SqliteStorage;
+        use std::sync::Arc;
+
+        let blender = find_blender_binary().expect("Blender is not installed");
+        let dir = std::env::temp_dir().join(format!("ludium-fixtures-{}", Uuid::new_v4()));
+        let script = get_blender_script_path("tests/make_fixtures.py");
+        let out = tokio::process::Command::new(&blender)
+            .args(["--background", "--python"])
+            .arg(&script)
+            .arg("--")
+            .arg(&dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("FIXTURES_OK"), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()))
+            .with_data_dir(dir.join("data"));
+        let project = project_service::create_project(
+            &state, "Fixtures".into(), String::new(), GameEngine::Godot, ProjectStage::Prototype,
+        )
+        .await
+        .unwrap();
+        let asset = asset_service::create_asset(
+            &state, project.id, "Fixture".into(), AssetType::Prop, AssetCategory::Props,
+        )
+        .await
+        .unwrap();
+        let inspect = |name: &str| {
+            let path = dir.join(name);
+            let state = &state;
+            async move { inspect_asset(state, asset.id, Some(path)).await.unwrap() }
+        };
+
+        let clean = inspect("clean.glb").await;
+        assert_eq!(clean.geometry.status, HealthStatus::Ok, "{}", clean.geometry.details);
+        assert_eq!(clean.normals.status, HealthStatus::Ok, "{}", clean.normals.details);
+        assert_eq!(clean.transform.status, HealthStatus::Ok, "{}", clean.transform.details);
+        assert_eq!(clean.uv.status, HealthStatus::Ok, "{}", clean.uv.details);
+        assert_eq!(clean.materials.status, HealthStatus::Warning, "no material on the plain cube");
+
+        let hole = inspect("hole.glb").await;
+        assert!(hole.geometry.details.contains("1 holes"), "{}", hole.geometry.details);
+        assert_eq!(inspect("inverted.glb").await.normals.status, HealthStatus::Fail);
+        let flipped = inspect("flipped_face.glb").await;
+        assert_eq!(flipped.normals.status, HealthStatus::Warning);
+        assert!(flipped.normals.details.contains("4 edges"), "{}", flipped.normals.details);
+        let crossing = inspect("intersecting.glb").await;
+        assert!(crossing.geometry.details.contains("self-intersecting"), "{}", crossing.geometry.details);
+        let dupes = inspect("duplicates.obj").await;
+        assert!(dupes.geometry.details.contains("2 duplicate vertices"), "{}", dupes.geometry.details);
+        assert_eq!(dupes.uv.status, HealthStatus::Fail);
+        let degenerate = inspect("degenerate.obj").await;
+        assert!(degenerate.geometry.details.contains("1 zero-area faces"), "{}", degenerate.geometry.details);
+        let scaled = inspect("scaled.glb").await;
+        assert_eq!(scaled.transform.status, HealthStatus::Warning, "{}", scaled.transform.details);
+        let textured = inspect("textured.glb").await;
+        assert_eq!(textured.materials.status, HealthStatus::Ok, "{}", textured.materials.details);
+        assert!(textured.materials.details.contains("512 px"));
+        assert!(textured.uv.details.contains("px/m"));
+
+        // Repair turns the defects into Fixed checks (outside files: repaired copy next to them)
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("inverted.glb"))).await.unwrap();
+        assert_eq!(repaired.normals.status, HealthStatus::Fixed, "{}", repaired.normals.details);
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("scaled.glb"))).await.unwrap();
+        assert_eq!(repaired.transform.status, HealthStatus::Fixed, "{}", repaired.transform.details);
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("duplicates.obj"))).await.unwrap();
+        assert_eq!(repaired.uv.status, HealthStatus::Fixed, "{}", repaired.uv.details);
+        assert!(repaired.overall_score > dupes.overall_score);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -212,7 +212,8 @@ export interface WorkerJobResponse {
   seed?: number;
 }
 
-export type HealthStatus = 'Ok' | 'Fixed' | 'Warning' | 'Fail';
+/** NotChecked: the check could not run (needs Blender, or no spec); not scored */
+export type HealthStatus = 'Ok' | 'Fixed' | 'Warning' | 'Fail' | 'NotChecked';
 
 export interface HealthCheck {
   status: HealthStatus;
@@ -228,6 +229,12 @@ export interface AssetHealthReport {
   normals: HealthCheck;
   uv: HealthCheck;
   materials: HealthCheck;
+  /** Unapplied rotation/scale, pivot, size against the spec */
+  transform?: HealthCheck;
+  /** Triangles against the spec's budget */
+  polycount?: HealthCheck;
+  /** The measurements behind the checks (counts, size, UV figures, textures) */
+  metrics?: Record<string, unknown> | null;
   created_at: string;
 }
 
@@ -1231,6 +1238,9 @@ export const api = {
           normals: { status: 'Ok', details: 'Normals calculated outward smoothly.' },
           uv: { status: 'Ok', details: 'UV layout optimized (0..1 unwrapped).' },
           materials: { status: 'Ok', details: 'PBR texture channels mapped.' },
+          transform: { status: 'Warning', details: 'Size 0.98 × 0.97 × 1.02 m (W × D × H). Pivot is 41% of the model\'s size away from its bottom center.' },
+          polycount: { status: 'NotChecked', details: '9214 triangles; no budget to compare with (write a spec).' },
+          metrics: { analyzer: 'blender' },
           created_at: new Date().toISOString(),
         };
       });
