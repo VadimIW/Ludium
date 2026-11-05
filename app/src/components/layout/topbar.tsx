@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Bell, ChevronDown, Check, Plus, FolderGit2 } from 'lucide-react';
+import { Bell, ChevronDown, Check, Plus, FolderGit2, User } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { useProjectStore } from '@/stores/project';
 import { CreateProjectModal } from '@/components/CreateProjectModal';
@@ -87,7 +87,7 @@ export function Topbar() {
         </button>
 
         <div className="w-8 h-8 rounded-full bg-bronze/20 border border-bronze/50 flex items-center justify-center cursor-pointer overflow-hidden">
-          <img src={`https://api.dicebear.com/7.x/avataaars/svg?seed=Ludium`} alt="User avatar" className="w-full h-full object-cover" />
+          <User className="w-4 h-4 text-gold" aria-label="User" />
         </div>
       </div>
 

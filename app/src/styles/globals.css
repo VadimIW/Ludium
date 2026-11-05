@@ -15,8 +15,8 @@
   --color-stone: #6B72B0;
   --color-purple: #2A1F3D;
   
-  --font-display: 'Cinzel', serif;
-  --font-body: 'Inter', sans-serif;
+  --font-display: 'Cinzel Variable', 'Cinzel', serif;
+  --font-body: 'Inter Variable', 'Inter', sans-serif;
   
   --radius-sm: 8px;
   --radius-md: 12px;

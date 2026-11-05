@@ -138,9 +138,12 @@ pub async fn list_asset_versions(
 ) -> Result<Vec<AssetVersionWithProvenance>> {
     let versions =
         AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset_id).await?;
-    let mut result = Vec::new();
+    // One query for all provenance records instead of one per version
+    let mut provenance =
+        ProvenanceRepository::list_for_asset(state.storage.as_ref(), asset_id).await?;
+    let mut result = Vec::with_capacity(versions.len());
     for v in versions {
-        let prov = ProvenanceRepository::get_for_version(state.storage.as_ref(), v.id).await?;
+        let prov = provenance.remove(&v.id);
         let worker = prov.as_ref().map(|p| p.generator.clone());
         let prompt = prov.as_ref().map(|p| p.prompt.clone());
         let seed = prov.as_ref().and_then(|p| p.seed);
@@ -172,9 +175,10 @@ pub async fn add_asset_version(
     file_format: String,
     provenance_data: Option<Provenance>,
 ) -> Result<AssetVersion> {
-    let existing =
-        AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset_id).await?;
-    let next_version_num = existing.len() as u32 + 1;
+    let next_version_num =
+        AssetVersionRepository::get_latest_for_asset(state.storage.as_ref(), asset_id)
+            .await?
+            .map_or(1, |latest| latest.version_number + 1);
     let version_id = Uuid::new_v4();
 
     let version = AssetVersion {

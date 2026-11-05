@@ -78,6 +78,8 @@ pub trait AssetVersionRepository: Send + Sync {
 #[async_trait]
 pub trait ProvenanceRepository: Send + Sync {
     async fn get_for_version(&self, version_id: Uuid) -> Result<Option<Provenance>>;
+    /// Provenance of every version of `asset_id` in one query, keyed by version id.
+    async fn list_for_asset(&self, asset_id: Uuid) -> Result<HashMap<Uuid, Provenance>>;
     async fn save(&self, provenance: &Provenance) -> Result<()>;
 }
 
@@ -91,6 +93,8 @@ pub trait DesignGapRepository: Send + Sync {
 pub trait SettingsRepository: Send + Sync {
     async fn get_setting(&self, key: &str) -> Result<Option<String>>;
     async fn set_setting(&self, key: &str, value: &str) -> Result<()>;
+    /// Writes several settings atomically (one transaction, one commit).
+    async fn set_settings(&self, entries: &HashMap<String, String>) -> Result<()>;
     async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
 }
 
