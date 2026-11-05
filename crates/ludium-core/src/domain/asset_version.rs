@@ -22,6 +22,20 @@ pub enum VersionSource {
     ManualFix,
 }
 
+/// One level of detail generated from an asset version (level 0 is the full mesh).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetLod {
+    pub id: Uuid,
+    pub version_id: Uuid,
+    pub level: u32,
+    pub file_path: String,
+    /// Decimation ratio relative to the version's mesh
+    pub ratio: f32,
+    pub face_count: u64,
+    pub vertex_count: u64,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provenance {
     pub id: Uuid,

@@ -887,6 +887,18 @@ pub async fn generate_lods(
         .map_err(|e| e.to_string())
 }
 
+/// LODs stored for an asset version (empty until generate_lods ran for it).
+#[tauri::command]
+pub async fn list_version_lods(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> Result<Vec<ludium_core::domain::asset_version::AssetLod>, String> {
+    let id = Uuid::parse_str(&version_id).map_err(|e| e.to_string())?;
+    doctor_service::list_version_lods(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn scan_project_assets(
     state: State<'_, AppState>,

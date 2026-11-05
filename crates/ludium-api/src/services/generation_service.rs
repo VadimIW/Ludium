@@ -3,7 +3,8 @@
 //! One path for every client (desktop app, MCP agents): a job is created for an asset, then a
 //! background task waits for the GPU, unloads the LLM, runs TRELLIS on the reference images,
 //! downloads the model into the project folder, inspects it with the Asset Doctor, records a
-//! new asset version with provenance and moves the asset to Review.
+//! new asset version with provenance, repairs it into a further version (unless the
+//! `auto_repair` setting is "false") and moves the asset to Review.
 //!
 //! Progress, cancellation and liveness go through the jobs table, so another process sharing
 //! the database (e.g. the MCP server) sees and can cancel the same job.
@@ -19,13 +20,13 @@ use chrono::{Duration as ChronoDuration, Utc};
 use ludium_core::{
     domain::{
         asset::{Asset, AssetStatus},
-        asset_version::{Provenance, VersionSource},
+        asset_version::{AssetVersion, Provenance, VersionSource},
         job::{Job, JobStatus, JobType},
     },
     error::{LudiumError, Result},
     storage::repository::{
         AssetRepository, AssetSpecRepository, AssetVersionRepository, JobRepository,
-        SettingsRepository,
+        ProvenanceRepository, SettingsRepository,
     },
 };
 use std::path::PathBuf;
@@ -322,7 +323,7 @@ async fn drive_generation(
     } else {
         VersionSource::Regenerated
     };
-    asset_service::add_asset_version(
+    let raw_version = asset_service::add_asset_version(
         state,
         asset.id,
         source,
@@ -331,6 +332,19 @@ async fn drive_generation(
         Some(provenance),
     )
     .await?;
+
+    // 6. Automatic repair: the repaired mesh becomes the next (current) version, the raw
+    //    TRELLIS output stays one version back. A failed or skipped repair is recorded, not fatal.
+    if auto_repair_enabled(state).await {
+        heartbeat(state, job_id, JobStatus::Processing, 0.95).await?;
+        if doctor_service::find_blender_binary_with_state(state).await.is_none() {
+            note_processing_step(state, &raw_version, "doctor.repair: skipped (Blender not found)")
+                .await;
+        } else if let Err(e) = doctor_service::repair_asset(state, asset.id, None).await {
+            tracing::warn!("Automatic repair of asset {} failed: {e}", asset.id);
+            note_processing_step(state, &raw_version, &format!("doctor.repair: failed ({e})")).await;
+        }
+    }
 
     // Generated, inspected and waiting for a human decision
     set_asset_status(state, asset.id, AssetStatus::Review).await?;
@@ -461,6 +475,28 @@ async fn run_on_worker(
 }
 
 // ---------------- Helpers ----------------
+
+/// Generated models are repaired automatically unless the `auto_repair` setting is "false".
+async fn auto_repair_enabled(state: &AppState) -> bool {
+    !matches!(
+        SettingsRepository::get_setting(state.storage.as_ref(), "auto_repair").await,
+        Ok(Some(v)) if v.trim().eq_ignore_ascii_case("false")
+    )
+}
+
+/// Appends a step note to a version's provenance (best effort).
+async fn note_processing_step(state: &AppState, version: &AssetVersion, step: &str) {
+    match ProvenanceRepository::get_for_version(state.storage.as_ref(), version.id).await {
+        Ok(Some(mut prov)) => {
+            prov.processing_pipeline.push(step.to_string());
+            if let Err(e) = ProvenanceRepository::save(state.storage.as_ref(), &prov).await {
+                tracing::warn!("Could not record '{step}' for version {}: {e}", version.id);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("Could not read provenance of version {}: {e}", version.id),
+    }
+}
 
 /// Worker client honoring the `trellis_url` and `image_gen_url` settings.
 pub async fn worker_bridge(state: &AppState) -> DockerBridge {
@@ -703,6 +739,18 @@ mod tests {
         SettingsRepository::set_setting(state.storage.as_ref(), "trellis_url", trellis_url)
             .await
             .unwrap();
+        // Same Asset Doctor results whether or not Blender is installed on this machine
+        #[cfg(unix)]
+        {
+            let blender = crate::test_support::fake_blender(&data_dir.join("bin"));
+            SettingsRepository::set_setting(
+                state.storage.as_ref(),
+                "blender_path",
+                &blender.to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
         let project = project_service::create_project(
             &state,
             "Tavern".into(),
@@ -777,10 +825,19 @@ mod tests {
         assert_eq!(asset.status, AssetStatus::Review);
 
         let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
-        assert_eq!(versions.len(), 1);
         let v = &versions[0];
-        assert_eq!(asset.current_version_id, Some(v.version.id));
         assert_eq!(std::fs::read(&v.version.file_path).unwrap(), tiny_glb());
+        // The raw TRELLIS output is v1; the automatic repair is v2 and current
+        #[cfg(unix)]
+        {
+            assert_eq!(versions.len(), 2);
+            let repaired = &versions[1];
+            assert_eq!(asset.current_version_id, Some(repaired.version.id));
+            assert_eq!(repaired.version.source, VersionSource::Optimized);
+            let pipeline = &repaired.provenance.as_ref().unwrap().processing_pipeline;
+            assert!(pipeline.last().unwrap().starts_with("doctor.repair"), "{pipeline:?}");
+            assert_eq!(repaired.provenance.as_ref().unwrap().seed, Some(7));
+        }
         let prov = v.provenance.as_ref().unwrap();
         assert_eq!(prov.seed, Some(7));
         assert_eq!(prov.model, "microsoft/TRELLIS-image-large");
@@ -924,8 +981,36 @@ mod tests {
         let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
         let prov = versions[0].provenance.as_ref().unwrap();
         assert_eq!(prov.reference_images, vec![uploaded[0].file_path.clone()]);
+        let asset = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
+        assert_eq!(asset.status, AssetStatus::Review);
         // No new reference was created for this run
         assert_eq!(reference_service::list_references(&state, asset.id).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_repair_can_be_turned_off() {
+        let url = fake_trellis(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        SettingsRepository::set_setting(state.storage.as_ref(), "auto_repair", "false")
+            .await
+            .unwrap();
+        let job = start_generation(
+            &state,
+            GenerateAssetRequest {
+                asset_id: asset.id,
+                images: vec![png()],
+                seed: None,
+            },
+        )
+        .await
+        .unwrap();
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Ready, "{:?}", done.error);
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        let pipeline = &versions[0].provenance.as_ref().unwrap().processing_pipeline;
+        assert!(!pipeline.iter().any(|s| s.starts_with("doctor.repair")), "{pipeline:?}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

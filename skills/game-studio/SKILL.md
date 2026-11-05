@@ -157,10 +157,13 @@ Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unw
   - `file_path` *(string, optional)*: Optional local file path.
 
 #### `asset.optimize`
-Runs the automated repair and decimation pipeline to fix non-manifold edges, dissolve duplicate vertices, and recalculate normals.
+Repairs the asset's current version (merge duplicate vertices, dissolve degenerate faces, recalculate normals). The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
+
+#### `asset.decimate` / `asset.lod`
+`asset.decimate` reduces the current version to a ratio or target face count; the result is a new current version (`version_id`). `asset.lod` generates LOD levels for the current version (ratios from the `lod_ratios` setting, default `1, 0.5, 0.25, 0.1`) and stores them with that version. Both need Blender.
 
 #### `asset.export`
 Exports an approved asset to game-ready formats (`glb`, `obj`, `fbx`) and updates pipeline status to `Exported`.
@@ -179,7 +182,7 @@ Lists generation and optimization jobs for a project.
   - `project_id` *(string, required)*: Project UUID.
 
 #### `jobs.get`
-Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
+Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Processing` (automatic repair) → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. The raw TRELLIS output is kept as one version and, unless the `auto_repair` setting is `false`, the repaired mesh is the next (current) version. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
@@ -220,7 +223,8 @@ When assisting a developer with game design and asset production:
 |    - Dispatch generation with `asset.generate` (asset only).      |
 |    - Poll `jobs.get` every few seconds until Ready / Failed.      |
 |    - On Ready the asset is in 'Review'; check `asset.inspect`.    |
-|    - If health score < 90, run `asset.optimize`.                  |
+|    - Generated models are repaired automatically; if the health  |
+|      score is still < 90, run `asset.decimate` / `asset.optimize`.|
 +-------------------------------------------------------------------+
                                  |
                                  v

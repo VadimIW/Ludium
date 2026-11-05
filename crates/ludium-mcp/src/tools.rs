@@ -194,7 +194,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.optimize".into(),
-            description: "Run Asset Doctor automated mesh repair and optimization pipeline (recalculating normals, merging duplicate vertices, resolving manifold issues).".into(),
+            description: "Run the Asset Doctor repair (merge duplicate vertices, dissolve degenerate faces, recalculate normals) on the asset's current version. The repaired mesh becomes a new current version with provenance (report.version_id); the previous version stays available. With file_path outside the asset's versions, a '<name>.repaired.<ext>' copy is written instead.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -231,7 +231,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.decimate".into(),
-            description: "Decimate an asset's 3D mesh polygon count by ratio or target face count.".into(),
+            description: "Decimate the asset's current version by ratio or target face count (Blender). The result becomes a new current version (version_id); the previous one stays available.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -244,7 +244,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.lod".into(),
-            description: "Generate Level of Detail (LOD0..LOD3) hierarchy for an asset 3D model.".into(),
+            description: "Generate LODs for the asset's current version with Blender (ratios from the lod_ratios setting, default 1, 0.5, 0.25, 0.1). The LODs are stored with that version.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

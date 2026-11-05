@@ -2,7 +2,7 @@ use crate::domain::{
     art_style::ArtStyleGuide,
     asset::Asset,
     asset_spec::AssetSpec,
-    asset_version::{AssetVersion, Provenance},
+    asset_version::{AssetLod, AssetVersion, Provenance},
     conversation::ConversationMessage,
     gdd::{DesignGap, GameDesignDocument},
     job::Job,
@@ -74,6 +74,14 @@ pub trait AssetVersionRepository: Send + Sync {
     async fn list_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetVersion>>;
     async fn get_latest_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetVersion>>;
     async fn create_version(&self, version: &AssetVersion) -> Result<()>;
+}
+
+#[async_trait]
+pub trait LodRepository: Send + Sync {
+    /// Replaces every LOD of `version_id` with `lods`
+    async fn replace_lods(&self, version_id: Uuid, lods: &[AssetLod]) -> Result<()>;
+    /// Ordered by level
+    async fn list_lods(&self, version_id: Uuid) -> Result<Vec<AssetLod>>;
 }
 
 #[async_trait]

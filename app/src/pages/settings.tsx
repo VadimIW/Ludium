@@ -79,12 +79,11 @@ export default function Settings() {
   const [blenderPath, setBlenderPath] = useState(
     () => localStorage.getItem('ludium_blender_path') || 'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe'
   );
-  const [autoInspect, setAutoInspect] = useState(
-    () => localStorage.getItem('ludium_auto_inspect') !== 'false'
-  );
+  // The backend repairs generated models unless auto_repair is "false"
   const [autoRepair, setAutoRepair] = useState(
-    () => localStorage.getItem('ludium_auto_repair') === 'true'
+    () => localStorage.getItem('ludium_auto_repair') !== 'false'
   );
+  const [lodRatios, setLodRatios] = useState('1, 0.5, 0.25, 0.1');
 
   useEffect(() => {
     if (currentProject) {
@@ -114,6 +113,8 @@ export default function Settings() {
       if (saved.llm_api_key) setLlmApiKey(saved.llm_api_key);
       if (saved.trellis_url) setTrellisUrl(saved.trellis_url);
       if (saved.image_gen_url) setImageGenUrl(saved.image_gen_url);
+      if (saved.auto_repair) setAutoRepair(saved.auto_repair !== 'false');
+      if (saved.lod_ratios) setLodRatios(saved.lod_ratios);
     }).catch(console.warn);
   }, [checkWorkers]);
 
@@ -186,8 +187,8 @@ export default function Settings() {
         trellis_url: trellisUrl,
         image_gen_url: imageGenUrl,
         default_export_engine: engine,
-        auto_inspect: String(autoInspect),
         auto_repair: String(autoRepair),
+        lod_ratios: lodRatios,
       });
 
       // Also persist to localStorage for browser fallback
@@ -199,7 +200,6 @@ export default function Settings() {
       localStorage.setItem('ludium_image_gen_url', imageGenUrl);
       localStorage.setItem('ludium_vram_limit', vramLimit);
       localStorage.setItem('ludium_blender_path', blenderPath);
-      localStorage.setItem('ludium_auto_inspect', String(autoInspect));
       localStorage.setItem('ludium_auto_repair', String(autoRepair));
 
       setSaveSuccess(true);
@@ -696,18 +696,9 @@ export default function Settings() {
               </div>
 
               <div className="space-y-3 pt-2">
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    id="auto-inspect"
-                    checked={autoInspect}
-                    onChange={(e) => setAutoInspect(e.target.checked)}
-                    className="h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
-                  />
-                  <label htmlFor="auto-inspect" className="text-sm text-marble">
-                    Automatic Asset Doctor inspection immediately after generation completes
-                  </label>
-                </div>
+                <p className="text-sm text-marble-dim">
+                  Every generated model is inspected by the Asset Doctor; the score is recorded in its provenance.
+                </p>
 
                 <div className="flex items-center gap-3">
                   <input
@@ -718,8 +709,25 @@ export default function Settings() {
                     className="h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
                   />
                   <label htmlFor="auto-repair" className="text-sm text-marble">
-                    Auto-repair non-manifold geometry, recalculate normals, and remove duplicate vertices
+                    Auto-repair generated models (merge duplicate vertices, dissolve degenerate faces, recalculate normals).
+                    The repaired mesh is saved as a new version; the raw output stays one version back.
                   </label>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="lod-ratios" className="text-xs font-semibold text-marble-dim uppercase">
+                    LOD ratios (LOD0, LOD1, …)
+                  </label>
+                  <Input
+                    id="lod-ratios"
+                    value={lodRatios}
+                    onChange={(e) => setLodRatios(e.target.value)}
+                    placeholder="1, 0.5, 0.25, 0.1"
+                    className="bg-obsidian-lighter border-bronze/30 text-xs font-mono max-w-xs"
+                  />
+                  <p className="text-xs text-marble-dim">
+                    Share of faces kept per level; starts at 1 and decreases. Used by Generate LODs.
+                  </p>
                 </div>
               </div>
             </CardContent>

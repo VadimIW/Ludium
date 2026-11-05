@@ -5,7 +5,7 @@ use crate::domain::{
         AssetSpec, DimensionsSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec,
         VisualSpec,
     },
-    asset_version::{AssetVersion, Provenance, VersionSource},
+    asset_version::{AssetLod, AssetVersion, Provenance, VersionSource},
     conversation::{ConversationMessage, MessageRole},
     gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
     job::{Job, JobStatus, JobType},
@@ -16,8 +16,8 @@ use crate::error::{LudiumError, Result};
 use crate::storage::repository::{
     ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
     ConversationRepository,
-    DesignGapRepository, GddRepository, JobRepository, ProjectRepository, ProvenanceRepository,
-    ReferenceRepository, SettingsRepository,
+    DesignGapRepository, GddRepository, JobRepository, LodRepository, ProjectRepository,
+    ProvenanceRepository, ReferenceRepository, SettingsRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -1019,6 +1019,67 @@ impl AssetVersionRepository for SqliteStorage {
         .map_err(|e| LudiumError::Database(e.to_string()))?;
 
         Ok(())
+    }
+}
+
+#[async_trait]
+impl LodRepository for SqliteStorage {
+    async fn replace_lods(&self, version_id: Uuid, lods: &[AssetLod]) -> Result<()> {
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("DELETE FROM asset_lods WHERE version_id = ?")
+            .bind(version_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        for lod in lods {
+            sqlx::query(
+                "INSERT INTO asset_lods (id, version_id, level, file_path, ratio, face_count, vertex_count, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(lod.id.to_string())
+            .bind(version_id.to_string())
+            .bind(lod.level as i64)
+            .bind(&lod.file_path)
+            .bind(lod.ratio as f64)
+            .bind(lod.face_count as i64)
+            .bind(lod.vertex_count as i64)
+            .bind(lod.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    async fn list_lods(&self, version_id: Uuid) -> Result<Vec<AssetLod>> {
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let rows = sqlx::query("SELECT * FROM asset_lods WHERE version_id = ? ORDER BY level ASC")
+            .bind(version_id.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(db)?;
+                let version: String = row.try_get("version_id").map_err(db)?;
+                let level: i64 = row.try_get("level").map_err(db)?;
+                let ratio: f64 = row.try_get("ratio").map_err(db)?;
+                let faces: i64 = row.try_get("face_count").map_err(db)?;
+                let verts: i64 = row.try_get("vertex_count").map_err(db)?;
+                Ok(AssetLod {
+                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid LOD UUID".into()))?,
+                    version_id: Uuid::parse_str(&version)
+                        .map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
+                    level: level as u32,
+                    file_path: row.try_get("file_path").map_err(db)?,
+                    ratio: ratio as f32,
+                    face_count: faces as u64,
+                    vertex_count: verts as u64,
+                    created_at: row.try_get("created_at").map_err(db)?,
+                })
+            })
+            .collect()
     }
 }
 
