@@ -502,7 +502,7 @@ async fn heartbeat(
     status: JobStatus,
     progress: f32,
 ) -> std::result::Result<(), RunError> {
-    let job = JobRepository::get(state.storage.as_ref(), job_id)
+    let mut job = JobRepository::get(state.storage.as_ref(), job_id)
         .await?
         .ok_or_else(|| RunError::Failed(format!("Job {job_id} disappeared")))?;
     match job.status {
@@ -515,15 +515,14 @@ async fn heartbeat(
         }
         _ => {}
     }
-    update_job(state, job_id, |job| {
-        if job.started_at.is_none() && status != JobStatus::Queued {
-            job.started_at = Some(Utc::now());
-        }
-        job.status = status;
-        job.progress = job.progress.max(progress);
-        job.heartbeat_at = Some(Utc::now());
-    })
-    .await?;
+    // Update the row just read instead of fetching it a second time
+    if job.started_at.is_none() && status != JobStatus::Queued {
+        job.started_at = Some(Utc::now());
+    }
+    job.status = status;
+    job.progress = job.progress.max(progress);
+    job.heartbeat_at = Some(Utc::now());
+    JobRepository::save(state.storage.as_ref(), &job).await?;
     Ok(())
 }
 

@@ -12,6 +12,10 @@ export default defineConfig({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  build: {
+    // The largest chunk is three.js (~650 kB), lazy-loaded only where the 3D viewer is shown
+    chunkSizeWarningLimit: 700,
+  },
   clearScreen: false,
   server: {
     port: 5173,

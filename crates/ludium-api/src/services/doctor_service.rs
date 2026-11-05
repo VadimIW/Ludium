@@ -250,6 +250,27 @@ fn require_model_file(asset_id: Uuid, path: &Path) -> Result<()> {
     }
 }
 
+/// Reads only the JSON chunk of a GLB: the 12-byte file header, the 8-byte chunk header and
+/// the JSON itself. The binary chunk that follows (vertex buffers, baked textures) is usually
+/// megabytes and is never needed to read the declared counts.
+fn read_glb_json(file_path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(file_path).ok()?;
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header).ok()?;
+    // Magic "glTF", then the first chunk must be the JSON chunk
+    if &header[0..4] != b"glTF" || &header[16..20] != b"JSON" {
+        return None;
+    }
+    let chunk_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as u64;
+    if 20 + chunk_len > file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut json = vec![0u8; chunk_len as usize];
+    file.read_exact(&mut json).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
 /// Blender-free mesh analysis for GLB / OBJ files.
 ///
 /// Only reads what the file declares (counts, normals, UVs, materials); topology checks
@@ -272,140 +293,128 @@ pub fn analyze_fallback(file_path: &Path) -> Result<(AssetHealthReport, BlenderA
         .to_lowercase();
 
     if ext == "glb"
-        && let Ok(bytes) = std::fs::read(file_path)
+        && let Some(gltf_json) = read_glb_json(file_path)
     {
-        // Check GLB header (magic: 0x46546C67 = "glTF")
-        if bytes.len() >= 20 && &bytes[0..4] == b"glTF" {
-            let chunk_len =
-                u32::from_le_bytes(bytes[12..16].try_into().unwrap_or_default()) as usize;
-            let chunk_type = &bytes[16..20];
-            if chunk_type == b"JSON"
-                && bytes.len() >= 20 + chunk_len
-                && let Ok(gltf_json) =
-                    serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len])
-            {
-                let meshes = gltf_json.get("meshes").and_then(|v| v.as_array());
-                let materials = gltf_json.get("materials").and_then(|v| v.as_array());
-                let accessors = gltf_json.get("accessors").and_then(|v| v.as_array());
+        let meshes = gltf_json.get("meshes").and_then(|v| v.as_array());
+        let materials = gltf_json.get("materials").and_then(|v| v.as_array());
+        let accessors = gltf_json.get("accessors").and_then(|v| v.as_array());
 
-                let mut vertex_count: u64 = 0;
-                let mut tri_count: u64 = 0;
-                let mut has_uv = false;
-                let mut has_normals = false;
-                let mut prim_count: u64 = 0;
+        let mut vertex_count: u64 = 0;
+        let mut tri_count: u64 = 0;
+        let mut has_uv = false;
+        let mut has_normals = false;
+        let mut prim_count: u64 = 0;
 
-                if let Some(mesh_list) = meshes {
-                    for m in mesh_list {
-                        if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
-                            for p in prims {
-                                prim_count += 1;
-                                if let Some(attrs) = p.get("attributes").and_then(|v| v.as_object())
-                                {
-                                    if attrs.contains_key("POSITION")
-                                        && let Some(acc_idx) =
-                                            attrs.get("POSITION").and_then(|v| v.as_u64())
-                                        && let Some(accs) = accessors
-                                        && let Some(acc) = accs.get(acc_idx as usize)
-                                    {
-                                        vertex_count +=
-                                            acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    }
-                                    if attrs.contains_key("NORMAL") {
-                                        has_normals = true;
-                                    }
-                                    if attrs.contains_key("TEXCOORD_0") {
-                                        has_uv = true;
-                                    }
-                                }
-                                // Read triangle count from primitive indices or vertex count
-                                if let Some(indices_idx) = p.get("indices").and_then(|v| v.as_u64())
-                                    && let Some(accs) = accessors
-                                    && let Some(acc) = accs.get(indices_idx as usize)
-                                {
-                                    let idx_count =
-                                        acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    tri_count += idx_count / 3;
-                                }
+        if let Some(mesh_list) = meshes {
+            for m in mesh_list {
+                if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
+                    for p in prims {
+                        prim_count += 1;
+                        if let Some(attrs) = p.get("attributes").and_then(|v| v.as_object())
+                        {
+                            if attrs.contains_key("POSITION")
+                                && let Some(acc_idx) =
+                                    attrs.get("POSITION").and_then(|v| v.as_u64())
+                                && let Some(accs) = accessors
+                                && let Some(acc) = accs.get(acc_idx as usize)
+                            {
+                                vertex_count +=
+                                    acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                             }
+                            if attrs.contains_key("NORMAL") {
+                                has_normals = true;
+                            }
+                            if attrs.contains_key("TEXCOORD_0") {
+                                has_uv = true;
+                            }
+                        }
+                        // Read triangle count from primitive indices or vertex count
+                        if let Some(indices_idx) = p.get("indices").and_then(|v| v.as_u64())
+                            && let Some(accs) = accessors
+                            && let Some(acc) = accs.get(indices_idx as usize)
+                        {
+                            let idx_count =
+                                acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                            tri_count += idx_count / 3;
                         }
                     }
                 }
-
-                if tri_count == 0 && vertex_count > 0 {
-                    tri_count = vertex_count / 3;
-                }
-
-                let mat_count = materials.map(|m| m.len() as u64).unwrap_or(0);
-
-                // Topology is unchecked without Blender, so never report a perfect score
-                let mut score = 90;
-                if !has_uv {
-                    score -= 15;
-                }
-                if !has_normals {
-                    score -= 10;
-                }
-
-                return Ok((
-                    AssetHealthReport {
-                        id: dummy_id,
-                        asset_id: dummy_id,
-                        version_id: dummy_id,
-                        overall_score: score,
-                        geometry: HealthCheck {
-                            status: HealthStatus::Warning,
-                            details: format!(
-                                "glTF declares {} vertices, {} triangles, {} primitives. Topology not checked (Blender unavailable).",
-                                vertex_count, tri_count, prim_count
-                            ),
-                        },
-                        normals: HealthCheck {
-                            status: if has_normals {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: if has_normals {
-                                "Vertex normals verified".into()
-                            } else {
-                                "Missing vertex normals".into()
-                            },
-                        },
-                        uv: HealthCheck {
-                            status: if has_uv {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: if has_uv {
-                                "Primary UV set verified (TEXCOORD_0)".into()
-                            } else {
-                                "No UV layers detected".into()
-                            },
-                        },
-                        materials: HealthCheck {
-                            status: if mat_count > 0 {
-                                HealthStatus::Ok
-                            } else {
-                                HealthStatus::Warning
-                            },
-                            details: format!("{} material(s) declared", mat_count),
-                        },
-                        created_at: now,
-                    },
-                    BlenderAnalysisJson {
-                        vertex_count: Some(vertex_count),
-                        triangle_count: Some(tri_count),
-                        has_uv: Some(has_uv),
-                        has_normals: Some(has_normals),
-                        material_count: Some(mat_count),
-                        overall_score: Some(score),
-                        status: Some("Ok".into()),
-                        ..Default::default()
-                    },
-                ));
             }
         }
+
+        if tri_count == 0 && vertex_count > 0 {
+            tri_count = vertex_count / 3;
+        }
+
+        let mat_count = materials.map(|m| m.len() as u64).unwrap_or(0);
+
+        // Topology is unchecked without Blender, so never report a perfect score
+        let mut score = 90;
+        if !has_uv {
+            score -= 15;
+        }
+        if !has_normals {
+            score -= 10;
+        }
+
+        return Ok((
+            AssetHealthReport {
+                id: dummy_id,
+                asset_id: dummy_id,
+                version_id: dummy_id,
+                overall_score: score,
+                geometry: HealthCheck {
+                    status: HealthStatus::Warning,
+                    details: format!(
+                        "glTF declares {} vertices, {} triangles, {} primitives. Topology not checked (Blender unavailable).",
+                        vertex_count, tri_count, prim_count
+                    ),
+                },
+                normals: HealthCheck {
+                    status: if has_normals {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::Warning
+                    },
+                    details: if has_normals {
+                        "Vertex normals verified".into()
+                    } else {
+                        "Missing vertex normals".into()
+                    },
+                },
+                uv: HealthCheck {
+                    status: if has_uv {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::Warning
+                    },
+                    details: if has_uv {
+                        "Primary UV set verified (TEXCOORD_0)".into()
+                    } else {
+                        "No UV layers detected".into()
+                    },
+                },
+                materials: HealthCheck {
+                    status: if mat_count > 0 {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::Warning
+                    },
+                    details: format!("{} material(s) declared", mat_count),
+                },
+                created_at: now,
+            },
+            BlenderAnalysisJson {
+                vertex_count: Some(vertex_count),
+                triangle_count: Some(tri_count),
+                has_uv: Some(has_uv),
+                has_normals: Some(has_normals),
+                material_count: Some(mat_count),
+                overall_score: Some(score),
+                status: Some("Ok".into()),
+                ..Default::default()
+            },
+        ));
     }
 
     if ext == "obj"
@@ -501,7 +510,10 @@ pub fn repair_fallback_obj(file_path: &Path) -> (u64, u64, u64) {
     let mut normals_recalculated = 0u64;
 
     if let Ok(content) = std::fs::read_to_string(file_path) {
-        let mut unique_verts = Vec::new();
+        // Vertex position -> 1-based index of its first occurrence (hash lookup instead of a
+        // linear search per vertex, which made welding quadratic in the vertex count)
+        let mut unique_verts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut vert_map = Vec::new();
         let mut vt_count = 0usize;
         let mut vn_count = 0usize;
@@ -535,13 +547,14 @@ pub fn repair_fallback_obj(file_path: &Path) -> (u64, u64, u64) {
                 }
             }) {
                 let coords_norm = rest.split_whitespace().collect::<Vec<_>>().join(" ");
-                if let Some(existing_idx) = unique_verts.iter().position(|c| c == &coords_norm) {
+                if let Some(&existing) = unique_verts.get(&coords_norm) {
                     doubles_removed += 1;
-                    vert_map.push(existing_idx + 1);
+                    vert_map.push(existing);
                 } else {
-                    unique_verts.push(coords_norm.clone());
-                    vert_map.push(unique_verts.len());
+                    let index = unique_verts.len() + 1;
                     new_lines.push(format!("v {}", coords_norm));
+                    unique_verts.insert(coords_norm, index);
+                    vert_map.push(index);
                 }
             } else if let Some(rest) = trimmed.strip_prefix('f').and_then(|r| {
                 if r.starts_with([' ', '\t']) {
@@ -814,6 +827,55 @@ fn report_from_blender_analysis(asset_id: Uuid, parsed: &BlenderAnalysisJson) ->
     }
 }
 
+/// What an inspection result depends on: the file (path, size, modification time) and the
+/// analyzer that produced it (Blender binary, or the built-in parser when `None`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct InspectionKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    blender: Option<PathBuf>,
+}
+
+impl InspectionKey {
+    fn new(path: &Path, blender: Option<&Path>) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            blender: blender.map(Path::to_path_buf),
+        })
+    }
+}
+
+/// Recent inspection reports. The Asset Studio inspects the previewed asset every time it is
+/// selected, and with Blender installed each inspection is a multi-second headless run; an
+/// unchanged file gets the same report, so it is served from here.
+static INSPECTIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<InspectionKey, AssetHealthReport>>,
+> = std::sync::LazyLock::new(Default::default);
+const MAX_CACHED_INSPECTIONS: usize = 256;
+
+fn cached_inspection(key: &InspectionKey) -> Option<AssetHealthReport> {
+    let cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(key).cloned()
+}
+
+fn cache_inspection(key: InspectionKey, report: &AssetHealthReport) {
+    let mut cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_INSPECTIONS {
+        cache.clear();
+    }
+    cache.insert(key, report.clone());
+}
+
+/// Drops cached reports of `path` (called after the file is rewritten in place).
+fn invalidate_inspections(path: &Path) {
+    let mut cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|k, _| k.path != path);
+}
+
 /// Inspect asset mesh with Blender, or by parsing GLB/OBJ directly when Blender is not installed
 pub async fn inspect_asset(
     state: &AppState,
@@ -823,9 +885,27 @@ pub async fn inspect_asset(
     let target_path = resolve_asset_path(state, asset_id, file_path).await;
     require_model_file(asset_id, &target_path)?;
 
-    if let Some(blender_bin) = find_blender_binary_with_state(state).await {
+    let blender = find_blender_binary_with_state(state).await;
+    let key = InspectionKey::new(&target_path, blender.as_deref());
+    if let Some(mut report) = key.as_ref().and_then(cached_inspection) {
+        report.asset_id = asset_id;
+        return Ok(report);
+    }
+    let report = analyze_model(asset_id, &target_path, blender.as_deref()).await?;
+    if let Some(key) = key {
+        cache_inspection(key, &report);
+    }
+    Ok(report)
+}
+
+async fn analyze_model(
+    asset_id: Uuid,
+    target_path: &Path,
+    blender: Option<&Path>,
+) -> Result<AssetHealthReport> {
+    if let Some(blender_bin) = blender {
         let value = run_blender_script(
-            &blender_bin,
+            blender_bin,
             "analyze.py",
             "ANALYSIS",
             &["--input".as_ref(), target_path.as_os_str()],
@@ -836,7 +916,11 @@ pub async fn inspect_asset(
         return Ok(report_from_blender_analysis(asset_id, &parsed));
     }
 
-    let (mut report, _) = analyze_fallback(&target_path)?;
+    // Parsing reads the file synchronously: keep it off the async runtime threads
+    let path = target_path.to_path_buf();
+    let (mut report, _) = tokio::task::spawn_blocking(move || analyze_fallback(&path))
+        .await
+        .map_err(|e| LudiumError::Provider(format!("Mesh analysis task failed: {e}")))??;
     report.asset_id = asset_id;
     report.id = Uuid::new_v4();
     report.version_id = Uuid::new_v4();
@@ -891,13 +975,18 @@ pub async fn repair_asset(
                 summary.normals_recalculated.unwrap_or(0),
             )
         } else if ext == "obj" {
-            repair_fallback_obj(&target_path)
+            let path = target_path.clone();
+            tokio::task::spawn_blocking(move || repair_fallback_obj(&path))
+                .await
+                .map_err(|e| LudiumError::Provider(format!("OBJ repair task failed: {e}")))?
         } else {
             return Err(LudiumError::ValidationError(format!(
                 "Repairing .{ext} files requires Blender. {BLENDER_REQUIRED_HINT}"
             )));
         };
 
+    // The file was rewritten: never serve the pre-repair report
+    invalidate_inspections(&target_path);
     let mut report = inspect_asset(state, asset_id, Some(target_path)).await?;
     let repair_note = format!(
         "Repair: {doubles} duplicate vertices merged, {degen} degenerate faces dissolved."
@@ -1511,6 +1600,85 @@ f -3 -2 -1
         let res = analyze_fallback(&path);
         let _ = std::fs::remove_file(&path);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_analyze_fallback_glb_reads_only_the_json_chunk() {
+        let path = std::env::temp_dir().join(format!("test_bin_{}.glb", Uuid::new_v4()));
+        let json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "accessors": [{ "count": 3 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        }))
+        .unwrap();
+        let bin = vec![0u8; 1 << 20]; // mesh buffers after the JSON chunk are never read
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&((20 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        std::fs::write(&path, &glb).unwrap();
+        let (_, parsed) = analyze_fallback(&path).unwrap();
+        assert_eq!(parsed.vertex_count, Some(3));
+
+        // A JSON chunk length past the end of the file is rejected, not over-read
+        let mut truncated = glb[..20].to_vec();
+        truncated[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &truncated).unwrap();
+        assert!(analyze_fallback(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_repair_fallback_obj_welds_large_meshes_quickly() {
+        // 20k vertex lines, every position written twice: welding is a hash lookup per vertex
+        let path = std::env::temp_dir().join(format!("test_large_{}.obj", Uuid::new_v4()));
+        let mut obj = String::new();
+        for _ in 0..2 {
+            for i in 0..10_000 {
+                obj.push_str(&format!("v {i} {} 0\n", i % 7));
+            }
+        }
+        obj.push_str("f 1 2 3\nf 10001 10002 10003\n");
+        std::fs::write(&path, obj).unwrap();
+
+        let started = std::time::Instant::now();
+        let (doubles, degenerate, unique) = repair_fallback_obj(&path);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!((doubles, degenerate, unique), (10_000, 0, 10_000));
+        let cleaned = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // The duplicate face now points at the first copies of its vertices
+        assert_eq!(cleaned.matches("\nf 1 2 3").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_inspection_is_cached_until_the_file_changes() {
+        use ludium_core::storage::sqlite::SqliteStorage;
+        use std::sync::Arc;
+
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()));
+        if find_blender_binary_with_state(&state).await.is_some() {
+            return; // exercises the built-in parser only
+        }
+        let path = std::env::temp_dir().join(format!("test_cache_{}.obj", Uuid::new_v4()));
+        std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let asset = Uuid::new_v4();
+
+        let first = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
+        let again = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
+        assert_eq!(first.id, again.id, "unchanged file is served from the cache");
+
+        std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1 2 3\n").unwrap();
+        let changed = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_ne!(changed.id, first.id, "a rewritten file is analyzed again");
+        assert_eq!(changed.uv.status, HealthStatus::Ok);
     }
 
     #[tokio::test]

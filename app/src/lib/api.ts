@@ -880,12 +880,17 @@ export const api = {
       });
     },
 
+    /**
+     * Raw bytes of the asset's model file (GLB), or null when it has none. Transferred as
+     * binary IPC: no base64 data URL to encode, ship and decode.
+     */
     getModelData: async (params: {
       assetId?: string;
       jobId?: string;
       filePath?: string;
-    }): Promise<string> => {
-      return callIpc<string>('get_asset_model_data', params, () => '');
+    }): Promise<ArrayBuffer | null> => {
+      const data = await callIpc<ArrayBuffer | null>('get_asset_model_data', params, () => null);
+      return data && data.byteLength > 0 ? data : null;
     },
   },
 

@@ -847,6 +847,9 @@ pub async fn audit_gdd(
         .map_err(|e| e.to_string())
 }
 
+/// Returns the model file's raw bytes (an `ArrayBuffer` in the webview; empty when the asset
+/// has no model). Binary IPC avoids base64-encoding multi-megabyte GLBs into a JSON string,
+/// which made every transfer a third larger and cost an encode plus a decode on each side.
 #[tauri::command]
 pub async fn get_asset_model_data(
     app_handle: tauri::AppHandle,
@@ -854,62 +857,40 @@ pub async fn get_asset_model_data(
     asset_id: Option<String>,
     job_id: Option<String>,
     file_path: Option<String>,
-) -> Result<String, String> {
-    // 1. Try explicit path if exists
-    if let Some(ref fp) = file_path {
-        let p = PathBuf::from(fp);
-        if p.exists() {
-            if let Ok(bytes) = tokio::fs::read(&p).await {
-                return Ok(format!(
-                    "data:model/gltf-binary;base64,{}",
-                    BASE64_STANDARD.encode(&bytes)
-                ));
-            }
-        }
+) -> Result<tauri::ipc::Response, String> {
+    // 1. Explicit path
+    if let Some(fp) = file_path
+        && let Ok(bytes) = tokio::fs::read(&fp).await
+    {
+        return Ok(tauri::ipc::Response::new(bytes));
     }
 
-    // 2. Try app_data_dir/projects/{proj_id}/assets/{asset_id or job_id}.glb
+    // 2. The asset's current version, then app_data_dir/projects/*/assets/{asset_id or job_id}.glb
     let app_data_dir = app_handle
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    let id_candidates: Vec<String> = [asset_id.clone(), job_id.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
-
-    for id in &id_candidates {
-        if let Ok(uuid) = Uuid::parse_str(id) {
+    for id in [asset_id, job_id].into_iter().flatten() {
+        if let Ok(uuid) = Uuid::parse_str(&id) {
             let resolved = doctor_service::resolve_asset_path(&state, uuid, None).await;
-            if resolved.exists() {
-                if let Ok(bytes) = tokio::fs::read(&resolved).await {
-                    return Ok(format!(
-                        "data:model/gltf-binary;base64,{}",
-                        BASE64_STANDARD.encode(&bytes)
-                    ));
-                }
+            if let Ok(bytes) = tokio::fs::read(&resolved).await {
+                return Ok(tauri::ipc::Response::new(bytes));
             }
         }
 
-        // Search in app_data_dir projects
         let projects_dir = app_data_dir.join("projects");
         if let Ok(mut entries) = tokio::fs::read_dir(&projects_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
-                let p = entry.path().join("assets").join(format!("{}.glb", id));
-                if p.exists() {
-                    if let Ok(bytes) = tokio::fs::read(&p).await {
-                        return Ok(format!(
-                            "data:model/gltf-binary;base64,{}",
-                            BASE64_STANDARD.encode(&bytes)
-                        ));
-                    }
+                let p = entry.path().join("assets").join(format!("{id}.glb"));
+                if let Ok(bytes) = tokio::fs::read(&p).await {
+                    return Ok(tauri::ipc::Response::new(bytes));
                 }
             }
         }
     }
 
-    Ok("".to_string())
+    Ok(tauri::ipc::Response::new(Vec::<u8>::new()))
 }
 
 #[tauri::command]
@@ -928,11 +909,9 @@ pub async fn save_app_settings(
     settings: std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     use ludium_core::storage::repository::SettingsRepository;
-    for (k, v) in &settings {
-        SettingsRepository::set_setting(state.storage.as_ref(), k, v)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    SettingsRepository::set_settings(state.storage.as_ref(), &settings)
+        .await
+        .map_err(|e| e.to_string())?;
     state.gpu_scheduler.update_from_settings(state.storage.as_ref()).await;
     Ok(())
 }
