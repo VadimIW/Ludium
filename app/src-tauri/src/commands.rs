@@ -887,6 +887,61 @@ pub async fn generate_lods(
         .map_err(|e| e.to_string())
 }
 
+/// Gaps stored by the last GDD critique.
+#[tauri::command]
+pub async fn list_design_gaps(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ludium_core::domain::gdd::DesignGap>, String> {
+    let id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    gdd_service::list_design_gaps(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------- Project Memory ----------------
+
+#[tauri::command]
+pub async fn list_decisions(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ludium_core::domain::project_memory::Decision>, String> {
+    let id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    ludium_api::services::memory_service::list_decisions(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn record_decision(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    rationale: String,
+    alternatives: Option<Vec<String>>,
+    impact: Option<String>,
+) -> Result<ludium_core::domain::project_memory::Decision, String> {
+    let id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    ludium_api::services::memory_service::record_decision(
+        &state,
+        id,
+        &title,
+        &rationale,
+        alternatives.unwrap_or_default(),
+        impact,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_decision(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    ludium_api::services::memory_service::delete_decision(&state, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The stored Asset Doctor report of the asset's current version (None if never inspected).
 #[tauri::command]
 pub async fn get_asset_health(
@@ -1129,7 +1184,19 @@ pub async fn chat_ai_stream(
             }),
         );
     };
-    let response = llm_service::chat_ai_streaming(&state, req, Some(&emit))
+    // Tool runs as they happen, so the UI can show what the assistant is doing
+    let emit_tool = |run: &ludium_api::services::assistant_tools::ToolRun| {
+        let _ = app_handle.emit(
+            "llm:tool",
+            serde_json::json!({
+                "conversation_id": project_id,
+                "tool": run.tool,
+                "summary": run.summary,
+                "success": run.success,
+            }),
+        );
+    };
+    let response = llm_service::chat_ai_with_events(&state, req, Some(&emit), Some(&emit_tool))
         .await
         .map_err(|e| e.to_string())?;
     let _ = app_handle.emit(

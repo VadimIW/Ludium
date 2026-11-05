@@ -55,6 +55,8 @@ export default function Settings() {
   const [llmModel, setLlmModel] = useState(() => localStorage.getItem('ludium_llm_model') || 'qwen3.5:9b');
   const [llmApiKey, setLlmApiKey] = useState(() => localStorage.getItem('ludium_llm_key') || '');
   const [llmThink, setLlmThink] = useState('false');
+  // The assistant may call Ludium tools unless this is "false"
+  const [assistantTools, setAssistantTools] = useState(true);
   const [llmContextSize, setLlmContextSize] = useState('');
   const [aiProfile, setAiProfile] = useState<'Balanced' | 'Lite' | 'Quality'>('Balanced');
 
@@ -106,6 +108,7 @@ export default function Settings() {
       if (saved.blender_path) setBlenderPath(saved.blender_path);
       if (saved.vram_limit_mb) setVramLimit(saved.vram_limit_mb);
       if (saved.llm_think) setLlmThink(saved.llm_think);
+      if (saved.assistant_tools) setAssistantTools(saved.assistant_tools !== 'false');
       if (saved.llm_context_size) setLlmContextSize(saved.llm_context_size);
       if (saved.llm_provider) setLlmProvider(saved.llm_provider);
       if (saved.llm_model) setLlmModel(saved.llm_model);
@@ -179,6 +182,7 @@ export default function Settings() {
         blender_path: blenderPath,
         vram_limit_mb: vramLimit,
         llm_think: llmThink,
+        assistant_tools: String(assistantTools),
         llm_context_size: llmContextSize,
         llm_provider: llmProvider,
         llm_model: llmModel,
@@ -538,6 +542,21 @@ export default function Settings() {
                     ? 'Ludium talks to Ollama over HTTP and unloads the model from VRAM before each 3D generation. For the 262k context, run Ollama with OLLAMA_KV_CACHE_TYPE=q8_0 and OLLAMA_FLASH_ATTENTION=1.'
                     : 'OpenAI-compatible endpoint, e.g. http://127.0.0.1:8080/v1 for a llama.cpp server.'}
                 </p>
+              </div>
+
+              <div className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  id="assistant-tools"
+                  checked={assistantTools}
+                  onChange={(e) => setAssistantTools(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
+                />
+                <label htmlFor="assistant-tools" className="text-sm text-marble">
+                  Let the AI assistant act in the project: list and create assets, write specs, start reference and 3D
+                  generation when you ask, inspect models and record decisions. Needs a model with tool calling
+                  (e.g. Qwen 3.5); turn off for models without it.
+                </label>
               </div>
 
               {llmProvider === 'ollama' && (

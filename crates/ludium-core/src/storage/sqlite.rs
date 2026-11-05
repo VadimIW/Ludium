@@ -11,6 +11,7 @@ use crate::domain::{
     health::{AssetHealthReport, HealthCheck, HealthStatus},
     job::{Job, JobStatus, JobType},
     project::{CreateProjectRequest, GameEngine, Project, ProjectStage, UpdateProjectRequest},
+    project_memory::{Decision, ToolExecution},
     reference::{AssetReference, ReferenceSource, ReferenceStatus},
 };
 use crate::error::{LudiumError, Result};
@@ -18,8 +19,8 @@ use crate::storage::repository::{
     ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
     ConversationRepository,
     DesignGapRepository, GddRepository, HealthReportRepository, JobRepository, LodRepository,
-    ProjectRepository,
-    ProvenanceRepository, ReferenceRepository, SettingsRepository,
+    ProjectMemoryRepository, ProjectRepository, ProvenanceRepository, ReferenceRepository,
+    SettingsRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -1443,6 +1444,113 @@ impl ReferenceRepository for SqliteStorage {
             .await
             .map_err(|e| LudiumError::Database(e.to_string()))?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ProjectMemoryRepository for SqliteStorage {
+    async fn save_decision(&self, d: &Decision) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO project_decisions (id, project_id, title, rationale, alternatives, impact, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, rationale = excluded.rationale,
+                alternatives = excluded.alternatives, impact = excluded.impact",
+        )
+        .bind(d.id.to_string())
+        .bind(d.project_id.to_string())
+        .bind(&d.title)
+        .bind(&d.rationale)
+        .bind(serde_json::to_string(&d.alternatives).map_err(|e| LudiumError::Parse(e.to_string()))?)
+        .bind(&d.impact)
+        .bind(d.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_decisions(&self, project_id: Uuid) -> Result<Vec<Decision>> {
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let rows = sqlx::query(
+            "SELECT * FROM project_decisions WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(project_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(db)?;
+                let alternatives: String = row.try_get("alternatives").map_err(db)?;
+                Ok(Decision {
+                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid decision UUID".into()))?,
+                    project_id,
+                    title: row.try_get("title").map_err(db)?,
+                    rationale: row.try_get("rationale").map_err(db)?,
+                    alternatives: serde_json::from_str(&alternatives).unwrap_or_default(),
+                    impact: row.try_get("impact").map_err(db)?,
+                    created_at: row.try_get("created_at").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_decision(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM project_decisions WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn save_tool_execution(&self, t: &ToolExecution) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO tool_executions (id, project_id, tool_name, arguments, result, success, duration_ms, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(t.id.to_string())
+        .bind(t.project_id.to_string())
+        .bind(&t.tool_name)
+        .bind(t.arguments.to_string())
+        .bind(t.result.as_ref().map(|r| r.to_string()))
+        .bind(t.success)
+        .bind(t.duration_ms as i64)
+        .bind(t.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_tool_executions(&self, project_id: Uuid, limit: u32) -> Result<Vec<ToolExecution>> {
+        let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+        let rows = sqlx::query(
+            "SELECT * FROM tool_executions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        )
+        .bind(project_id.to_string())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(db)?;
+                let arguments: String = row.try_get("arguments").map_err(db)?;
+                let result: Option<String> = row.try_get("result").map_err(db)?;
+                let duration: i64 = row.try_get("duration_ms").map_err(db)?;
+                Ok(ToolExecution {
+                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid execution UUID".into()))?,
+                    project_id,
+                    tool_name: row.try_get("tool_name").map_err(db)?,
+                    arguments: serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null),
+                    result: result.and_then(|r| serde_json::from_str(&r).ok()),
+                    success: row.try_get("success").map_err(db)?,
+                    duration_ms: duration as u64,
+                    created_at: row.try_get("created_at").map_err(db)?,
+                })
+            })
+            .collect()
     }
 }
 

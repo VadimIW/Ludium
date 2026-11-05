@@ -354,11 +354,46 @@ export interface GddProposal {
   reason: string;
 }
 
+/** A tool the built-in assistant ran during a chat turn */
+export interface ToolRun {
+  tool: string;
+  arguments?: Record<string, unknown>;
+  success: boolean;
+  /** One line for the user, e.g. "Created asset 'Barrel'" */
+  summary: string;
+  result?: unknown;
+}
+
 export interface ChatAiResponse {
   user_message: ConversationMessage;
   assistant_message: ConversationMessage;
   proposals: GddProposal[];
   provider_used: string;
+  tool_runs?: ToolRun[];
+}
+
+/**
+ * Proposals and tool runs of an assistant message. Current messages store
+ * `{ proposals, tool_runs }`; older ones store a bare proposals array.
+ */
+export function messageExtras(metadata: unknown): { proposals: GddProposal[]; toolRuns: ToolRun[] } {
+  if (Array.isArray(metadata)) return { proposals: metadata as GddProposal[], toolRuns: [] };
+  if (metadata && typeof metadata === 'object') {
+    const m = metadata as { proposals?: GddProposal[]; tool_runs?: ToolRun[] };
+    return { proposals: m.proposals ?? [], toolRuns: m.tool_runs ?? [] };
+  }
+  return { proposals: [], toolRuns: [] };
+}
+
+/** A design decision kept in project memory (fed to the assistant in every conversation) */
+export interface Decision {
+  id: string;
+  project_id: string;
+  title: string;
+  rationale: string;
+  alternatives: string[];
+  impact?: string | null;
+  created_at: string;
 }
 
 export interface VramMetrics {
@@ -465,6 +500,7 @@ const STORAGE_KEYS = {
   SETTINGS: 'ludium_mock_settings',
   VERSIONS: 'ludium_mock_versions',
   REFERENCES: 'ludium_mock_references',
+  DECISIONS: 'ludium_mock_decisions',
 };
 
 /** Placeholder candidate for browser mode (no image worker there) */
@@ -723,6 +759,11 @@ export const api = {
         }
         throw new Error(`Section ${params.sectionId} not found`);
       });
+    },
+
+    /** Gaps stored by the last critique (no new LLM run) */
+    listGaps: async (projectId: string): Promise<DesignGap[]> => {
+      return callIpc<DesignGap[]>('list_design_gaps', { projectId }, () => []);
     },
 
     audit: async (projectId?: string): Promise<GddAuditReport> => {
@@ -1255,6 +1296,46 @@ export const api = {
     },
   },
 
+  /** Project memory: decisions the assistant keeps in mind across conversations */
+  memory: {
+    listDecisions: async (projectId: string): Promise<Decision[]> => {
+      return callIpc<Decision[]>('list_decisions', { projectId }, () =>
+        getStored<Decision[]>(STORAGE_KEYS.DECISIONS, []).filter((d) => d.project_id === projectId)
+      );
+    },
+
+    recordDecision: async (params: {
+      projectId: string;
+      title: string;
+      rationale: string;
+      alternatives?: string[];
+      impact?: string;
+    }): Promise<Decision> => {
+      return callIpc<Decision>('record_decision', params, () => {
+        const decision: Decision = {
+          id: crypto.randomUUID?.() || `dec-${Date.now()}`,
+          project_id: params.projectId,
+          title: params.title,
+          rationale: params.rationale,
+          alternatives: params.alternatives ?? [],
+          impact: params.impact ?? null,
+          created_at: new Date().toISOString(),
+        };
+        setStored(STORAGE_KEYS.DECISIONS, [...getStored<Decision[]>(STORAGE_KEYS.DECISIONS, []), decision]);
+        return decision;
+      });
+    },
+
+    deleteDecision: async (id: string): Promise<void> => {
+      return callIpc<void>('delete_decision', { id }, () => {
+        setStored(
+          STORAGE_KEYS.DECISIONS,
+          getStored<Decision[]>(STORAGE_KEYS.DECISIONS, []).filter((d) => d.id !== id)
+        );
+      });
+    },
+  },
+
   chat: {
     send: async (params: {
       projectId: string;
@@ -1305,8 +1386,27 @@ export const api = {
       projectId: string;
       message: string;
       onToken?: (token: string, isFinished: boolean) => void;
+      /** Each tool the assistant runs, as it finishes */
+      onTool?: (run: ToolRun) => void;
     }): Promise<ChatAiResponse> => {
       let unlisten: (() => void) | undefined;
+      let unlistenTool: (() => void) | undefined;
+      if (isTauri() && params.onTool) {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          unlistenTool = await listen<{ conversation_id: string; tool: string; summary: string; success: boolean }>(
+            'llm:tool',
+            (evt) => {
+              if (evt.payload.conversation_id === params.projectId) {
+                const { tool, summary, success } = evt.payload;
+                params.onTool?.({ tool, summary, success });
+              }
+            }
+          );
+        } catch (e) {
+          console.warn('Failed to listen to llm:tool event:', e);
+        }
+      }
       if (isTauri() && params.onToken) {
         try {
           const { listen } = await import('@tauri-apps/api/event');
@@ -1363,6 +1463,7 @@ export const api = {
         );
         return resp;
       } finally {
+        unlistenTool?.();
         if (unlisten) {
           unlisten();
         }

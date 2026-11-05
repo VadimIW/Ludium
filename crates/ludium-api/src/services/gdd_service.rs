@@ -252,6 +252,17 @@ fn structural_gaps(gdd: &GameDesignDocument) -> Vec<DesignGap> {
 
 /// AI Critic (PRD 7): the project's LLM reviews the design; empty sections are added as
 /// low-severity gaps. Found gaps are stored as the GDD's design gaps.
+/// Gaps found by the last critique (`audit_gdd`), without running a new one.
+pub async fn list_design_gaps(
+    state: &AppState,
+    project_id: Uuid,
+) -> Result<Vec<ludium_core::domain::gdd::DesignGap>> {
+    match GddRepository::get_for_project(state.storage.as_ref(), project_id).await? {
+        Some(gdd) => DesignGapRepository::list_for_gdd(state.storage.as_ref(), gdd.id).await,
+        None => Ok(vec![]),
+    }
+}
+
 pub async fn audit_gdd(state: &AppState, project_id: Uuid) -> Result<GddAuditReport> {
     let snapshot = crate::services::project_context::load_snapshot(state, project_id).await?;
     let gdd = snapshot.gdd.clone().ok_or_else(|| {

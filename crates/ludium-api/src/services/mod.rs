@@ -1,3 +1,4 @@
+pub mod assistant_tools;
 pub mod asset_service;
 pub mod context_manager;
 pub mod doctor_service;
@@ -7,6 +8,7 @@ pub mod gpu_scheduler;
 pub mod job_service;
 pub mod llm_config;
 pub mod llm_service;
+pub mod memory_service;
 pub mod planner_service;
 pub mod project_context;
 pub mod project_service;
