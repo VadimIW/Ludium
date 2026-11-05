@@ -40,7 +40,6 @@ export type AssetStatus =
   | 'NeedsSpec'
   | 'SpecReady'
   | 'ReadyToGenerate'
-  | 'ReferenceApproved'
   | 'Generating'
   | 'Generated'
   | 'MeshGenerated'
@@ -165,6 +164,31 @@ export interface AssetSpec {
   engine_targets: GameEngine[];
   preferred_generation_mode: 'TextTo3D' | 'ImageTo3D' | 'MultiImageTo3D' | 'Variation';
   reference_image_ids: string[];
+}
+
+export type ReferenceStatus = 'Candidate' | 'Approved' | 'Rejected';
+export type ReferenceDecision = 'approve' | 'reject' | 'delete';
+
+/** Mirrors ludium_core::domain::reference::AssetReference: a 2D image a 3D model is made from */
+export interface AssetReference {
+  id: string;
+  asset_id: string;
+  project_id: string;
+  file_path: string;
+  source: 'Generated' | 'Uploaded';
+  status: ReferenceStatus;
+  prompt: string;
+  negative_prompt: string;
+  seed?: number | null;
+  model: string;
+  model_version: string;
+  job_id?: string | null;
+  created_at: string;
+}
+
+export interface ReferencePrompts {
+  prompt: string;
+  negative_prompt: string;
 }
 
 /** Job statuses after which a job never changes */
@@ -398,7 +422,25 @@ const STORAGE_KEYS = {
   STYLE: 'ludium_mock_style',
   SETTINGS: 'ludium_mock_settings',
   VERSIONS: 'ludium_mock_versions',
+  REFERENCES: 'ludium_mock_references',
 };
+
+/** Placeholder candidate for browser mode (no image worker there) */
+function mockReferenceSvg(label: string, hue: number): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#f4f1ea"/><circle cx="128" cy="120" r="70" fill="hsl(${hue},45%,45%)"/><text x="128" y="230" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#333">${label}</text></svg>`;
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
+}
+
+function mockReferences(): AssetReference[] {
+  return getStored<AssetReference[]>(STORAGE_KEYS.REFERENCES, []);
+}
+
+function saveMockReference(update: AssetReference): void {
+  setStored(
+    STORAGE_KEYS.REFERENCES,
+    mockReferences().map((r) => (r.id === update.id ? update : r))
+  );
+}
 
 function getStored<T>(key: string, defaultVal: T): T {
   try {
@@ -841,8 +883,9 @@ export const api = {
     },
 
     /**
-     * Generates a 3D model for an asset from reference image(s). The backend runs the whole
-     * pipeline; poll jobs.list for progress. On success the asset gets a new current version.
+     * Generates a 3D model for an asset from reference image(s); with no images, the asset's
+     * approved references are used. The backend runs the whole pipeline; poll jobs.list for
+     * progress. On success the asset gets a new current version.
      */
     generate: async (params: {
       assetId: string;
@@ -886,6 +929,137 @@ export const api = {
       filePath?: string;
     }): Promise<string> => {
       return callIpc<string>('get_asset_model_data', params, () => '');
+    },
+  },
+
+  /** Reference images: generated candidates and uploads that image-to-3D uses once approved */
+  references: {
+    list: async (assetId: string): Promise<AssetReference[]> => {
+      return callIpc<AssetReference[]>('list_asset_references', { assetId }, () =>
+        mockReferences().filter((r) => r.asset_id === assetId)
+      );
+    },
+
+    /** Starts candidate generation; poll jobs.list, then list again */
+    generate: async (params: {
+      assetId: string;
+      count?: number;
+      seed?: number;
+      prompt?: string;
+      negativePrompt?: string;
+    }): Promise<Job> => {
+      return callIpc<Job>('generate_asset_references', params, () => {
+        const asset = getStored<Asset[]>(STORAGE_KEYS.ASSETS, INITIAL_ASSETS).find(
+          (a) => a.id === params.assetId
+        );
+        const jobId = crypto.randomUUID?.() || `job-${Date.now()}`;
+        const seed = params.seed ?? Math.floor(Math.random() * 100000);
+        const now = new Date().toISOString();
+        const created: AssetReference[] = Array.from({ length: params.count ?? 4 }, (_, i) => ({
+          id: crypto.randomUUID?.() || `ref-${Date.now()}-${i}`,
+          asset_id: params.assetId,
+          project_id: asset?.project_id || DEFAULT_PROJECT_ID,
+          file_path: mockReferenceSvg(`${asset?.name ?? 'Asset'} #${i + 1}`, (seed * 37 + i * 70) % 360),
+          source: 'Generated',
+          status: 'Candidate',
+          prompt: params.prompt || `Concept art of a single game asset: ${asset?.name ?? 'asset'}.`,
+          negative_prompt: params.negativePrompt || '',
+          seed: seed + i,
+          model: 'browser-mock',
+          model_version: 'mock',
+          job_id: jobId,
+          created_at: now,
+        }));
+        setStored(STORAGE_KEYS.REFERENCES, [...mockReferences(), ...created]);
+        const job: Job = {
+          id: jobId,
+          project_id: asset?.project_id || DEFAULT_PROJECT_ID,
+          asset_id: params.assetId,
+          job_type: 'GenerateReference',
+          status: 'Ready',
+          progress: 1,
+          created_at: now,
+        };
+        setStored(STORAGE_KEYS.JOBS, [job, ...getStored<Job[]>(STORAGE_KEYS.JOBS, [])]);
+        return job;
+      });
+    },
+
+    /** Returns the updated reference, or null when deleted */
+    review: async (
+      referenceId: string,
+      decision: ReferenceDecision
+    ): Promise<AssetReference | null> => {
+      return callIpc<AssetReference | null>(
+        'review_asset_reference',
+        { referenceId, decision },
+        () => {
+          const all = mockReferences();
+          const target = all.find((r) => r.id === referenceId);
+          if (!target) throw new Error(`Reference ${referenceId} not found`);
+          if (decision === 'delete') {
+            setStored(STORAGE_KEYS.REFERENCES, all.filter((r) => r.id !== referenceId));
+            return null;
+          }
+          if (decision === 'approve' && target.source === 'Generated') {
+            all
+              .filter((r) => r.asset_id === target.asset_id && r.status === 'Approved' && r.id !== referenceId)
+              .forEach((r) => saveMockReference({ ...r, status: 'Candidate' }));
+          }
+          const updated: AssetReference = {
+            ...target,
+            status: decision === 'approve' ? 'Approved' : 'Rejected',
+          };
+          saveMockReference(updated);
+          return updated;
+        }
+      );
+    },
+
+    /** Stores images as approved references (data URLs or raw base64) */
+    upload: async (params: {
+      assetId: string;
+      imagesBase64: string[];
+      filenames?: string[];
+    }): Promise<AssetReference[]> => {
+      return callIpc<AssetReference[]>('upload_asset_references', params, () => {
+        const now = new Date().toISOString();
+        const created: AssetReference[] = params.imagesBase64.map((data, i) => ({
+          id: crypto.randomUUID?.() || `ref-up-${Date.now()}-${i}`,
+          asset_id: params.assetId,
+          project_id: DEFAULT_PROJECT_ID,
+          file_path: data,
+          source: 'Uploaded',
+          status: 'Approved',
+          prompt: '',
+          negative_prompt: '',
+          seed: null,
+          model: '',
+          model_version: '',
+          job_id: null,
+          created_at: now,
+        }));
+        setStored(STORAGE_KEYS.REFERENCES, [...mockReferences(), ...created]);
+        return created;
+      });
+    },
+
+    /** The image as a data URL */
+    getImageData: async (referenceId: string): Promise<string> => {
+      return callIpc<string>('get_reference_image_data', { referenceId }, () => {
+        return mockReferences().find((r) => r.id === referenceId)?.file_path ?? '';
+      });
+    },
+
+    /** Prompts compiled from the asset spec and Art Style Guide */
+    getPrompts: async (assetId: string): Promise<ReferencePrompts> => {
+      return callIpc<ReferencePrompts>('get_reference_prompts', { assetId }, () => {
+        const asset = getStored<Asset[]>(STORAGE_KEYS.ASSETS, INITIAL_ASSETS).find((a) => a.id === assetId);
+        return {
+          prompt: `Concept art of a single game asset: ${asset?.name ?? 'asset'}. Three-quarter view, centered, plain white background.`,
+          negative_prompt: 'blurry, lowres, multiple objects, cropped, cluttered background, text, watermark',
+        };
+      });
     },
   },
 
@@ -939,7 +1113,7 @@ export const api = {
   },
 
   ai: {
-    checkWorkerHealth: async (worker: 'trellis' | 'sf3d'): Promise<WorkerHealth> => {
+    checkWorkerHealth: async (worker: 'trellis' | 'sf3d' | 'image_gen'): Promise<WorkerHealth> => {
       return callIpc<WorkerHealth>('check_worker_health', { worker }, () => {
         return {
           status: 'browser_mock',

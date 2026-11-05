@@ -19,7 +19,8 @@ Ludium/
 │   └── src-tauri/         # Tauri Rust backend
 ├── workers/               # Python AI workers (run in Docker)
 │   ├── trellis/           # TRELLIS-image-large 3D generation
-│   ├── stable_fast_3d/    # Stable Fast 3D generation
+│   ├── image_gen/         # Reference images for image-to-3D (Stable Diffusion XL)
+│   ├── stable_fast_3d/    # Stable Fast 3D generation (optional)
 │   └── blender/           # Headless Blender mesh scripts (Asset Doctor)
 ├── docker/                # Docker Compose & configs
 ├── skills/                # Agent skill for the MCP server
@@ -65,6 +66,7 @@ docker compose -f docker/docker-compose.yml up -d
 # Run tests
 cargo test --workspace
 cd app && npx tsc --noEmit
+just test-workers   # Python worker supervisors, no GPU needed
 ```
 
 A [`justfile`](justfile) wraps the common commands (`just --list`).

@@ -66,6 +66,13 @@ export default function Settings() {
 
   // 3D Worker Settings State
   const [trellisUrl, setTrellisUrl] = useState(() => localStorage.getItem('ludium_trellis_url') || 'http://localhost:8001');
+  const [imageGenUrl, setImageGenUrl] = useState(() => localStorage.getItem('ludium_image_gen_url') || 'http://127.0.0.1:8003');
+  const [imageGenOnline, setImageGenOnline] = useState<boolean | null>(null);
+  const checkImageWorker = () =>
+    api.ai
+      .checkWorkerHealth('image_gen')
+      .then(() => setImageGenOnline(true))
+      .catch(() => setImageGenOnline(false));
   const [vramLimit, setVramLimit] = useState(() => localStorage.getItem('ludium_vram_limit') || '16');
 
   // Blender / Doctor Settings State
@@ -92,6 +99,7 @@ export default function Settings() {
 
   useEffect(() => {
     checkWorkers();
+    checkImageWorker();
     api.runtime.getGpuStatus().then(setGpuStatus).catch(console.error);
 
     // Load persisted settings from SQLite settings repository
@@ -105,6 +113,7 @@ export default function Settings() {
       if (saved.llm_base_url) setLlmEndpoint(saved.llm_base_url);
       if (saved.llm_api_key) setLlmApiKey(saved.llm_api_key);
       if (saved.trellis_url) setTrellisUrl(saved.trellis_url);
+      if (saved.image_gen_url) setImageGenUrl(saved.image_gen_url);
     }).catch(console.warn);
   }, [checkWorkers]);
 
@@ -175,6 +184,7 @@ export default function Settings() {
         llm_base_url: llmEndpoint,
         llm_api_key: llmApiKey,
         trellis_url: trellisUrl,
+        image_gen_url: imageGenUrl,
         default_export_engine: engine,
         auto_inspect: String(autoInspect),
         auto_repair: String(autoRepair),
@@ -186,6 +196,7 @@ export default function Settings() {
       localStorage.setItem('ludium_llm_model', llmModel);
       localStorage.setItem('ludium_llm_key', llmApiKey);
       localStorage.setItem('ludium_trellis_url', trellisUrl);
+      localStorage.setItem('ludium_image_gen_url', imageGenUrl);
       localStorage.setItem('ludium_vram_limit', vramLimit);
       localStorage.setItem('ludium_blender_path', blenderPath);
       localStorage.setItem('ludium_auto_inspect', String(autoInspect));
@@ -606,6 +617,36 @@ export default function Settings() {
                   <p>• <strong>Lazy Loading:</strong> Model weights loaded on-demand only during generation</p>
                   <p>• <strong>Isolated Process:</strong> Generation runs in isolated subprocess and exits immediately to release CUDA context</p>
                   <p>• <strong>Network:</strong> Bound locally to `127.0.0.1:8001` (never exposed public)</p>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-lg bg-obsidian border border-bronze/20 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-marble text-sm">Reference Image Worker Endpoint</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={checkImageWorker}
+                      className="text-[11px] text-gold hover:underline"
+                    >
+                      Test
+                    </button>
+                    <Badge variant={imageGenOnline ? 'online' : 'failed'}>
+                      {imageGenOnline === null ? 'CHECKING' : imageGenOnline ? 'ONLINE' : 'OFFLINE'}
+                    </Badge>
+                  </div>
+                </div>
+                <Input
+                  value={imageGenUrl}
+                  onChange={(e) => setImageGenUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8003"
+                  className="bg-obsidian-lighter border-bronze/30 text-xs font-mono"
+                />
+                <div className="text-xs text-marble-dim space-y-1">
+                  <p>• <strong>Model:</strong> Stable Diffusion XL base 1.0 by default (`IMAGE_MODEL_ID`); the exact commit is recorded with every reference</p>
+                  <p>• <strong>Use:</strong> candidate references from the asset spec and Art Style Guide; approve one, then generate 3D</p>
+                  <p>• <strong>GPU:</strong> loaded per job in its own process, never at the same time as the LLM or TRELLIS</p>
+                  <p>• <strong>Optional:</strong> without it, upload your own reference images</p>
                 </div>
               </div>
 

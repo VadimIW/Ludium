@@ -1,7 +1,10 @@
 # Ludium 3D runtime. Ollama is NOT managed here: Ludium uses the existing Ollama container.
 #
-#   docker compose -f docker/docker-compose.yml up -d            # TRELLIS only (MVP)
+#   docker compose -f docker/docker-compose.yml up -d            # TRELLIS + reference images (MVP)
 #   docker compose -f docker/docker-compose.yml --profile sf3d up -d   # + optional Stable Fast 3D
+#
+# Both GPU workers stay idle until a job arrives: no model sits in VRAM while the containers
+# run, and Ludium's GPU scheduler lets only one heavy model (LLM, TRELLIS or image) load at a time.
 services:
   trellis:
     build:
@@ -47,6 +50,56 @@ services:
           "python",
           "-c",
           "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Reference images for image-to-3D (Asset Spec -> reference -> approve -> TRELLIS)
+  image_gen:
+    build:
+      context: ../workers/image_gen
+      dockerfile: Dockerfile
+
+    container_name: ludium-imagegen
+
+    ports:
+      - "127.0.0.1:8003:8003"
+
+    volumes:
+      - imagegen-models:/models
+      - imagegen-outputs:/outputs
+
+    environment:
+      CUDA_VISIBLE_DEVICES: "${CUDA_VISIBLE_DEVICES:-0}"
+      IMAGE_MODEL_ID: "${IMAGE_MODEL_ID:-stabilityai/stable-diffusion-xl-base-1.0}"
+      IMAGE_MODEL_REVISION: "${IMAGE_MODEL_REVISION:-main}"
+      IMAGE_MODEL_VARIANT: "${IMAGE_MODEL_VARIANT:-fp16}"
+      MODEL_CACHE_DIR: "/models"
+      HF_HOME: "/models/huggingface"
+      OUTPUT_DIR: "/outputs"
+      PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+      GENERATION_TIMEOUT_SECS: "${IMAGE_GENERATION_TIMEOUT_SECS:-900}"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities:
+                - gpu
+
+    restart: unless-stopped
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"
         ]
       interval: 10s
       timeout: 5s
@@ -101,5 +154,7 @@ services:
 volumes:
   trellis-models:
   trellis-outputs:
+  imagegen-models:
+  imagegen-outputs:
   sf3d-models:
   sf3d-outputs:

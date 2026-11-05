@@ -10,13 +10,14 @@ use crate::domain::{
     gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
     job::{Job, JobStatus, JobType},
     project::{CreateProjectRequest, GameEngine, Project, ProjectStage, UpdateProjectRequest},
+    reference::{AssetReference, ReferenceSource, ReferenceStatus},
 };
 use crate::error::{LudiumError, Result};
 use crate::storage::repository::{
     ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
     ConversationRepository,
     DesignGapRepository, GddRepository, JobRepository, ProjectRepository, ProvenanceRepository,
-    SettingsRepository,
+    ReferenceRepository, SettingsRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -1121,6 +1122,99 @@ impl DesignGapRepository for SqliteStorage {
     }
 }
 
+fn parse_reference(row: &sqlx::sqlite::SqliteRow) -> Result<AssetReference> {
+    let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
+    let uuid = |field: &str, v: String| {
+        Uuid::parse_str(&v).map_err(|_| LudiumError::Parse(format!("Invalid {field} UUID: {v}")))
+    };
+    let source: String = row.try_get("source").map_err(db)?;
+    let status: String = row.try_get("status").map_err(db)?;
+    let job_id: Option<String> = row.try_get("job_id").map_err(db)?;
+    Ok(AssetReference {
+        id: uuid("reference", row.try_get("id").map_err(db)?)?,
+        asset_id: uuid("asset", row.try_get("asset_id").map_err(db)?)?,
+        project_id: uuid("project", row.try_get("project_id").map_err(db)?)?,
+        file_path: row.try_get("file_path").map_err(db)?,
+        source: ReferenceSource::from_str(&source)
+            .map_err(|_| LudiumError::Parse(format!("Invalid reference source: {source}")))?,
+        status: ReferenceStatus::from_str(&status)
+            .map_err(|_| LudiumError::Parse(format!("Invalid reference status: {status}")))?,
+        prompt: row.try_get("prompt").map_err(db)?,
+        negative_prompt: row.try_get("negative_prompt").map_err(db)?,
+        seed: row.try_get("seed").map_err(db)?,
+        model: row.try_get("model").map_err(db)?,
+        model_version: row.try_get("model_version").map_err(db)?,
+        job_id: job_id.map(|j| uuid("job", j)).transpose()?,
+        created_at: row.try_get("created_at").map_err(db)?,
+    })
+}
+
+#[async_trait]
+impl ReferenceRepository for SqliteStorage {
+    async fn get_reference(&self, id: Uuid) -> Result<Option<AssetReference>> {
+        let row = sqlx::query("SELECT * FROM asset_references WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        row.as_ref().map(parse_reference).transpose()
+    }
+
+    async fn list_references_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetReference>> {
+        let rows = sqlx::query(
+            "SELECT * FROM asset_references WHERE asset_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        rows.iter().map(parse_reference).collect()
+    }
+
+    async fn save_reference(&self, r: &AssetReference) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO asset_references (id, asset_id, project_id, file_path, source, status, prompt, negative_prompt, seed, model, model_version, job_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                file_path = excluded.file_path,
+                source = excluded.source,
+                status = excluded.status,
+                prompt = excluded.prompt,
+                negative_prompt = excluded.negative_prompt,
+                seed = excluded.seed,
+                model = excluded.model,
+                model_version = excluded.model_version,
+                job_id = excluded.job_id",
+        )
+        .bind(r.id.to_string())
+        .bind(r.asset_id.to_string())
+        .bind(r.project_id.to_string())
+        .bind(&r.file_path)
+        .bind(r.source.to_string())
+        .bind(r.status.to_string())
+        .bind(&r.prompt)
+        .bind(&r.negative_prompt)
+        .bind(r.seed)
+        .bind(&r.model)
+        .bind(&r.model_version)
+        .bind(r.job_id.map(|j| j.to_string()))
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_reference(&self, id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM asset_references WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LudiumError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SettingsRepository for SqliteStorage {
     async fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -1489,6 +1583,67 @@ mod tests {
             .await
             .expect("get all settings");
         assert_eq!(all_settings.get("blender_path").map(|s| s.as_str()), Some("C:\\Blender\\blender.exe"));
+    }
+    #[tokio::test]
+    async fn test_reference_round_trip_and_cascade() {
+        use crate::domain::reference::{AssetReference, ReferenceSource, ReferenceStatus};
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let project = storage
+            .create(CreateProjectRequest {
+                name: "Refs".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let asset = Asset {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            name: "Barrel".into(),
+            asset_type: AssetType::Prop,
+            category: AssetCategory::Props,
+            status: AssetStatus::SpecReady,
+            source: AssetSource::AiPlanned,
+            reusable: false,
+            style: String::new(),
+            current_version_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        AssetRepository::save(&storage, &asset).await.unwrap();
+
+        let mut reference = AssetReference {
+            id: Uuid::new_v4(),
+            asset_id: asset.id,
+            project_id: project.id,
+            file_path: "/tmp/ref.png".into(),
+            source: ReferenceSource::Generated,
+            status: ReferenceStatus::Candidate,
+            prompt: "a barrel".into(),
+            negative_prompt: "blurry".into(),
+            seed: Some(42),
+            model: "sdxl".into(),
+            model_version: "abc".into(),
+            job_id: Some(Uuid::new_v4()),
+            created_at: now,
+        };
+        storage.save_reference(&reference).await.unwrap();
+        reference.status = ReferenceStatus::Approved;
+        storage.save_reference(&reference).await.unwrap();
+
+        let listed = storage.list_references_for_asset(asset.id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, ReferenceStatus::Approved);
+        assert_eq!(listed[0].seed, Some(42));
+        assert_eq!(listed[0].job_id, reference.job_id);
+
+        // Deleting the asset removes its references
+        AssetRepository::delete(&storage, asset.id).await.unwrap();
+        assert!(storage.get_reference(reference.id).await.unwrap().is_none());
     }
 }
 

@@ -125,6 +125,76 @@ mod tests {
         assert!(names.contains(&"style.update"));
         assert!(names.contains(&"jobs.list"));
         assert!(names.contains(&"jobs.get"));
+        assert!(names.contains(&"asset.generate_reference"));
+        assert!(names.contains(&"asset.list_references"));
+        assert!(names.contains(&"asset.review_reference"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_reference_tools() {
+        let (server, project_id) = setup_test_server().await;
+        let call = |id: u64, name: &str, arguments: serde_json::Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string()
+        };
+        let run = |req: String| {
+            let server = &server;
+            async move {
+                let res: serde_json::Value =
+                    serde_json::from_str(&server.handle_message(&req).await.unwrap()).unwrap();
+                let text = res["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+                (res["result"]["isError"] == true, text)
+            }
+        };
+
+        let (err, text) = run(call(
+            1,
+            "asset.create",
+            json!({ "project_id": project_id.to_string(), "name": "Lantern", "asset_type": "Prop", "category": "Props" }),
+        ))
+        .await;
+        assert!(!err, "{text}");
+        let asset_id = serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Without approved references, generation explains what is missing
+        let (err, text) = run(call(2, "asset.generate", json!({ "asset_id": asset_id }))).await;
+        assert!(err);
+        assert!(text.contains("no approved reference image"), "{text}");
+
+        // Reference generation starts a job (the worker itself is not running in tests)
+        let (err, text) = run(call(3, "asset.generate_reference", json!({ "asset_id": asset_id, "count": 2 }))).await;
+        assert!(!err, "{text}");
+        assert!(text.contains("GenerateReference"), "{text}");
+        let (err, _) = run(call(4, "asset.generate_reference", json!({ "asset_id": asset_id, "count": 9 }))).await;
+        assert!(err);
+
+        // An image passed to asset.generate becomes an approved, uploaded reference
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let (err, text) = run(call(5, "asset.generate", json!({ "asset_id": asset_id, "image_base64": png }))).await;
+        assert!(!err, "{text}");
+        let (err, text) = run(call(6, "asset.list_references", json!({ "asset_id": asset_id }))).await;
+        assert!(!err, "{text}");
+        let refs: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 1);
+        assert_eq!(refs[0]["status"], "Approved");
+        assert_eq!(refs[0]["source"], "Uploaded");
+        let ref_id = refs[0]["id"].as_str().unwrap().to_string();
+
+        let (err, text) = run(call(7, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "reject" }))).await;
+        assert!(!err, "{text}");
+        assert!(text.contains("Rejected"));
+        let (err, _) = run(call(8, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "maybe" }))).await;
+        assert!(err);
+        let (err, text) = run(call(9, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "delete" }))).await;
+        assert!(!err, "{text}");
     }
 
 

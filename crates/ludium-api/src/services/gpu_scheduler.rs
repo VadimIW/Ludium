@@ -38,8 +38,15 @@ pub struct GpuSchedulerConfig {
     pub safety_reserve_mb: u64,
     pub default_llm_vram_mb: u64,
     pub default_trellis_vram_mb: u64,
+    /// Reference image model (SDXL fp16 at 1024 px with VAE tiling)
+    #[serde(default = "default_image_vram_mb")]
+    pub default_image_vram_mb: u64,
     pub poll_interval_ms: u64,
     pub release_timeout_secs: u64,
+}
+
+fn default_image_vram_mb() -> u64 {
+    9216
 }
 
 impl Default for GpuSchedulerConfig {
@@ -50,6 +57,7 @@ impl Default for GpuSchedulerConfig {
             default_llm_vram_mb: 6144,      // Qwen3.5-9B Q4_K_M + Q8 KV (~6GB)
             // TRELLIS-image-large with phase-by-phase GPU placement (measured ~10 GB peak on RTX 4080)
             default_trellis_vram_mb: 10240,
+            default_image_vram_mb: default_image_vram_mb(),
             poll_interval_ms: 250,
             release_timeout_secs: 15,
         }
@@ -310,7 +318,7 @@ impl GpuScheduler {
 
         if metrics.free_mb < needed {
             return Err(LudiumError::Provider(format!(
-                "Not enough free GPU memory: {} MB free, {} MB needed ({} MB task + {} MB reserve).                  Close other GPU-heavy applications and retry (thresholds: settings trellis_vram_mb / vram_safety_reserve_mb).",
+                "Not enough free GPU memory: {} MB free, {} MB needed ({} MB task + {} MB reserve).                  Close other GPU-heavy applications and retry (thresholds: settings trellis_vram_mb / image_vram_mb / vram_safety_reserve_mb).",
                 metrics.free_mb, needed, required_mb + temp_mb, safety_reserve
             )));
         }
@@ -340,6 +348,12 @@ impl GpuScheduler {
             && num > 0
         {
             self.config.write().await.default_trellis_vram_mb = num;
+        }
+        if let Ok(Some(val)) = storage.get_setting("image_vram_mb").await
+            && let Ok(num) = val.trim().parse::<u64>()
+            && num > 0
+        {
+            self.config.write().await.default_image_vram_mb = num;
         }
         if let Ok(Some(val)) = storage.get_setting("vram_limit_mb").await {
             if let Ok(num) = val.parse::<u64>() {
@@ -403,9 +417,27 @@ impl GpuScheduler {
     /// its VRAM, then reloads the LLM if it was loaded before.
     pub async fn run_exclusive_3d<F, R>(
         &self,
+        lease: &GpuLease,
+        llm: &dyn LLMProvider,
+        llm_model_name: &str,
+        generation_task: F,
+    ) -> Result<R>
+    where
+        F: std::future::Future<Output = Result<R>>,
+    {
+        let required_mb = self.config.read().await.default_trellis_vram_mb;
+        self.run_exclusive_gpu(lease, llm, llm_model_name, required_mb, generation_task)
+            .await
+    }
+
+    /// Same lifecycle as [`run_exclusive_3d`](Self::run_exclusive_3d) for any heavy GPU model
+    /// (e.g. the reference image generator) that needs `required_mb` of free VRAM.
+    pub async fn run_exclusive_gpu<F, R>(
+        &self,
         _lease: &GpuLease,
         llm: &dyn LLMProvider,
         llm_model_name: &str,
+        required_mb: u64,
         generation_task: F,
     ) -> Result<R>
     where
@@ -425,7 +457,7 @@ impl GpuScheduler {
                 tracing::warn!("LLM unload before 3D generation failed: {e}");
             }
             self.force_state(VramState::GpuReleasing).await;
-            let needed = cfg.default_trellis_vram_mb + cfg.safety_reserve_mb;
+            let needed = required_mb + cfg.safety_reserve_mb;
             let poll_start = Instant::now();
             while poll_start.elapsed() < release_timeout {
                 if self.query_actual_vram().await.free_mb >= needed {
@@ -437,7 +469,7 @@ impl GpuScheduler {
         self.force_state(VramState::Idle).await;
 
         // Step 18: admission control. Refuse rather than start a job that will run out of memory.
-        if let Err(e) = self.check_admission(cfg.default_trellis_vram_mb, 0).await {
+        if let Err(e) = self.check_admission(required_mb, 0).await {
             if llm_was_loaded {
                 self.reload_llm(llm, llm_model_name).await;
             }
