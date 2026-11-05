@@ -56,7 +56,8 @@ pub fn ollama_generate_body(json: &serde_json::Value) -> String {
 pub type FakeResponse = (u16, &'static str, Vec<u8>);
 
 /// HTTP server on 127.0.0.1 that answers every request (concurrently, for as long as the test
-/// runs) with `route(request_line)`, e.g. `route("GET /status HTTP/1.1")`. Returns its base URL.
+/// runs) with `route(request)`, where `request` is the whole request text starting with its
+/// request line (e.g. "GET /status HTTP/1.1"), headers and body. Returns its base URL.
 pub async fn fake_route_server(
     route: std::sync::Arc<dyn Fn(&str) -> FakeResponse + Send + Sync>,
 ) -> String {
@@ -92,12 +93,8 @@ pub async fn fake_route_server(
                         }
                     }
                 }
-                let line = String::from_utf8_lossy(&req)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let (status, ctype, body) = route(&line);
+                let text = String::from_utf8_lossy(&req).to_string();
+                let (status, ctype, body) = route(&text);
                 let head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()

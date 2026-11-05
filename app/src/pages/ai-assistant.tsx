@@ -19,11 +19,23 @@ import {
   FileText,
   Database,
   Brain,
+  Wrench,
+  Trash2,
+  Bookmark,
 } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import { useProjectStore } from "@/stores/project";
 import { useGddStore } from "@/stores/gdd";
-import { api, type ConversationMessage, type GddProposal, type AiMemoryUsage } from "@/lib/api";
+import {
+  api,
+  messageExtras,
+  type ConversationMessage,
+  type GddProposal,
+  type AiMemoryUsage,
+  type Decision,
+  type DesignGap,
+  type ToolRun,
+} from "@/lib/api";
 
 function parseMessageContent(content: string): {
   thinking: string | null;
@@ -102,6 +114,8 @@ export function AIAssistant() {
   const [aiMemory, setAiMemory] = useState<AiMemoryUsage | null>(null);
   const [showMemoryBreakdown, setShowMemoryBreakdown] = useState(false);
   const [gpuState, setGpuState] = useState<string>("LlmActive");
+  const [decisions, setDecisions] = useState<Decision[]>([]);
+  const [gaps, setGaps] = useState<DesignGap[]>([]);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
   // Load project GDD and conversation messages
@@ -110,6 +124,8 @@ export function AIAssistant() {
       loadGdd(currentProject.id);
       api.runtime.getAiMemory(currentProject.id).then(setAiMemory).catch(console.error);
       api.runtime.getGpuStatus().then((s) => setGpuState(s.state)).catch(console.error);
+      api.memory.listDecisions(currentProject.id).then(setDecisions).catch(console.error);
+      api.gdd.listGaps(currentProject.id).then(setGaps).catch(console.error);
       api.chat.listMessages(currentProject.id).then((msgs) => {
         if (msgs && msgs.length > 0) {
           setMessages(msgs);
@@ -163,10 +179,19 @@ export function AIAssistant() {
     setMessages((prev) => [...prev, tempUserMsg, initialAiMsg]);
 
     let accumulated = "";
+    const liveRuns: ToolRun[] = [];
     try {
       const res = await api.chat.sendStream({
         projectId: currentProject.id,
         message: text,
+        onTool: (run) => {
+          liveRuns.push(run);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamAiMsgId ? { ...m, metadata: { tool_runs: [...liveRuns] } } : m
+            )
+          );
+        },
         onToken: (token) => {
           accumulated += token;
           setMessages((prev) =>
@@ -189,6 +214,10 @@ export function AIAssistant() {
         ...prev.filter((m) => m.id !== streamAiMsgId),
         assistantMsg,
       ]);
+      // Tools may have recorded decisions or changed the project
+      if ((res.tool_runs ?? []).length > 0) {
+        api.memory.listDecisions(currentProject.id).then(setDecisions).catch(console.error);
+      }
     } catch (err: any) {
       setInputMessage(text);
       const errorMsg: ConversationMessage = {
@@ -335,10 +364,7 @@ export function AIAssistant() {
         <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-6 space-y-6">
           {messages.map((msg, idx) => {
             const isAi = msg.role.toLowerCase() === "assistant";
-            let proposals: GddProposal[] = [];
-            if (msg.metadata && Array.isArray(msg.metadata)) {
-              proposals = msg.metadata;
-            }
+            const { proposals, toolRuns } = messageExtras(msg.metadata);
 
             return (
               <div
@@ -356,6 +382,21 @@ export function AIAssistant() {
                 </div>
 
                 <div className={`space-y-3 max-w-[85%] ${isAi ? "" : "flex flex-col items-end"}`}>
+                  {isAi && toolRuns.length > 0 && (
+                    <ul className="space-y-1" aria-label="Actions taken">
+                      {toolRuns.map((run, rIdx) => (
+                        <li
+                          key={rIdx}
+                          className={`flex items-start gap-2 text-xs font-mono px-2.5 py-1.5 rounded border ${
+                            run.success ? "border-laurel/40 text-marble" : "border-crimson/40 text-crimson"
+                          }`}
+                        >
+                          <Wrench className="h-3.5 w-3.5 mt-0.5 shrink-0 text-gold" />
+                          <span>{run.summary}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {isAi ? (() => {
                     const { thinking, isThinkingOpen, cleanContent } = parseMessageContent(msg.content);
                     return (
@@ -513,8 +554,8 @@ export function AIAssistant() {
                   "Living GDD for the current project. Updated continuously via AI interview sessions."}
               </p>
               <div className="flex flex-wrap gap-2">
-                <Badge variant="draft">{gdd?.genre || "RPG"}</Badge>
-                <Badge variant="draft">{gdd?.style || "Classical Grimdark"}</Badge>
+                {gdd?.genre && <Badge variant="draft">{gdd.genre}</Badge>}
+                {gdd?.style && <Badge variant="draft">{gdd.style}</Badge>}
                 <Badge variant="processing">{currentProject?.engine || "Godot"}</Badge>
                 <Badge variant="online">{currentProject?.stage || "Prototype"}</Badge>
               </div>
@@ -556,50 +597,78 @@ export function AIAssistant() {
           </div>
         </div>
 
-        {/* Design Gaps Panel */}
-        <div className="p-6 border-t border-bronze/20 bg-obsidian-lighter">
-          <div className="flex items-center gap-2 mb-4">
-            <AlertTriangle className="h-4 w-4 text-gold" />
-            <h3 className="text-sm font-semibold text-gold">Design Gaps</h3>
-            <Badge variant="draft" className="ml-auto bg-obsidian text-marble">
-              3 Identified
-            </Badge>
-          </div>
-          <div className="space-y-2">
-            <div className="flex items-center justify-between bg-obsidian p-3 rounded border border-bronze/10">
-              <span className="text-xs text-marble">Economy &amp; loot tables undefined</span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => handleSendMessage("How should the economy and loot tables work?")}
-                className="h-6 text-xs text-gold px-2"
-              >
-                Ask AI <ArrowRight className="h-3 w-3 ml-1" />
-              </Button>
+        {/* Project memory: decisions the assistant keeps in mind */}
+        <div className="p-6 border-t border-bronze/20 bg-obsidian-lighter space-y-5 max-h-[45%] overflow-y-auto">
+          <section className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Bookmark className="h-4 w-4 text-gold" />
+              <h3 className="text-sm font-semibold text-gold">Decisions</h3>
+              <span className="ml-auto text-[11px] text-marble-dim">{decisions.length} remembered</span>
             </div>
-            <div className="flex items-center justify-between bg-obsidian p-3 rounded border border-bronze/10">
-              <span className="text-xs text-marble">Missing boss telegraph mechanics</span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => handleSendMessage("Design telegraph mechanics for major boss fights.")}
-                className="h-6 text-xs text-gold px-2"
-              >
-                Ask AI <ArrowRight className="h-3 w-3 ml-1" />
-              </Button>
+            {decisions.length === 0 ? (
+              <p className="text-xs text-marble-dim">
+                None yet. When you settle a design question, the assistant records it here and keeps it in mind in every conversation.
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {[...decisions].reverse().map((d) => (
+                  <li key={d.id} className="group bg-obsidian p-2.5 rounded border border-bronze/10 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-semibold text-marble">{d.title}</span>
+                      <button
+                        type="button"
+                        title="Forget this decision"
+                        aria-label={`Forget decision ${d.title}`}
+                        onClick={() =>
+                          api.memory
+                            .deleteDecision(d.id)
+                            .then(() => setDecisions((prev) => prev.filter((x) => x.id !== d.id)))
+                            .catch(console.error)
+                        }
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-marble-dim hover:text-crimson"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-marble-dim mt-0.5">{d.rationale}</p>
+                    {d.alternatives.length > 0 && (
+                      <p className="text-stone mt-0.5">Rejected: {d.alternatives.join(", ")}</p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="space-y-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-gold" />
+              <h3 className="text-sm font-semibold text-gold">Design Gaps</h3>
+              <span className="ml-auto text-[11px] text-marble-dim">from the last critique</span>
             </div>
-            <div className="flex items-center justify-between bg-obsidian p-3 rounded border border-bronze/10">
-              <span className="text-xs text-marble">UI Art Direction incomplete</span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => handleSendMessage("Define the HUD and UI visual direction.")}
-                className="h-6 text-xs text-gold px-2"
-              >
-                Ask AI <ArrowRight className="h-3 w-3 ml-1" />
-              </Button>
-            </div>
-          </div>
+            {gaps.length === 0 ? (
+              <p className="text-xs text-marble-dim">
+                No critique yet. Run one on the Game Design page to list what the design still lacks.
+              </p>
+            ) : (
+              gaps.map((gap) => (
+                <div
+                  key={gap.id}
+                  className="flex items-center justify-between gap-2 bg-obsidian p-3 rounded border border-bronze/10"
+                >
+                  <span className="text-xs text-marble">{gap.title}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleSendMessage(`Let's work on this gap: ${gap.title}. ${gap.description}`)}
+                    className="h-6 text-xs text-gold px-2 shrink-0"
+                  >
+                    Ask AI <ArrowRight className="h-3 w-3 ml-1" />
+                  </Button>
+                </div>
+              ))
+            )}
+          </section>
         </div>
       </div>
     </div>

@@ -130,6 +130,48 @@ mod tests {
         assert!(names.contains(&"asset.review_reference"));
         assert!(names.contains(&"asset.history"));
         assert!(names.contains(&"asset.set_version"));
+        assert!(names.contains(&"memory.record_decision"));
+        assert!(names.contains(&"memory.list_decisions"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_project_memory() {
+        let (server, project_id) = setup_test_server().await;
+        let call = |name: &str, arguments: serde_json::Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+                .to_string()
+        };
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.record_decision", json!({
+                    "title": "Night raids every third day",
+                    "rationale": "Keeps tension without exhausting players",
+                    "alternatives": ["Every night"],
+                })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.record_decision", json!({ "title": "  ", "rationale": "x" })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.list_decisions", json!({ "project_id": project_id.to_string() })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let list: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["alternatives"][0], "Every night");
     }
 
     #[tokio::test]

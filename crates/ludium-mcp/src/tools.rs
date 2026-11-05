@@ -4,7 +4,7 @@ use ludium_api::{
     services::{
         asset_service::{self, UpdateAssetRequest},
         doctor_service, gdd_service, generation_service, job_service, planner_service,
-        project_service, reference_service,
+        memory_service, project_service, reference_service,
         style_service::{self, UpdateStyleRequest},
     },
 };
@@ -152,6 +152,31 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "seed": { "type": "integer", "description": "Optional deterministic seed (the used seed is always recorded)." }
                 },
                 "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "memory.list_decisions".into(),
+            description: "Design decisions recorded for the project (by the user, the built-in assistant or agents). They are part of the assistant's context in every conversation.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional; defaults to the active project." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "memory.record_decision".into(),
+            description: "Record a design decision agreed with the user, so later conversations (yours, the built-in assistant's, other agents') respect it.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional; defaults to the active project." },
+                    "title": { "type": "string", "description": "The decision, e.g. 'No permadeath'." },
+                    "rationale": { "type": "string" },
+                    "alternatives": { "type": "array", "items": { "type": "string" }, "description": "Rejected options." },
+                    "impact": { "type": "string", "description": "Systems, assets or scope it affects." }
+                },
+                "required": ["title", "rationale"]
             }),
         },
         ToolDefinition {
@@ -801,6 +826,46 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                     job.id,
                     serde_json::to_string_pretty(&job).unwrap_or_default()
                 )),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- memory.list_decisions ---
+        "memory.list_decisions" => {
+            let project_id = match resolve_project_id(state, arguments).await {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            match memory_service::list_decisions(state, project_id).await {
+                Ok(d) => ToolCallResult::text(serde_json::to_string_pretty(&d).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- memory.record_decision ---
+        "memory.record_decision" => {
+            let project_id = match resolve_project_id_for_mutation(state, arguments).await {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let text = |key: &str| arguments.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let alternatives = arguments
+                .get("alternatives")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let impact = arguments.get("impact").and_then(|v| v.as_str()).map(String::from);
+            match memory_service::record_decision(
+                state,
+                project_id,
+                &text("title"),
+                &text("rationale"),
+                alternatives,
+                impact,
+            )
+            .await
+            {
+                Ok(d) => ToolCallResult::text(serde_json::to_string_pretty(&d).unwrap_or_default()),
                 Err(e) => ToolCallResult::error(e.to_string()),
             }
         }

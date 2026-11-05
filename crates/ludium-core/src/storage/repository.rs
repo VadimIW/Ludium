@@ -8,6 +8,7 @@ use crate::domain::{
     health::AssetHealthReport,
     job::Job,
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
+    project_memory::{Decision, ToolExecution},
     reference::AssetReference,
 };
 use crate::error::Result;
@@ -118,6 +119,17 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
 }
 
+
+#[async_trait]
+pub trait ProjectMemoryRepository: Send + Sync {
+    async fn save_decision(&self, decision: &Decision) -> Result<()>;
+    /// Oldest first
+    async fn list_decisions(&self, project_id: Uuid) -> Result<Vec<Decision>>;
+    async fn delete_decision(&self, id: Uuid) -> Result<()>;
+    async fn save_tool_execution(&self, execution: &ToolExecution) -> Result<()>;
+    /// Newest first, at most `limit`
+    async fn list_tool_executions(&self, project_id: Uuid, limit: u32) -> Result<Vec<ToolExecution>>;
+}
 
 #[async_trait]
 pub trait ReferenceRepository: Send + Sync {

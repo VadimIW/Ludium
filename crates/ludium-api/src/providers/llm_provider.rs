@@ -58,18 +58,115 @@ pub struct GenerateResponse {
     pub tokens_per_second: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatMessage {
+    /// system | user | assistant | tool
     pub role: String,
     pub content: String,
+    /// Tools the assistant asked to run (role "assistant")
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Role "tool": the call this message answers (OpenAI `tool_call_id`, Ollama `tool_name`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The result of `call`, sent back to the model.
+    pub fn tool_result(call: &ToolCall, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            tool_call_id: Some(call.id.clone()),
+            tool_name: Some(call.name.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+/// A function the model may call (JSON Schema `parameters`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// A call the model asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ToolCall {
+    /// Provider call id (generated when the provider has none)
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub system: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// Tools offered to the model; empty = plain chat
+    #[serde(default)]
+    pub tools: Vec<ToolSpec>,
+}
+
+fn tool_specs_json(tools: &[ToolSpec]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": { "name": t.name, "description": t.description, "parameters": t.parameters }
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Tool calls from a chat message (`message.tool_calls`); arguments may be an object (Ollama)
+/// or a JSON string (OpenAI). Calls without an id get `call_<n>`.
+fn parse_tool_calls(message: &serde_json::Value) -> Vec<ToolCall> {
+    message
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|calls| {
+            calls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let f = c.get("function")?;
+                    let name = f.get("name")?.as_str()?.to_string();
+                    let arguments = match f.get("arguments") {
+                        Some(serde_json::Value::String(s)) => serde_json::from_str(s)
+                            .unwrap_or_else(|_| serde_json::json!({ "_raw": s })),
+                        Some(v) => v.clone(),
+                        None => serde_json::json!({}),
+                    };
+                    let id = c
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("call_{i}"));
+                    Some(ToolCall { id, name, arguments })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,12 +188,15 @@ pub struct StructuredOutputRequest {
     pub schema: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StreamChunk {
     pub delta: String,
     pub is_finished: bool,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
+    /// Tool calls the model made in this chunk
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[async_trait]
@@ -117,6 +217,7 @@ pub trait LLMProvider: Send + Sync {
                 is_finished: true,
                 prompt_tokens: Some(res.prompt_tokens),
                 completion_tokens: Some(res.completion_tokens),
+                tool_calls: res.message.tool_calls,
             }))
             .await;
         Ok(rx)
@@ -191,7 +292,18 @@ impl OllamaProvider {
             messages.push(serde_json::json!({ "role": "system", "content": sys }));
         }
         for m in &req.messages {
-            messages.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let mut msg = serde_json::json!({ "role": m.role, "content": m.content });
+            if !m.tool_calls.is_empty() {
+                msg["tool_calls"] = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| serde_json::json!({ "function": { "name": c.name, "arguments": c.arguments } }))
+                    .collect();
+            }
+            if let Some(ref name) = m.tool_name {
+                msg["tool_name"] = serde_json::json!(name);
+            }
+            messages.push(msg);
         }
         let mut options = serde_json::json!({
             "num_ctx": self.config.context_size,
@@ -208,6 +320,9 @@ impl OllamaProvider {
         });
         if let Some(think) = self.config.think {
             body["think"] = serde_json::json!(think);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = tool_specs_json(&req.tools);
         }
         body
     }
@@ -342,6 +457,8 @@ impl LLMProvider for OllamaProvider {
             message: ChatMessage {
                 role: "assistant".into(),
                 content,
+                tool_calls: parse_tool_calls(&json["message"]),
+                ..Default::default()
             },
             prompt_tokens,
             completion_tokens,
@@ -411,6 +528,7 @@ impl LLMProvider for OllamaProvider {
                     .get("prompt_eval_count")
                     .and_then(|v| v.as_u64())
                     .map(|u| u as u32),
+                tool_calls: vec![],
                 completion_tokens: val
                     .get("eval_count")
                     .and_then(|v| v.as_u64())
@@ -501,6 +619,7 @@ impl LLMProvider for OllamaProvider {
                 is_finished: val.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
                 prompt_tokens: val.get("prompt_eval_count").and_then(|v| v.as_u64()).map(|u| u as u32),
                 completion_tokens: val.get("eval_count").and_then(|v| v.as_u64()).map(|u| u as u32),
+                tool_calls: parse_tool_calls(&val["message"]),
             }))
         }
 
@@ -697,10 +816,7 @@ impl LLMProvider for MockLLMProvider {
             .map(|m| m.content.as_str())
             .unwrap_or("hello");
         Ok(ChatResponse {
-            message: ChatMessage {
-                role: "assistant".into(),
-                content: format!("Mock chat response for: {}", last),
-            },
+            message: ChatMessage::new("assistant", format!("Mock chat response for: {}", last)),
             prompt_tokens: 16,
             completion_tokens: 16,
             time_to_first_token_ms: Some(10),
@@ -721,6 +837,7 @@ impl LLMProvider for MockLLMProvider {
                     is_finished: true,
                     prompt_tokens: Some(8),
                     completion_tokens: Some(8),
+                    tool_calls: vec![],
                 }))
                 .await;
         });
@@ -835,13 +952,11 @@ impl LLMProvider for OpenAiProvider {
 
     async fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
         let chat_req = ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: req.prompt.clone(),
-            }],
+            messages: vec![ChatMessage::new("user", req.prompt.clone())],
             system: req.system.clone(),
             temperature: req.temperature,
             max_tokens: req.max_tokens,
+            tools: vec![],
         };
         let chat_res = self.chat(&chat_req).await?;
         Ok(GenerateResponse {
@@ -874,17 +989,37 @@ impl LLMProvider for OpenAiProvider {
             }));
         }
         for m in &req.messages {
-            messages.push(serde_json::json!({
+            let mut msg = serde_json::json!({
                 "role": m.role,
                 "content": m.content,
-            }));
+            });
+            if !m.tool_calls.is_empty() {
+                msg["tool_calls"] = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": { "name": c.name, "arguments": c.arguments.to_string() }
+                        })
+                    })
+                    .collect();
+            }
+            if let Some(ref id) = m.tool_call_id {
+                msg["tool_call_id"] = serde_json::json!(id);
+            }
+            messages.push(msg);
         }
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.default_model,
             "messages": messages,
             "temperature": req.temperature.unwrap_or(0.7),
         });
+        if !req.tools.is_empty() {
+            body["tools"] = tool_specs_json(&req.tools);
+        }
 
         let resp = post.json(&body).send().await.map_err(|e| {
             ludium_core::error::LudiumError::Provider(format!("OpenAI request failed: {}", e))
@@ -915,6 +1050,8 @@ impl LLMProvider for OpenAiProvider {
             message: ChatMessage {
                 role: "assistant".into(),
                 content: text,
+                tool_calls: parse_tool_calls(&parsed["choices"][0]["message"]),
+                ..Default::default()
             },
             prompt_tokens,
             completion_tokens,
@@ -938,6 +1075,7 @@ impl LLMProvider for OpenAiProvider {
                             is_finished: true,
                             prompt_tokens: Some(r.prompt_tokens),
                             completion_tokens: Some(r.completion_tokens),
+                            tool_calls: vec![],
                         }))
                         .await;
                 }
@@ -1120,15 +1258,37 @@ mod tests {
         })
     }
 
+    #[test]
+    fn test_parse_tool_calls_from_both_formats() {
+        // Ollama: arguments are an object, no id
+        let ollama = serde_json::json!({ "tool_calls": [
+            { "function": { "name": "create_asset", "arguments": { "name": "Barrel" } } }
+        ] });
+        let calls = parse_tool_calls(&ollama);
+        assert_eq!(calls, vec![ToolCall {
+            id: "call_0".into(),
+            name: "create_asset".into(),
+            arguments: serde_json::json!({ "name": "Barrel" }),
+        }]);
+        // OpenAI: arguments are a JSON string, with an id
+        let openai = serde_json::json!({ "tool_calls": [
+            { "id": "call_abc", "type": "function", "function": { "name": "get_job", "arguments": "{\"job_id\":\"j1\"}" } },
+            { "id": "call_bad", "type": "function", "function": { "name": "list_assets", "arguments": "not json" } }
+        ] });
+        let calls = parse_tool_calls(&openai);
+        assert_eq!(calls[0].id, "call_abc");
+        assert_eq!(calls[0].arguments["job_id"], "j1");
+        assert_eq!(calls[1].arguments["_raw"], "not json");
+        assert!(parse_tool_calls(&serde_json::json!({ "content": "hi" })).is_empty());
+    }
+
     fn user_chat(content: &str) -> ChatRequest {
         ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: content.into(),
-            }],
+            messages: vec![ChatMessage::new("user", content)],
             system: None,
             temperature: None,
             max_tokens: None,
+            tools: vec![],
         }
     }
 

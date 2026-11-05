@@ -542,7 +542,7 @@ mod tests {
                 submits.fetch_add(1, Ordering::SeqCst);
                 (200, json, br#"{"job_id":"img-1","status":"queued","progress":0.0,"seed":10,"seeds":[10,11]}"#.to_vec())
             } else if line.starts_with("GET /jobs/img-1/result/") {
-                let index = line.split('/').nth(4).unwrap_or("0").split(' ').next().unwrap_or("0").to_string();
+                let index = line.split('/').nth(4).unwrap_or("0").split([' ', '\r', '\n']).next().unwrap_or("0").to_string();
                 let mut png = b"\x89PNG-".to_vec();
                 png.extend_from_slice(index.as_bytes());
                 (200, "image/png", png)

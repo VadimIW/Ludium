@@ -57,6 +57,22 @@ Updates or appends content to a specific GDD section.
 
 ---
 
+### Project Memory
+
+#### `memory.record_decision`
+Records a design decision the user agreed on. Decisions are part of the context of every later conversation, for you, for the built-in assistant and for other agents, so record settled questions instead of re-asking them.
+- **Arguments**:
+  - `title`, `rationale` *(string, required)*
+  - `alternatives` *(string[], optional)*: Rejected options.
+  - `impact` *(string, optional)*: Systems, assets or scope it affects.
+  - `project_id` *(string, optional)*: Defaults to the active project.
+
+#### `memory.list_decisions`
+Decisions recorded for the project, oldest first. Read them before proposing changes to the design.
+- **Arguments**: `project_id` *(string, optional)*.
+
+---
+
 ### Art Direction & Style Guide
 
 #### `style.get`
@@ -210,6 +226,7 @@ When assisting a developer with game design and asset production:
 | 1. Game Design & Analysis                                         |
 |    - Call `game.get_project` to determine Stage & Engine.          |
 |    - Call `game.get_design` to examine current mechanics.          |
+|    - Call `memory.list_decisions`; record new ones as you agree. |
 |    - Update sections or resolve gaps via `game.update_design`.     |
 +-------------------------------------------------------------------+
                                  |
