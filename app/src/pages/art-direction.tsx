@@ -2,8 +2,9 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useProjectStore } from "@/stores/project";
 import { api, type ArtStyleGuide } from "@/lib/api";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import { Chip } from "@/components/ui/chip";
 import { Button } from "@/components/ui/button";
+import { PageHero } from "@/components/roman/ornaments";
 import { Input } from "@/components/ui/input";
 import {
   Palette,
@@ -127,76 +128,58 @@ export default function ArtDirection() {
   );
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-obsidian text-marble overflow-y-auto">
-      {/* Top Header */}
-      <header className="p-8 border-b border-bronze/20 bg-obsidian-lighter shrink-0">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-3xl font-display font-bold text-gold tracking-wider">
-                ART DIRECTION
-              </h1>
-              <Badge variant="online" className="font-mono text-xs">
-                {currentProject?.stage?.toUpperCase() || "PROTOTYPE"}
-              </Badge>
-              <Badge variant="draft" className="font-mono text-xs border-bronze/40">
-                {currentProject?.engine?.toUpperCase() || "GODOT"}
-              </Badge>
-              {styleGuide?.updated_at && (
-                <span className="text-[11px] text-marble-dim/70 font-mono">
-                  Synced: {new Date(styleGuide.updated_at).toLocaleDateString()}
-                </span>
-              )}
-            </div>
-            <p className="text-sm text-marble-dim mt-1">
-              Visual standards, geometry rules, and prompt compiler constraints for local AI models
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={isLoading}
-              onClick={() => currentProject && loadStyle(currentProject.id)}
-              className="border-bronze/30 hover:border-gold/50"
-            >
-              <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? "animate-spin" : ""}`} />
-              Reload
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={isSaving}
-              onClick={handleSave}
-              className="bg-gold text-obsidian hover:bg-gold-light"
-            >
+    <div className="flex h-full flex-1 flex-col overflow-y-auto">
+      <div className="mx-auto w-full max-w-7xl px-8 pt-6">
+        <PageHero
+          eyebrow="Art Direction"
+          title="The canon of style"
+          subtitle="Visual identity, geometry and texture rules that every asset spec and generation prompt inherits."
+          actions={
+            <>
+              <Button variant="primary" disabled={isSaving} onClick={handleSave}>
               {saveSuccess ? (
                 <>
-                  <Check className="h-4 w-4 mr-2 text-obsidian" />
-                  Saved!
+                  <Check className="h-4 w-4" />
+                  Saved
                 </>
               ) : (
                 <>
-                  <Save className={`h-4 w-4 mr-2 ${isSaving ? "animate-spin" : ""}`} />
-                  Save Style Guide
+                  <Save className={`h-4 w-4 ${isSaving ? "animate-spin" : ""}`} />
+                  Save style guide
                 </>
               )}
-            </Button>
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={isLoading}
+                onClick={() => currentProject && loadStyle(currentProject.id)}
+              >
+                <RefreshCw className={`h-4 w-4 text-gold ${isLoading ? "animate-spin" : ""}`} />
+                Reload
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {currentProject && <Chip>{currentProject.engine}</Chip>}
+            {currentProject && <Chip>{currentProject.stage}</Chip>}
+            {styleGuide?.updated_at && (
+              <span className="text-xs text-marble-dim">Last saved {new Date(styleGuide.updated_at).toLocaleString()}</span>
+            )}
           </div>
-        </div>
-      </header>
+        </PageHero>
+      </div>
 
       {/* Main Content Grid */}
-      <div className="p-8 space-y-8 flex-1 max-w-7xl mx-auto w-full">
+      <div className="mx-auto w-full max-w-7xl flex-1 space-y-6 p-8 pt-6">
         {/* Row 1: Core Style & Forbidden Traits Banner */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Main Visual Description (2 cols) */}
-          <Card className="lg:col-span-2 bg-obsidian-light/40 border-bronze/30 shadow-lg">
+          <Card className="lg:col-span-2 ">
             <CardHeader className="pb-3 border-b border-bronze/15">
               <div className="flex items-center gap-2">
                 <Palette className="h-5 w-5 text-gold" />
-                <CardTitle className="text-base font-bold uppercase tracking-wider text-marble">
+                <CardTitle className="engraved text-[13px] text-marble">
                   Visual Identity & Aesthetic Direction
                 </CardTitle>
               </div>
@@ -210,7 +193,7 @@ export default function ArtDirection() {
                 onChange={(e) => setDescription(e.target.value)}
                 rows={5}
                 placeholder="Describe your game's visual identity, lighting, color tone, architectural influences..."
-                className="w-full bg-obsidian border border-bronze/30 rounded-md p-4 text-sm font-sans focus:outline-none focus:border-gold resize-none leading-relaxed"
+                className="field resize-none leading-relaxed"
               />
               <div className="flex flex-wrap gap-2 pt-1">
                 <span className="text-[11px] font-mono text-marble-dim/60 mr-1 self-center">Presets:</span>
@@ -231,8 +214,8 @@ export default function ArtDirection() {
           <Card className="bg-obsidian-light/40 border-crimson/30 shadow-lg flex flex-col">
             <CardHeader className="pb-3 border-b border-crimson/20 bg-crimson/5">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="h-5 w-5 text-crimson" />
-                <CardTitle className="text-base font-bold uppercase tracking-wider text-crimson">
+                <ShieldAlert className="h-5 w-5 text-crimson-light" />
+                <CardTitle className="engraved text-[13px] text-crimson-light">
                   Forbidden Traits ("Avoid")
                 </CardTitle>
               </div>
@@ -246,7 +229,7 @@ export default function ArtDirection() {
                 onChange={(e) => setAvoid(e.target.value)}
                 rows={5}
                 placeholder="e.g. low-poly flat shading, modern synthetic plastics, neon glow lines, anime proportions, floating unattached vertices..."
-                className="w-full bg-obsidian border border-crimson/30 rounded-md p-4 text-sm font-sans focus:outline-none focus:border-crimson resize-none leading-relaxed flex-1"
+                className="field flex-1 resize-none leading-relaxed border-crimson-light/30 focus:border-crimson-light"
               />
               <div className="text-[11px] font-mono text-crimson/80 flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-crimson inline-block" />
@@ -279,7 +262,7 @@ export default function ArtDirection() {
                 value={geometry}
                 onChange={(e) => setGeometry(e.target.value)}
                 rows={4}
-                className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm focus:outline-none focus:border-gold resize-none"
+                className="field resize-none leading-relaxed"
               />
             </CardContent>
           </Card>
@@ -305,7 +288,7 @@ export default function ArtDirection() {
                 value={textures}
                 onChange={(e) => setTextures(e.target.value)}
                 rows={4}
-                className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm focus:outline-none focus:border-gold resize-none"
+                className="field resize-none leading-relaxed"
               />
             </CardContent>
           </Card>
@@ -331,7 +314,7 @@ export default function ArtDirection() {
                 value={characters}
                 onChange={(e) => setCharacters(e.target.value)}
                 rows={4}
-                className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm focus:outline-none focus:border-gold resize-none"
+                className="field resize-none leading-relaxed"
               />
             </CardContent>
           </Card>
@@ -357,19 +340,19 @@ export default function ArtDirection() {
                 value={environment}
                 onChange={(e) => setEnvironment(e.target.value)}
                 rows={4}
-                className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm focus:outline-none focus:border-gold resize-none"
+                className="field resize-none leading-relaxed"
               />
             </CardContent>
           </Card>
         </div>
 
         {/* Row 3: Reference Image Gallery */}
-        <Card className="bg-obsidian-light/40 border-bronze/30 shadow-lg">
+        <Card className="">
           <CardHeader className="p-6 border-b border-bronze/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <div className="flex items-center gap-2">
                 <ImageIcon className="h-5 w-5 text-gold" />
-                <CardTitle className="text-base font-bold uppercase tracking-wider text-marble">
+                <CardTitle className="engraved text-[13px] text-marble">
                   Reference Visual Gallery ({filteredRefs.length})
                 </CardTitle>
               </div>
@@ -417,7 +400,7 @@ export default function ArtDirection() {
                 </h4>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-marble-dim uppercase">Title</label>
+                    <label className="engraved text-[10px] text-marble-dim">Title</label>
                     <Input
                       placeholder="e.g. Imperial Forum Arch"
                       value={newRefTitle}
@@ -426,11 +409,11 @@ export default function ArtDirection() {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-marble-dim uppercase">Category Tag</label>
+                    <label className="engraved text-[10px] text-marble-dim">Category Tag</label>
                     <select
                       value={newRefTag}
                       onChange={(e) => setNewRefTag(e.target.value as any)}
-                      className="w-full h-10 px-3 rounded-md bg-obsidian-lighter border border-bronze/30 text-sm text-marble focus:outline-none focus:border-gold"
+                      className="field h-10"
                     >
                       <option value="Characters">Characters</option>
                       <option value="Architecture">Architecture</option>
@@ -440,7 +423,7 @@ export default function ArtDirection() {
                     </select>
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-marble-dim uppercase">Image URL</label>
+                    <label className="engraved text-[10px] text-marble-dim">Image URL</label>
                     <Input
                       placeholder="https://..."
                       value={newRefUrl}
@@ -450,7 +433,7 @@ export default function ArtDirection() {
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Key Notes for Prompts</label>
+                  <label className="engraved text-[10px] text-marble-dim">Key Notes for Prompts</label>
                   <Input
                     placeholder="Specific design notes, materials, lighting details to extract..."
                     value={newRefNotes}
@@ -493,7 +476,7 @@ export default function ArtDirection() {
                     </div>
                     <button
                       onClick={() => handleRemoveReference(ref.id)}
-                      className="absolute top-2 right-2 p-1.5 rounded bg-obsidian/80 text-marble-dim hover:text-crimson opacity-0 group-hover:opacity-100 transition-opacity"
+                      className="absolute top-2 right-2 p-1.5 rounded bg-obsidian/80 text-marble-dim hover:text-crimson-light opacity-0 group-hover:opacity-100 transition-opacity"
                       title="Remove reference"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

@@ -3,10 +3,11 @@ import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Chip } from '@/components/ui/chip';
+import { PageHero, SectionHeading, Medallion } from '@/components/roman/ornaments';
+import { toRoman } from '@/lib/roman';
 import { useGddStore } from '@/stores/gdd';
 import { useProjectStore } from '@/stores/project';
 import {
-  FileText,
   Save,
   Plus,
   BookOpen,
@@ -125,70 +126,54 @@ export default function GameDesign() {
   }
 
   return (
-    <div className="flex-1 overflow-auto p-8 space-y-8 bg-obsidian text-marble">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-bronze/20 pb-6">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="font-display text-3xl font-bold text-gold tracking-wider">
-              LIVING GDD
-            </h1>
-            <Badge variant="online">ACTIVE SPEC</Badge>
-          </div>
-          <p className="text-sm text-marble-dim mt-1">
-            Dynamic, AI-synchronized Game Design Document
-          </p>
+    <div className="flex-1 overflow-auto">
+     <div className="mx-auto max-w-[1300px] space-y-6 p-6">
+      <PageHero
+        eyebrow="Living Game Design Document"
+        title={gdd.title || currentProject?.name || "Untitled game"}
+        subtitle={gdd.tagline || gdd.description || "The single source of truth for your game, kept in sync with the AI assistant."}
+        actions={
+          <>
+            <Button variant="primary" onClick={handleSave} disabled={isSaving}>
+              <Save className="h-4 w-4" />
+              {isSaving ? "Saving…" : savedNotice ? "Saved" : "Save changes"}
+            </Button>
+            <Button variant="secondary" onClick={handleAddSection}>
+              <Plus className="h-4 w-4 text-gold" />
+              Add section
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-wrap gap-2">
+          {gdd.genre && <Chip>{gdd.genre}</Chip>}
+          {gdd.style && <Chip>{gdd.style}</Chip>}
+          {currentProject && <Chip>{currentProject.engine}</Chip>}
+          {currentProject && <Chip>{currentProject.stage}</Chip>}
         </div>
-        <div className="flex items-center gap-3">
-          <Button variant="secondary" size="sm" onClick={handleAddSection}>
-            <Plus className="h-4 w-4 mr-2" />
-            Add Section
-          </Button>
-          <Button variant="primary" size="sm" onClick={handleSave} disabled={isSaving}>
-            <Save className="h-4 w-4 mr-2" />
-            {isSaving ? 'Saving...' : savedNotice ? 'Saved!' : 'Save Changes'}
-          </Button>
-        </div>
-      </div>
+      </PageHero>
 
-      {/* Overview Card */}
-      <Card className="bg-obsidian-lighter border-bronze/30 p-6 space-y-4">
-        <div className="flex flex-wrap gap-2 items-center justify-between">
-          <div className="space-y-1">
-            <h2 className="text-2xl font-display font-bold text-gold">{gdd.title}</h2>
-            {gdd.tagline && (
-              <p className="text-sm text-marble-dim italic">{gdd.tagline}</p>
-            )}
-          </div>
-          <div className="flex gap-2">
-            {gdd.genre && <Chip type="character">{gdd.genre}</Chip>}
-            {gdd.style && <Chip type="environment">{gdd.style}</Chip>}
-            <Chip type="3d">Godot 4.x</Chip>
-          </div>
-        </div>
-        {gdd.description && (
-          <p className="text-sm text-marble-dim border-t border-bronze/20 pt-4">
-            {gdd.description}
-          </p>
-        )}
-      </Card>
+      {gdd.description && gdd.tagline && (
+        <p className="panel px-6 py-4 text-sm leading-relaxed text-marble/85">{gdd.description}</p>
+      )}
 
       {/* Sections List */}
       <div className="space-y-4">
-        <h2 className="text-lg font-display font-semibold text-gold flex items-center gap-2">
-          <Layers className="h-5 w-5 text-gold" />
-          Document Sections
-        </h2>
+        <SectionHeading
+          title={`Chapters (${gdd.sections.length})`}
+          subtitle="Each section feeds the assistant's context"
+          icon={<Layers className="h-4 w-4" />}
+        />
 
-        {gdd.sections.map((section) => {
+        {gdd.sections.map((section, sectionIdx) => {
           const isExpanded = expandedSections[section.id] !== false;
           return (
             <Card
               key={section.id}
-              className="bg-obsidian-lighter border-bronze/30 overflow-hidden"
+              className="overflow-hidden"
             >
               <div
-                className="p-4 flex items-center justify-between cursor-pointer hover:bg-obsidian-light/30 transition-colors"
+                className="flex cursor-pointer items-center justify-between px-5 py-3.5 transition-colors hover:bg-white/[0.02]"
                 onClick={() => toggleSection(section.id)}
               >
                 <div className="flex items-center gap-3">
@@ -197,26 +182,28 @@ export default function GameDesign() {
                   ) : (
                     <ChevronRight className="h-4 w-4 text-marble-dim" />
                   )}
-                  <FileText className="h-4 w-4 text-bronze" />
-                  <span className="font-semibold text-sm text-marble">{section.title}</span>
+                  <span className="grid h-8 min-w-8 place-items-center rounded-full border border-gold/40 px-1.5 font-display text-[11px] text-gold">
+                    {toRoman(sectionIdx + 1)}
+                  </span>
+                  <span className="font-display text-base font-semibold text-marble">{section.title}</span>
                 </div>
-                <Badge variant={section.status === 'Approved' ? 'online' : 'generating'}>
-                  {section.status.toUpperCase()}
+                <Badge variant={section.status === 'Approved' ? 'approved' : section.status === 'Review' ? 'review' : section.status === 'InProgress' ? 'processing' : 'draft'}>
+                  {section.status === 'InProgress' ? 'In progress' : section.status}
                 </Badge>
               </div>
 
               {isExpanded && (
-                <div className="p-4 pt-0 border-t border-bronze/20 space-y-3">
+                <div className="space-y-3 border-t border-gold/10 px-5 pb-4 pt-4">
                   <textarea
                     rows={4}
                     value={section.content}
                     onChange={(e) => updateSectionContent(section.id, e.target.value)}
-                    className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm text-marble focus:outline-none focus:border-gold resize-y"
+                    className="field min-h-28 resize-y leading-relaxed"
                     placeholder="Enter section specifications..."
                   />
                   <div className="flex justify-between items-center text-xs text-marble-dim">
-                    <span>Order: #{section.order}</span>
-                    <span className="italic">Auto-syncs with Project AI context</span>
+                    <span>{section.content.trim().split(/\s+/).filter(Boolean).length} words</span>
+                    <span className="italic">Saved to the assistant&apos;s project context</span>
                   </div>
                 </div>
               )}
@@ -226,15 +213,13 @@ export default function GameDesign() {
       </div>
 
       {/* Dynamic AI Critic & GDD Health Audit */}
-      <Card className="bg-obsidian-lighter/80 border-bronze/30 p-6 space-y-6">
+      <Card className="corners space-y-6 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bronze/20 pb-4">
           <div className="flex items-center gap-3">
-            <div className="p-2 rounded bg-gold/10 border border-gold/30 text-gold">
-              <Sparkles className="h-5 w-5" />
-            </div>
+            <Medallion tone="crimson"><Sparkles /></Medallion>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="font-display font-semibold text-lg text-gold">AI Critic &amp; GDD Health Audit</h3>
+                <h3 className="engraved text-sm text-marble">AI critic &amp; design audit</h3>
                 <span className="text-xs px-2 py-0.5 rounded font-mono bg-obsidian border border-bronze/30 text-marble-dim">
                   Live Audit
                 </span>
@@ -274,7 +259,7 @@ export default function GameDesign() {
         </div>
 
         {auditError && (
-          <p className="text-xs text-crimson font-mono break-words">{auditError}</p>
+          <p className="text-xs text-crimson-light font-mono break-words">{auditError}</p>
         )}
 
         {auditReport && (
@@ -301,7 +286,7 @@ export default function GameDesign() {
                       <span className="text-xs font-semibold text-marble">{gap.title || gap.category || 'Design Gap'}</span>
                       <span className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold ${
                         gap.severity === 'Critical' || gap.severity === 'High'
-                          ? 'bg-crimson/20 text-crimson border border-crimson/40'
+                          ? 'bg-crimson/20 text-crimson-light border border-crimson/40'
                           : gap.severity === 'Warning' || gap.severity === 'Medium'
                           ? 'bg-gold/20 text-gold border border-gold/40'
                           : 'bg-stone/20 text-stone border border-stone/40'
@@ -383,6 +368,7 @@ export default function GameDesign() {
           </div>
         )}
       </Card>
+     </div>
     </div>
   );
 }

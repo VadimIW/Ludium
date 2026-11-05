@@ -1,13 +1,28 @@
 import { useState, useRef, useEffect } from 'react';
-import { Bell, ChevronDown, Check, Plus, FolderGit2, User } from 'lucide-react';
-import { Input } from '@/components/ui/input';
+import { useNavigate } from 'react-router-dom';
+import { Bell, ChevronDown, Check, Plus, Search, User } from 'lucide-react';
 import { useProjectStore } from '@/stores/project';
+import { useGenerationStore } from '@/stores/generation';
+import { TERMINAL_JOB_STATUSES } from '@/lib/api';
 import { CreateProjectModal } from '@/components/CreateProjectModal';
+import { CommandPalette } from '@/components/CommandPalette';
+import { Laurel } from '@/components/roman/Laurel';
+import { cn } from '@/lib/utils';
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export function Topbar() {
-  const { projects, currentProject, currentProjectName, selectProject } = useProjectStore();
+  const navigate = useNavigate();
+  const projects = useProjectStore((s) => s.projects);
+  const currentProject = useProjectStore((s) => s.currentProject);
+  const currentProjectName = useProjectStore((s) => s.currentProjectName);
+  const selectProject = useProjectStore((s) => s.selectProject);
+  const activeJobs = useGenerationStore(
+    (s) => s.jobs.filter((j) => !TERMINAL_JOB_STATUSES.includes(j.status)).length
+  );
   const [isOpen, setIsOpen] = useState(false);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -16,8 +31,18 @@ export function Topbar() {
         setIsOpen(false);
       }
     }
+    function handleKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setIsPaletteOpen((open) => !open);
+      }
+    }
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
   }, []);
 
   const handleCreateNew = () => {
@@ -26,29 +51,44 @@ export function Topbar() {
   };
 
   return (
-    <header className="h-16 border-b border-bronze/20 bg-obsidian flex items-center justify-between px-6 shrink-0 z-20">
-      <div className="flex items-center gap-4 w-96">
-        <Input isSearch placeholder="Search workspace..." />
-      </div>
+    <header className="z-20 flex h-16 shrink-0 items-center justify-between gap-6 border-b border-gold/15 bg-obsidian/95 px-6">
+      <button
+        type="button"
+        onClick={() => setIsPaletteOpen(true)}
+        className="group flex h-10 w-full max-w-md items-center gap-3 rounded-sm border border-bronze/35 bg-obsidian/70 px-3 text-left text-sm text-marble-dim transition-colors hover:border-gold/50 hover:text-marble"
+      >
+        <Search className="h-4 w-4 text-gold/80" />
+        <span className="flex-1 truncate">Search assets, pages and actions…</span>
+        <kbd className="rounded border border-bronze/40 bg-obsidian px-1.5 py-0.5 font-mono text-[10px] text-marble-dim group-hover:border-gold/40">
+          {IS_MAC ? '⌘K' : 'Ctrl K'}
+        </kbd>
+      </button>
 
-      <div className="flex items-center gap-6">
-        {/* Project Selector Dropdown */}
+      <div className="flex items-center gap-4">
+        {/* Project selector */}
         <div className="relative" ref={dropdownRef}>
           <button
             onClick={() => setIsOpen(!isOpen)}
-            className="flex items-center gap-2 text-sm font-medium text-marble border border-bronze/30 rounded-sm px-3 py-1.5 bg-obsidian-light hover:border-gold/50 transition-colors"
+            aria-expanded={isOpen}
+            className="flex h-11 items-center gap-3 rounded-sm border border-gold/25 bg-obsidian-light/80 py-1 pl-1.5 pr-3 text-left transition-colors hover:border-gold/55"
           >
-            <FolderGit2 className="h-4 w-4 text-gold" />
-            <span className="max-w-[180px] truncate">{currentProjectName}</span>
-            <ChevronDown className={`h-3.5 w-3.5 text-marble-dim transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+            <span className="grid h-8 w-8 place-items-center rounded-sm border border-gold/30 bg-gradient-to-b from-burgundy to-obsidian">
+              <Laurel className="h-6 w-6" leaves={6} />
+            </span>
+            <span className="flex flex-col leading-tight">
+              <span className="engraved text-[8.5px] text-stone">Project</span>
+              <span className="max-w-[180px] truncate font-display text-sm font-semibold text-marble">
+                {currentProjectName || 'No project'}
+              </span>
+            </span>
+            <ChevronDown className={cn('ml-1 h-4 w-4 text-gold/80 transition-transform', isOpen && 'rotate-180')} />
           </button>
 
           {isOpen && (
-            <div className="absolute right-0 mt-2 w-64 bg-obsidian-lighter border border-bronze/30 rounded-md shadow-2xl py-1 z-50">
-              <div className="px-3 py-1.5 text-[10px] font-semibold text-marble-dim uppercase tracking-wider border-b border-bronze/10">
-                Switch Project
-              </div>
-              <div className="max-h-56 overflow-y-auto py-1">
+            <div className="panel absolute right-0 z-50 mt-2 w-72 overflow-hidden py-1 animate-fade-up">
+              <div className="engraved border-b border-gold/10 px-3 py-2 text-[9px] text-stone">Switch project</div>
+              <div className="max-h-64 overflow-y-auto py-1">
+                {projects.length === 0 && <p className="px-3 py-3 text-xs text-marble-dim">No projects yet.</p>}
                 {projects.map((proj) => (
                   <button
                     key={proj.id}
@@ -56,44 +96,54 @@ export function Topbar() {
                       selectProject(proj.id);
                       setIsOpen(false);
                     }}
-                    className="w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-obsidian-light text-marble transition-colors"
+                    className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-marble transition-colors hover:bg-white/[0.04]"
                   >
                     <div className="truncate">
-                      <div className="font-medium truncate">{proj.name}</div>
-                      <div className="text-[10px] text-marble-dim">{proj.engine} • {proj.stage}</div>
+                      <div className="truncate font-medium">{proj.name}</div>
+                      <div className="text-[10px] text-marble-dim">
+                        {proj.engine} · {proj.stage}
+                      </div>
                     </div>
-                    {currentProject?.id === proj.id && (
-                      <Check className="h-3.5 w-3.5 text-gold shrink-0 ml-2" />
-                    )}
+                    {currentProject?.id === proj.id && <Check className="ml-2 h-3.5 w-3.5 shrink-0 text-gold" />}
                   </button>
                 ))}
               </div>
-              <div className="border-t border-bronze/10 pt-1">
+              <div className="border-t border-gold/10 pt-1">
                 <button
                   onClick={handleCreateNew}
-                  className="w-full text-left px-3 py-2 text-xs flex items-center gap-2 text-gold hover:bg-obsidian-light transition-colors font-medium"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-gold-light transition-colors hover:bg-white/[0.04]"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Create New Project...
+                  Create new project…
                 </button>
               </div>
             </div>
           )}
         </div>
-        
-        <button className="text-marble-dim hover:text-gold transition-colors relative">
-          <Bell className="w-5 h-5" />
-          <span className="absolute top-0 right-0 w-2 h-2 bg-crimson rounded-full border border-obsidian" />
+
+        {/* Activity: lights up while generations run */}
+        <button
+          type="button"
+          onClick={() => navigate('/generations')}
+          title={activeJobs > 0 ? `${activeJobs} generation(s) running` : 'No running generations'}
+          className="relative grid h-10 w-10 place-items-center rounded-sm text-marble-dim transition-colors hover:bg-white/5 hover:text-gold"
+        >
+          <Bell className="h-5 w-5" />
+          {activeJobs > 0 && (
+            <span className="absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full border-2 border-obsidian bg-crimson-light animate-pulse" />
+          )}
         </button>
 
-        <div className="w-8 h-8 rounded-full bg-bronze/20 border border-bronze/50 flex items-center justify-center cursor-pointer overflow-hidden">
-          <User className="w-4 h-4 text-gold" aria-label="User" />
+        <div className="grid h-10 w-10 place-items-center rounded-full border border-gold/60 bg-gradient-to-b from-crimson to-burgundy shadow-[0_0_0_3px_rgba(11,11,15,1),0_0_0_4px_rgba(212,175,55,0.25)]">
+          <User className="h-4 w-4 text-gold-light" aria-label="User" />
         </div>
       </div>
 
-      <CreateProjectModal
-        isOpen={isCreateModalOpen}
-        onClose={() => setIsCreateModalOpen(false)}
+      <CreateProjectModal isOpen={isCreateModalOpen} onClose={() => setIsCreateModalOpen(false)} />
+      <CommandPalette
+        open={isPaletteOpen}
+        onClose={() => setIsPaletteOpen(false)}
+        onNewProject={() => setIsCreateModalOpen(true)}
       />
     </header>
   );
