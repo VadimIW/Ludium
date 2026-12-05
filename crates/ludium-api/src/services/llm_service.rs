@@ -2,13 +2,17 @@ use crate::AppState;
 use crate::providers::{ChatMessage, ChatRequest};
 #[cfg(test)]
 use crate::providers::{OllamaConfig, OllamaProvider};
+use crate::services::assistant_tools::{self, ToolRun};
 use crate::services::context_manager::ContextManager;
 use crate::services::{llm_config, project_context};
 use chrono::Utc;
 use ludium_core::{
     domain::conversation::{ConversationMessage, MessageRole},
     error::{LudiumError, Result},
-    storage::repository::{ConversationRepository, GddRepository, ProjectRepository},
+    storage::repository::{
+        ConversationRepository, GddRepository, ProjectMemoryRepository, ProjectRepository,
+        SettingsRepository,
+    },
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -39,7 +43,13 @@ pub struct ChatAiResponse {
     pub assistant_message: ConversationMessage,
     pub proposals: Vec<GddProposal>,
     pub provider_used: String,
+    /// Tools the assistant ran during this turn, in order
+    #[serde(default)]
+    pub tool_runs: Vec<ToolRun>,
 }
+
+/// Tool rounds per turn before the model must answer in text.
+const MAX_TOOL_ROUNDS: usize = 5;
 
 /// Normalizes Ollama endpoint URL, returning (url, is_generate_endpoint)
 pub fn normalize_ollama_url(base: Option<&str>) -> (String, bool) {
@@ -189,19 +199,48 @@ that greatly increase production scope. Never estimate effort in person-hours.
   Use an existing section title exactly as written in the context; the content is appended to that section, \
 so write only the new material, self-contained. Use a new title only for a genuinely new topic.";
 
+/// Added when tools are offered (PRD 37: the LLM decides, Ludium acts).
+const TOOL_INSTRUCTIONS: &str = "\
+Tools: you can act in the project with the tools you are given. Use list_assets before referring to an \
+asset, and refer to assets by their exact name. Create assets and write specifications when the user asks \
+for them or agrees to your proposal. Generating reference images or 3D models uses the GPU for minutes: \
+only start it when the user explicitly asks. When the user settles a design question, call record_decision \
+so it is remembered. After using tools, tell the user briefly what you did and what comes next.";
+
 /// Primary LLM chat entrypoint (no token callback).
 pub async fn chat_ai(state: &AppState, req: ChatAiRequest) -> Result<ChatAiResponse> {
     chat_ai_streaming(state, req, None).await
 }
 
 /// Chat with the project's design assistant. `on_token` receives answer text as it is generated.
-///
-/// Returns an error when the LLM gives no answer; nothing is persisted in that case so a retry
-/// does not leave orphaned user messages in the conversation.
 pub async fn chat_ai_streaming(
     state: &AppState,
     req: ChatAiRequest,
     on_token: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<ChatAiResponse> {
+    chat_ai_with_events(state, req, on_token, None).await
+}
+
+/// The built-in assistants offers tools unless the `assistant_tools` setting is "false".
+async fn tools_enabled(state: &AppState) -> bool {
+    !matches!(
+        SettingsRepository::get_setting(state.storage.as_ref(), "assistant_tools").await,
+        Ok(Some(v)) if v.trim().eq_ignore_ascii_case("false")
+    )
+}
+
+/// Chat turn with tool use: the model may call Ludium tools (up to `MAX_TOOL_ROUNDS` rounds);
+/// each call is executed between LLM rounds and its result sent back, until the model answers
+/// in text. `on_token` receives answer text as it is generated, `on_tool` each finished tool run.
+///
+/// Returns an error when the LLM gives no answer and no tool ran; nothing is persisted then, so
+/// a retry does not leave orphaned user messages in the conversation. Once a tool has run, the
+/// turn is persisted even if the model fails afterwards, because the tool's effects are real.
+pub async fn chat_ai_with_events(
+    state: &AppState,
+    req: ChatAiRequest,
+    on_token: Option<&(dyn Fn(&str) + Send + Sync)>,
+    on_tool: Option<&(dyn Fn(&ToolRun) + Send + Sync)>,
 ) -> Result<ChatAiResponse> {
     let llm = llm_config::resolve_llm_with(
         state,
@@ -219,7 +258,17 @@ pub async fn chat_ai_streaming(
     let context_budget = llm.context_tokens / 2;
     let history_budget = llm.context_tokens / 5;
     let project_context = project_context::build(state, req.project_id, context_budget).await?;
-    let system = format!("{DESIGNER_INSTRUCTIONS}\n\n# Project context\n\n{project_context}");
+    let tools = if tools_enabled(state).await {
+        assistant_tools::tool_specs()
+    } else {
+        vec![]
+    };
+    let instructions = if tools.is_empty() {
+        DESIGNER_INSTRUCTIONS.to_string()
+    } else {
+        format!("{DESIGNER_INSTRUCTIONS}\n{TOOL_INSTRUCTIONS}")
+    };
+    let system = format!("{instructions}\n\n# Project context\n\n{project_context}");
 
     let past_messages =
         ConversationRepository::list_recent(state.storage.as_ref(), req.project_id, 40)
@@ -234,55 +283,100 @@ pub async fn chat_ai_streaming(
             break;
         }
         used += tokens;
-        messages.push(ChatMessage {
-            role: match m.role {
+        messages.push(ChatMessage::new(
+            match m.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
                 MessageRole::System => "system",
-            }
-            .into(),
-            content: m.content.clone(),
-        });
+            },
+            m.content.clone(),
+        ));
     }
     messages.reverse();
-    messages.push(ChatMessage {
-        role: "user".into(),
-        content: req.message.clone(),
-    });
+    messages.push(ChatMessage::new("user", req.message.clone()));
 
-    let chat_req = ChatRequest {
+    let mut chat_req = ChatRequest {
         messages,
         system: Some(system),
         temperature: Some(0.7),
         max_tokens: None,
+        tools: vec![],
     };
 
     let provider = llm.provider.clone();
-    let answer = llm_config::run_llm(state, &llm, async {
-        let mut rx = provider.chat_stream(&chat_req).await?;
-        let mut text = String::new();
-        while let Some(chunk) = rx.recv().await {
-            let chunk = chunk?;
-            if !chunk.delta.is_empty() {
-                if let Some(cb) = on_token {
-                    cb(&chunk.delta);
+    let mut answer = String::new();
+    let mut tool_runs: Vec<ToolRun> = Vec::new();
+    for round in 0..=MAX_TOOL_ROUNDS {
+        // The last round offers no tools, so the model has to answer
+        chat_req.tools = if round < MAX_TOOL_ROUNDS { tools.clone() } else { vec![] };
+        // Each round holds the GPU only while the model runs; tools run in between, so a tool
+        // may use the LLM itself (spec writing) or queue GPU work without a deadlock.
+        let round_result = llm_config::run_llm(state, &llm, async {
+            let mut rx = provider.chat_stream(&chat_req).await?;
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                let chunk = chunk?;
+                if !chunk.delta.is_empty() {
+                    if let Some(cb) = on_token {
+                        cb(&chunk.delta);
+                    }
+                    text.push_str(&chunk.delta);
                 }
-                text.push_str(&chunk.delta);
+                calls.extend(chunk.tool_calls);
+                if chunk.is_finished {
+                    break;
+                }
             }
-            if chunk.is_finished {
+            Ok((text, calls))
+        })
+        .await;
+        let (text, calls) = match round_result {
+            Ok(r) => r,
+            Err(e) if tool_runs.is_empty() => {
+                return Err(LudiumError::Provider(format!("No LLM answered ({}): {e}", llm.label)));
+            }
+            Err(e) => {
+                answer.push_str(&format!("\n\n(The model stopped after running tools: {e})"));
                 break;
             }
+        };
+        answer.push_str(&text);
+        if calls.is_empty() {
+            break;
         }
-        Ok(text)
-    })
-    .await
-    .map_err(|e| LudiumError::Provider(format!("No LLM answered ({}): {e}", llm.label)))?;
+        if !text.trim().is_empty() {
+            answer.push_str("\n\n");
+        }
+
+        chat_req.messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: text,
+            tool_calls: calls.clone(),
+            ..Default::default()
+        });
+        for call in &calls {
+            let run = assistant_tools::execute(state, req.project_id, call).await;
+            if let Some(cb) = on_tool {
+                cb(&run);
+            }
+            chat_req.messages.push(ChatMessage::tool_result(call, run.result.to_string()));
+            tool_runs.push(run);
+        }
+    }
 
     if answer.trim().is_empty() {
-        return Err(LudiumError::Provider(format!(
-            "No LLM answered ({}): the model returned an empty answer",
-            llm.label
-        )));
+        if tool_runs.is_empty() {
+            return Err(LudiumError::Provider(format!(
+                "No LLM answered ({}): the model returned an empty answer",
+                llm.label
+            )));
+        }
+        answer = tool_runs
+            .iter()
+            .map(|r| r.summary.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
 
     // Persist the exchange only once an answer exists
@@ -297,14 +391,20 @@ pub async fn chat_ai_streaming(
     ConversationRepository::add_message(state.storage.as_ref(), &user_message).await?;
 
     let proposals = extract_proposals(&answer);
+    // { "proposals": [...], "tool_runs": [...] }; messages from older versions hold a bare
+    // proposals array
+    let metadata = (!proposals.is_empty() || !tool_runs.is_empty()).then(|| {
+        serde_json::json!({
+            "proposals": proposals,
+            "tool_runs": tool_runs,
+        })
+    });
     let assistant_message = ConversationMessage {
         id: Uuid::new_v4(),
         project_id: req.project_id,
         role: MessageRole::Assistant,
         content: answer,
-        metadata: (!proposals.is_empty())
-            .then(|| serde_json::to_value(&proposals).ok())
-            .flatten(),
+        metadata,
         created_at: Utc::now(),
     };
     ConversationRepository::add_message(state.storage.as_ref(), &assistant_message).await?;
@@ -314,6 +414,7 @@ pub async fn chat_ai_streaming(
         assistant_message,
         proposals,
         provider_used: llm.label,
+        tool_runs,
     })
 }
 
@@ -336,6 +437,9 @@ pub async fn get_ai_memory_usage(
         .unwrap_or_default();
     let memory = ludium_core::domain::project_memory::ProjectMemory {
         project_id,
+        decisions: ProjectMemoryRepository::list_decisions(state.storage.as_ref(), project_id)
+            .await
+            .unwrap_or_default(),
         ..Default::default()
     };
 
@@ -485,5 +589,188 @@ Here is what I suggest:
 
         let oai2 = normalize_openai_url(Some("https://api.openai.com/v1/chat/completions"));
         assert_eq!(oai2, "https://api.openai.com/v1/chat/completions");
+    }
+
+    /// Fake Ollama whose /api/chat answers come from `script` in order (NDJSON stream bodies);
+    /// every chat request body is recorded.
+    async fn scripted_ollama(
+        script: Vec<String>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use crate::test_support::fake_route_server;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let script = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(script)));
+        let url = fake_route_server(Arc::new(move |req: &str| {
+            if req.starts_with("POST /api/chat") {
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                seen.lock().unwrap().push(serde_json::from_str(body).unwrap_or_default());
+                let answer = script.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    r#"{"message":{"role":"assistant","content":"(script exhausted)"},"done":true}"#.into()
+                });
+                (200, "application/x-ndjson", answer.into_bytes())
+            } else {
+                (200, "application/json", b"{}".to_vec())
+            }
+        }))
+        .await;
+        (url, bodies)
+    }
+
+    fn tool_call_chunk(calls: serde_json::Value) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({ "message": { "role": "assistant", "content": "", "tool_calls": calls }, "done": false }),
+            serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true })
+        )
+    }
+
+    fn text_chunks(text: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({ "message": { "role": "assistant", "content": text }, "done": false }),
+            serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true, "eval_count": 3 })
+        )
+    }
+
+    async fn tool_test_state(llm_url: &str) -> (AppState, Uuid) {
+        use ludium_core::storage::sqlite::SqliteStorage;
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()));
+        // A remote-looking URL is not run under the local GPU lease; the fake is on loopback,
+        // which is fine: the lease is free in tests
+        SettingsRepository::set_setting(state.storage.as_ref(), "llm_base_url", llm_url).await.unwrap();
+        let project_id = crate::services::project_service::create_project(
+            &state,
+            "Tavern".into(),
+            "Tavern defense".into(),
+            ludium_core::domain::project::GameEngine::Godot,
+            ludium_core::domain::project::ProjectStage::Prototype,
+        )
+        .await
+        .unwrap()
+        .id;
+        (state, project_id)
+    }
+
+    fn ask(project_id: Uuid, message: &str) -> ChatAiRequest {
+        ChatAiRequest {
+            project_id,
+            message: message.into(),
+            provider: None,
+            model: None,
+            base_url: None,
+            api_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_assistant_runs_tools_and_answers() {
+        let (url, bodies) = scripted_ollama(vec![
+            tool_call_chunk(serde_json::json!([
+                { "function": { "name": "create_asset", "arguments": { "name": "Oak Barrel", "asset_type": "Prop", "category": "Props" } } },
+                { "function": { "name": "record_decision", "arguments": { "title": "Barrels are destructible", "rationale": "Loot source", "alternatives": ["Static props"] } } }
+            ])),
+            text_chunks("I added the Oak Barrel and noted the decision."),
+        ])
+        .await;
+        let (state, project_id) = tool_test_state(&url).await;
+
+        let tool_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = tool_events.clone();
+        let on_tool = move |run: &ToolRun| events.lock().unwrap().push(run.tool.clone());
+        let tokens = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = tokens.clone();
+        let on_token = move |t: &str| sink.lock().unwrap().push_str(t);
+        let res = chat_ai_with_events(
+            &state,
+            ask(project_id, "Add a barrel; barrels can be destroyed."),
+            Some(&on_token),
+            Some(&on_tool),
+        )
+        .await
+        .unwrap();
+
+        // Tools ran, in order, and their effects are real
+        assert_eq!(*tool_events.lock().unwrap(), vec!["create_asset", "record_decision"]);
+        assert!(res.tool_runs.iter().all(|r| r.success), "{:?}", res.tool_runs);
+        let assets = crate::services::asset_service::list_assets(&state, project_id, None).await.unwrap();
+        assert_eq!(assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Oak Barrel"]);
+        let decisions = ProjectMemoryRepository::list_decisions(state.storage.as_ref(), project_id).await.unwrap();
+        assert_eq!(decisions[0].alternatives, vec!["Static props"]);
+        let executions = ProjectMemoryRepository::list_tool_executions(state.storage.as_ref(), project_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(executions.len(), 2);
+
+        // The answer streamed, and the conversation keeps the tool runs
+        assert_eq!(res.assistant_message.content, "I added the Oak Barrel and noted the decision.");
+        assert_eq!(*tokens.lock().unwrap(), res.assistant_message.content);
+        let meta = res.assistant_message.metadata.as_ref().unwrap();
+        assert_eq!(meta["tool_runs"][0]["summary"], "Created asset 'Oak Barrel'");
+
+        // Round 1 offered the tools; round 2 carried the call and both results back
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "generate_3d_model"));
+        let msgs = bodies[1]["messages"].as_array().unwrap();
+        let tool_msgs: Vec<_> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0]["tool_name"], "create_asset");
+        assert!(tool_msgs[0]["content"].as_str().unwrap().contains("Oak Barrel"));
+        assert_eq!(msgs[msgs.len() - 3]["tool_calls"][0]["function"]["name"], "create_asset");
+
+        // The decision is part of the next prompt
+        drop(bodies);
+        let context = project_context::build(&state, project_id, 8000).await.unwrap();
+        assert!(context.contains("Barrels are destructible: Loot source"));
+    }
+
+    #[tokio::test]
+    async fn test_failed_tool_is_reported_to_the_model() {
+        let (url, bodies) = scripted_ollama(vec![
+            tool_call_chunk(serde_json::json!([
+                { "function": { "name": "generate_3d_model", "arguments": { "asset": "Ghost Ship" } } }
+            ])),
+            text_chunks("There is no Ghost Ship asset yet. Shall I create it?"),
+        ])
+        .await;
+        let (state, project_id) = tool_test_state(&url).await;
+        let res = chat_ai(&state, ask(project_id, "Generate the ghost ship")).await.unwrap();
+        assert_eq!(res.tool_runs.len(), 1);
+        assert!(!res.tool_runs[0].success);
+        assert!(res.tool_runs[0].result["error"].as_str().unwrap().contains("No asset 'Ghost Ship'"));
+        let bodies = bodies.lock().unwrap();
+        let last = bodies[1]["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "tool");
+        assert!(last["content"].as_str().unwrap().contains("error"));
+    }
+
+    #[tokio::test]
+    async fn test_tool_rounds_are_bounded_and_tools_can_be_disabled() {
+        let looping = tool_call_chunk(serde_json::json!([
+            { "function": { "name": "list_assets", "arguments": {} } }
+        ]));
+        let mut script = vec![looping; MAX_TOOL_ROUNDS];
+        script.push(text_chunks("Done."));
+        let (url, bodies) = scripted_ollama(script).await;
+        let (state, project_id) = tool_test_state(&url).await;
+        let res = chat_ai(&state, ask(project_id, "What do we have?")).await.unwrap();
+        assert_eq!(res.tool_runs.len(), MAX_TOOL_ROUNDS);
+        assert_eq!(res.assistant_message.content, "Done.");
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), MAX_TOOL_ROUNDS + 1);
+            // The final round offers no tools, so the model must answer
+            assert!(bodies.last().unwrap().get("tools").is_none());
+        }
+
+        SettingsRepository::set_setting(state.storage.as_ref(), "assistant_tools", "false").await.unwrap();
+        let (url2, bodies2) = scripted_ollama(vec![text_chunks("Plain answer.")]).await;
+        SettingsRepository::set_setting(state.storage.as_ref(), "llm_base_url", &url2).await.unwrap();
+        let res = chat_ai(&state, ask(project_id, "Hi")).await.unwrap();
+        assert!(res.tool_runs.is_empty());
+        assert!(res.assistant_message.metadata.is_none());
+        let bodies2 = bodies2.lock().unwrap();
+        assert!(bodies2[0].get("tools").is_none());
+        assert!(!bodies2[0]["messages"][0]["content"].as_str().unwrap().contains("record_decision"));
     }
 }

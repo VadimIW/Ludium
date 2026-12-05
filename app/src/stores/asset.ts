@@ -30,12 +30,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       const assets = await api.assets.list(projectId);
-      // Keep the user's selection across refreshes (pages re-poll while jobs run); fall back
-      // to the first asset only when the selected one is gone, e.g. after a project switch.
-      // Resetting it made the preview jump and reload model, spec, versions and inspection.
-      const selectedId = get().selectedAsset?.id;
-      const selectedAsset = (selectedId && assets.find((a) => a.id === selectedId)) || assets[0] || null;
-      set({ assets, selectedAsset, isLoading: false });
+      // Keep the selection (refreshed: status and current version change) across reloads
+      set((state) => ({
+        assets,
+        selectedAsset:
+          assets.find((a) => a.id === state.selectedAsset?.id) || assets[0] || null,
+        isLoading: false,
+      }));
     } catch (err: any) {
       set({ error: err.message || 'Failed to load assets', isLoading: false });
     }

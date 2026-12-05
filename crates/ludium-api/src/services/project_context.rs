@@ -1,14 +1,19 @@
 //! What the AI knows about a project: a stable, structured text block built from the project,
-//! its Living GDD, Art Style Guide and Asset Registry. It is placed at the start of every
+//! its Living GDD, Art Style Guide, Asset Registry and recorded decisions (project memory). It is placed at the start of every
 //! prompt (stable prefix, so the KV cache can be reused between turns).
 
 use crate::AppState;
 use crate::services::context_manager::ContextManager;
 use crate::services::style_service;
 use ludium_core::{
-    domain::{art_style::ArtStyleGuide, asset::Asset, gdd::GameDesignDocument, project::Project},
+    domain::{
+        art_style::ArtStyleGuide, asset::Asset, gdd::GameDesignDocument, project::Project,
+        project_memory::Decision,
+    },
     error::{LudiumError, Result},
-    storage::repository::{AssetRepository, GddRepository, ProjectRepository},
+    storage::repository::{
+        AssetRepository, GddRepository, ProjectMemoryRepository, ProjectRepository,
+    },
 };
 use uuid::Uuid;
 
@@ -17,15 +22,18 @@ pub struct ProjectSnapshot {
     pub gdd: Option<GameDesignDocument>,
     pub style: ArtStyleGuide,
     pub assets: Vec<Asset>,
+    /// Decisions recorded in project memory, oldest first
+    pub decisions: Vec<Decision>,
 }
 
 pub async fn load_snapshot(state: &AppState, project_id: Uuid) -> Result<ProjectSnapshot> {
     // Independent reads: run them concurrently on the connection pool
     let storage = state.storage.as_ref();
-    let (project, gdd, assets) = tokio::try_join!(
+    let (project, gdd, assets, decisions) = tokio::try_join!(
         ProjectRepository::get(storage, project_id),
         GddRepository::get_for_project(storage, project_id),
         AssetRepository::list_for_project(storage, project_id),
+        ProjectMemoryRepository::list_decisions(storage, project_id),
     )?;
     let project =
         project.ok_or_else(|| LudiumError::NotFound(format!("Project {project_id} not found")))?;
@@ -36,10 +44,12 @@ pub async fn load_snapshot(state: &AppState, project_id: Uuid) -> Result<Project
         gdd,
         style,
         assets,
+        decisions,
     })
 }
 
-/// Renders the snapshot within `budget_tokens` (GDD 60%, assets 20%, style 15%, project 5%).
+/// Renders the snapshot within `budget_tokens` (GDD 55%, assets 20%, style 15%, project 5%,
+/// decisions 5%).
 pub fn render(snapshot: &ProjectSnapshot, budget_tokens: u32) -> String {
     let p = &snapshot.project;
     let project_block = format!(
@@ -114,10 +124,27 @@ pub fn render(snapshot: &ProjectSnapshot, budget_tokens: u32) -> String {
         ));
     }
 
+    let mut decisions_block = String::from("## Decisions (agreed with the user)\n");
+    if snapshot.decisions.is_empty() {
+        decisions_block.push_str("(none recorded)\n");
+    }
+    // Newest first, so truncation drops the oldest
+    for d in snapshot.decisions.iter().rev() {
+        decisions_block.push_str(&format!("- {}: {}", d.title, d.rationale));
+        if !d.alternatives.is_empty() {
+            decisions_block.push_str(&format!(" (rejected: {})", d.alternatives.join(", ")));
+        }
+        if let Some(impact) = d.impact.as_ref().filter(|i| !i.trim().is_empty()) {
+            decisions_block.push_str(&format!(" Impact: {impact}"));
+        }
+        decisions_block.push('\n');
+    }
+
     let pct = |n: u32| budget_tokens / 100 * n;
     [
         ContextManager::compress_to_budget(&project_block, pct(5).max(200)),
-        ContextManager::compress_to_budget(&gdd_block, pct(60)),
+        ContextManager::compress_to_budget(&gdd_block, pct(55)),
+        ContextManager::compress_to_budget(&decisions_block, pct(5).max(200)),
         ContextManager::compress_to_budget(&style_block, pct(15)),
         ContextManager::compress_to_budget(&assets_block, pct(20)),
     ]
@@ -164,6 +191,24 @@ mod tests {
         assert!(text.contains("(empty: not designed yet)"));
         assert!(text.contains("## Art Style Guide\n(not defined yet)"));
         assert!(text.contains("- Barrel | Prop / Props | Planned"));
+        assert!(text.contains("## Decisions (agreed with the user)\n(none recorded)"));
+
+        ProjectMemoryRepository::save_decision(
+            state.storage.as_ref(),
+            &Decision {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                title: "No permadeath".into(),
+                rationale: "Cozy pacing".into(),
+                alternatives: vec!["Roguelike runs".into()],
+                impact: Some("Save system".into()),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        let text = build(&state, project.id, 8000).await.unwrap();
+        assert!(text.contains("- No permadeath: Cozy pacing (rejected: Roguelike runs) Impact: Save system"));
 
         // A tiny budget truncates on UTF-8 boundaries instead of panicking
         let small = build(&state, project.id, 100).await.unwrap();

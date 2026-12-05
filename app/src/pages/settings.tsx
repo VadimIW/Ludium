@@ -55,6 +55,8 @@ export default function Settings() {
   const [llmModel, setLlmModel] = useState(() => localStorage.getItem('ludium_llm_model') || 'qwen3.5:9b');
   const [llmApiKey, setLlmApiKey] = useState(() => localStorage.getItem('ludium_llm_key') || '');
   const [llmThink, setLlmThink] = useState('false');
+  // The assistant may call Ludium tools unless this is "false"
+  const [assistantTools, setAssistantTools] = useState(true);
   const [llmContextSize, setLlmContextSize] = useState('');
   const [aiProfile, setAiProfile] = useState<'Balanced' | 'Lite' | 'Quality'>('Balanced');
 
@@ -66,18 +68,24 @@ export default function Settings() {
 
   // 3D Worker Settings State
   const [trellisUrl, setTrellisUrl] = useState(() => localStorage.getItem('ludium_trellis_url') || 'http://localhost:8001');
+  const [imageGenUrl, setImageGenUrl] = useState(() => localStorage.getItem('ludium_image_gen_url') || 'http://127.0.0.1:8003');
+  const [imageGenOnline, setImageGenOnline] = useState<boolean | null>(null);
+  const checkImageWorker = () =>
+    api.ai
+      .checkWorkerHealth('image_gen')
+      .then(() => setImageGenOnline(true))
+      .catch(() => setImageGenOnline(false));
   const [vramLimit, setVramLimit] = useState(() => localStorage.getItem('ludium_vram_limit') || '16');
 
   // Blender / Doctor Settings State
   const [blenderPath, setBlenderPath] = useState(
     () => localStorage.getItem('ludium_blender_path') || 'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe'
   );
-  const [autoInspect, setAutoInspect] = useState(
-    () => localStorage.getItem('ludium_auto_inspect') !== 'false'
-  );
+  // The backend repairs generated models unless auto_repair is "false"
   const [autoRepair, setAutoRepair] = useState(
-    () => localStorage.getItem('ludium_auto_repair') === 'true'
+    () => localStorage.getItem('ludium_auto_repair') !== 'false'
   );
+  const [lodRatios, setLodRatios] = useState('1, 0.5, 0.25, 0.1');
 
   useEffect(() => {
     if (currentProject) {
@@ -92,6 +100,7 @@ export default function Settings() {
 
   useEffect(() => {
     checkWorkers();
+    checkImageWorker();
     api.runtime.getGpuStatus().then(setGpuStatus).catch(console.error);
 
     // Load persisted settings from SQLite settings repository
@@ -99,12 +108,16 @@ export default function Settings() {
       if (saved.blender_path) setBlenderPath(saved.blender_path);
       if (saved.vram_limit_mb) setVramLimit(saved.vram_limit_mb);
       if (saved.llm_think) setLlmThink(saved.llm_think);
+      if (saved.assistant_tools) setAssistantTools(saved.assistant_tools !== 'false');
       if (saved.llm_context_size) setLlmContextSize(saved.llm_context_size);
       if (saved.llm_provider) setLlmProvider(saved.llm_provider);
       if (saved.llm_model) setLlmModel(saved.llm_model);
       if (saved.llm_base_url) setLlmEndpoint(saved.llm_base_url);
       if (saved.llm_api_key) setLlmApiKey(saved.llm_api_key);
       if (saved.trellis_url) setTrellisUrl(saved.trellis_url);
+      if (saved.image_gen_url) setImageGenUrl(saved.image_gen_url);
+      if (saved.auto_repair) setAutoRepair(saved.auto_repair !== 'false');
+      if (saved.lod_ratios) setLodRatios(saved.lod_ratios);
     }).catch(console.warn);
   }, [checkWorkers]);
 
@@ -169,15 +182,17 @@ export default function Settings() {
         blender_path: blenderPath,
         vram_limit_mb: vramLimit,
         llm_think: llmThink,
+        assistant_tools: String(assistantTools),
         llm_context_size: llmContextSize,
         llm_provider: llmProvider,
         llm_model: llmModel,
         llm_base_url: llmEndpoint,
         llm_api_key: llmApiKey,
         trellis_url: trellisUrl,
+        image_gen_url: imageGenUrl,
         default_export_engine: engine,
-        auto_inspect: String(autoInspect),
         auto_repair: String(autoRepair),
+        lod_ratios: lodRatios,
       });
 
       // Also persist to localStorage for browser fallback
@@ -186,9 +201,9 @@ export default function Settings() {
       localStorage.setItem('ludium_llm_model', llmModel);
       localStorage.setItem('ludium_llm_key', llmApiKey);
       localStorage.setItem('ludium_trellis_url', trellisUrl);
+      localStorage.setItem('ludium_image_gen_url', imageGenUrl);
       localStorage.setItem('ludium_vram_limit', vramLimit);
       localStorage.setItem('ludium_blender_path', blenderPath);
-      localStorage.setItem('ludium_auto_inspect', String(autoInspect));
       localStorage.setItem('ludium_auto_repair', String(autoRepair));
 
       setSaveSuccess(true);
@@ -529,6 +544,21 @@ export default function Settings() {
                 </p>
               </div>
 
+              <div className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  id="assistant-tools"
+                  checked={assistantTools}
+                  onChange={(e) => setAssistantTools(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
+                />
+                <label htmlFor="assistant-tools" className="text-sm text-marble">
+                  Let the AI assistant act in the project: list and create assets, write specs, start reference and 3D
+                  generation when you ask, inspect models and record decisions. Needs a model with tool calling
+                  (e.g. Qwen 3.5); turn off for models without it.
+                </label>
+              </div>
+
               {llmProvider === 'ollama' && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-2">
@@ -609,6 +639,36 @@ export default function Settings() {
                 </div>
               </div>
 
+              <div className="p-4 rounded-lg bg-obsidian border border-bronze/20 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-marble text-sm">Reference Image Worker Endpoint</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={checkImageWorker}
+                      className="text-[11px] text-gold hover:underline"
+                    >
+                      Test
+                    </button>
+                    <Badge variant={imageGenOnline ? 'online' : 'failed'}>
+                      {imageGenOnline === null ? 'CHECKING' : imageGenOnline ? 'ONLINE' : 'OFFLINE'}
+                    </Badge>
+                  </div>
+                </div>
+                <Input
+                  value={imageGenUrl}
+                  onChange={(e) => setImageGenUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8003"
+                  className="bg-obsidian-lighter border-bronze/30 text-xs font-mono"
+                />
+                <div className="text-xs text-marble-dim space-y-1">
+                  <p>• <strong>Model:</strong> Stable Diffusion XL base 1.0 by default (`IMAGE_MODEL_ID`); the exact commit is recorded with every reference</p>
+                  <p>• <strong>Use:</strong> candidate references from the asset spec and Art Style Guide; approve one, then generate 3D</p>
+                  <p>• <strong>GPU:</strong> loaded per job in its own process, never at the same time as the LLM or TRELLIS</p>
+                  <p>• <strong>Optional:</strong> without it, upload your own reference images</p>
+                </div>
+              </div>
+
               <div className="space-y-2 pt-2">
                 <label className="text-xs font-semibold text-marble-dim uppercase">Maximum GPU VRAM Allocation (GB)</label>
                 <div className="flex items-center gap-4">
@@ -655,18 +715,9 @@ export default function Settings() {
               </div>
 
               <div className="space-y-3 pt-2">
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    id="auto-inspect"
-                    checked={autoInspect}
-                    onChange={(e) => setAutoInspect(e.target.checked)}
-                    className="h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
-                  />
-                  <label htmlFor="auto-inspect" className="text-sm text-marble">
-                    Automatic Asset Doctor inspection immediately after generation completes
-                  </label>
-                </div>
+                <p className="text-sm text-marble-dim">
+                  Every generated model is inspected by the Asset Doctor; the score is recorded in its provenance.
+                </p>
 
                 <div className="flex items-center gap-3">
                   <input
@@ -677,8 +728,25 @@ export default function Settings() {
                     className="h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
                   />
                   <label htmlFor="auto-repair" className="text-sm text-marble">
-                    Auto-repair non-manifold geometry, recalculate normals, and remove duplicate vertices
+                    Auto-repair generated models (merge duplicate vertices, dissolve degenerate faces, recalculate normals).
+                    The repaired mesh is saved as a new version; the raw output stays one version back.
                   </label>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="lod-ratios" className="text-xs font-semibold text-marble-dim uppercase">
+                    LOD ratios (LOD0, LOD1, …)
+                  </label>
+                  <Input
+                    id="lod-ratios"
+                    value={lodRatios}
+                    onChange={(e) => setLodRatios(e.target.value)}
+                    placeholder="1, 0.5, 0.25, 0.1"
+                    className="bg-obsidian-lighter border-bronze/30 text-xs font-mono max-w-xs"
+                  />
+                  <p className="text-xs text-marble-dim">
+                    Share of faces kept per level; starts at 1 and decreases. Used by Generate LODs.
+                  </p>
                 </div>
               </div>
             </CardContent>

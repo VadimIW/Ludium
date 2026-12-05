@@ -1,0 +1,779 @@
+//! Reference images for image-to-3D (PRD §17: Asset Spec -> reference -> approve -> 3D).
+//!
+//! `start_reference_generation` creates a `GenerateReference` job: a background runner waits
+//! for the GPU, unloads the LLM, asks the image worker for a batch of candidates compiled from
+//! the asset spec and Art Style Guide, and stores them as `Candidate` references. A person or
+//! agent then approves one (the asset moves to `ReadyToGenerate`) and `asset.generate` uses the
+//! approved references. Uploaded images are stored as approved references right away.
+
+use crate::AppState;
+use crate::providers::{ImageGenerateRequest, WorkerType};
+use crate::services::generation_service::{
+    self, RunError, ReferenceImage, finish_job, heartbeat, is_cancelled, set_asset_status,
+    update_job, wait_for_gpu, worker_bridge,
+};
+use crate::services::{planner_service, style_service};
+use chrono::Utc;
+use ludium_core::{
+    domain::{
+        asset::{Asset, AssetStatus},
+        asset_spec::{AssetSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec, VisualSpec},
+        job::{Job, JobStatus, JobType},
+        reference::{AssetReference, ReferenceSource, ReferenceStatus},
+    },
+    error::{LudiumError, Result},
+    storage::repository::{AssetRepository, AssetSpecRepository, JobRepository, ReferenceRepository},
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const DEFAULT_REFERENCE_COUNT: u32 = 4;
+pub const MAX_REFERENCE_COUNT: u32 = 4;
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_GENERATION_TIME: Duration = Duration::from_secs(20 * 60);
+
+#[derive(Debug, Clone)]
+pub struct GenerateReferencesRequest {
+    pub asset_id: Uuid,
+    /// Candidates to generate (default 4)
+    pub count: Option<u32>,
+    pub seed: Option<i64>,
+    /// Replaces the prompt compiled from the asset spec and Art Style Guide
+    pub prompt: Option<String>,
+    pub negative_prompt: Option<String>,
+}
+
+/// What the reference worker will be asked for: the spec-derived prompts, before generation.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReferencePrompts {
+    pub prompt: String,
+    pub negative_prompt: String,
+}
+
+/// Prompts compiled from the asset's spec (or its name, without one) and the Art Style Guide.
+pub async fn reference_prompts(state: &AppState, asset: &Asset) -> Result<ReferencePrompts> {
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset.id)
+        .await?
+        .unwrap_or_else(|| spec_from_name(asset));
+    let style = style_service::get_style(state, asset.project_id).await?;
+    let compiled =
+        planner_service::compile_prompt(&spec, &style, planner_service::PromptTarget::ReferenceImage);
+    Ok(ReferencePrompts {
+        prompt: compiled.reference_image_prompt,
+        negative_prompt: compiled.negative_prompt,
+    })
+}
+
+/// A minimal spec for tests of other modules.
+#[cfg(test)]
+pub(crate) fn tests_support_spec(asset_id: Uuid) -> AssetSpec {
+    let mut spec = spec_from_name_parts(asset_id, "A sturdy oak barrel with iron bands", "");
+    spec.id = Uuid::new_v4();
+    spec
+}
+
+fn spec_from_name(asset: &Asset) -> AssetSpec {
+    spec_from_name_parts(asset.id, &asset.name, &asset.style)
+}
+
+fn spec_from_name_parts(asset_id: Uuid, description: &str, style: &str) -> AssetSpec {
+    AssetSpec {
+        id: Uuid::nil(),
+        asset_id,
+        description: description.to_string(),
+        visual: VisualSpec {
+            style: style.to_string(),
+            references: vec![],
+        },
+        geometry: GeometrySpec {
+            target: GeometryTarget::GameReady,
+            max_triangles: None,
+            manifold_preferred: true,
+        },
+        dimensions: None,
+        textures: TextureSpec {
+            resolution: 1024,
+            pbr: true,
+        },
+        engine_targets: vec![],
+        preferred_generation_mode: GenerationMode::ImageTo3D,
+        reference_image_ids: vec![],
+    }
+}
+
+/// Validates the request, creates the job and starts the runner in the background.
+pub async fn start_reference_generation(
+    state: &AppState,
+    req: GenerateReferencesRequest,
+) -> Result<Job> {
+    let count = req.count.unwrap_or(DEFAULT_REFERENCE_COUNT);
+    if count == 0 || count > MAX_REFERENCE_COUNT {
+        return Err(LudiumError::ValidationError(format!(
+            "Generate between 1 and {MAX_REFERENCE_COUNT} reference images per job"
+        )));
+    }
+    let asset = AssetRepository::get(state.storage.as_ref(), req.asset_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", req.asset_id)))?;
+
+    let jobs = generation_service::list_jobs_checked(state, asset.project_id).await?;
+    if let Some(active) = jobs.iter().find(|j| {
+        j.asset_id == Some(asset.id)
+            && j.job_type == JobType::GenerateReference
+            && !j.status.is_terminal()
+    }) {
+        return Err(LudiumError::InvalidState(format!(
+            "Asset '{}' already has reference images being generated (job {})",
+            asset.name, active.id
+        )));
+    }
+
+    let compiled = reference_prompts(state, &asset).await?;
+    let prompts = ReferencePrompts {
+        prompt: req
+            .prompt
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(compiled.prompt),
+        negative_prompt: req.negative_prompt.unwrap_or(compiled.negative_prompt),
+    };
+
+    let now = Utc::now();
+    let job = Job {
+        id: Uuid::new_v4(),
+        project_id: asset.project_id,
+        asset_id: Some(asset.id),
+        job_type: JobType::GenerateReference,
+        status: JobStatus::Queued,
+        progress: 0.0,
+        error: None,
+        created_at: now,
+        started_at: None,
+        completed_at: None,
+        worker_job_id: None,
+        heartbeat_at: Some(now),
+    };
+    JobRepository::save(state.storage.as_ref(), &job).await?;
+
+    let runner_state = state.clone();
+    let job_id = job.id;
+    let seed = req.seed;
+    tokio::spawn(async move {
+        let outcome = drive_reference_job(&runner_state, job_id, &asset, &prompts, count, seed).await;
+        let (status, error) = match outcome {
+            Ok(()) => return,
+            Err(RunError::Cancelled) => (JobStatus::Cancelled, "Cancelled by user".to_string()),
+            Err(RunError::Failed(msg)) => (JobStatus::Failed, msg),
+        };
+        tracing::warn!("Reference job {job_id} ended as {status}: {error}");
+        if let Err(e) = finish_job(&runner_state, job_id, status, Some(error)).await {
+            tracing::error!("Failed to record outcome of job {job_id}: {e}");
+        }
+    });
+
+    Ok(job)
+}
+
+struct ImageWorkerOutput {
+    images: Vec<Vec<u8>>,
+    seeds: Vec<i64>,
+    model: String,
+    model_revision: String,
+}
+
+async fn drive_reference_job(
+    state: &AppState,
+    job_id: Uuid,
+    asset: &Asset,
+    prompts: &ReferencePrompts,
+    count: u32,
+    seed: Option<i64>,
+) -> std::result::Result<(), RunError> {
+    // 1. Wait for the GPU, then run the image model exclusively (the LLM is unloaded meanwhile)
+    let lease = wait_for_gpu(state, job_id).await?;
+    let llm = crate::services::llm_config::resolve_llm(state).await;
+    let required_mb = state.gpu_scheduler.config().await.default_image_vram_mb;
+    let worker_result = state
+        .gpu_scheduler
+        .run_exclusive_gpu(&lease, llm.provider.as_ref(), &llm.model, required_mb, async {
+            Ok(run_on_image_worker(state, job_id, prompts, count, seed).await)
+        })
+        .await;
+    drop(lease);
+    let output = worker_result??;
+
+    // 2. Store the candidates in the project's references folder
+    heartbeat(state, job_id, JobStatus::Processing, 0.95).await?;
+    let dir = references_dir(state, asset);
+    tokio::fs::create_dir_all(&dir).await.map_err(LudiumError::from)?;
+    for (i, bytes) in output.images.iter().enumerate() {
+        let path = dir.join(format!("gen_{}_{}.png", job_id.simple(), i + 1));
+        tokio::fs::write(&path, bytes).await.map_err(LudiumError::from)?;
+        let reference = AssetReference {
+            id: Uuid::new_v4(),
+            asset_id: asset.id,
+            project_id: asset.project_id,
+            file_path: path.to_string_lossy().into_owned(),
+            source: ReferenceSource::Generated,
+            status: ReferenceStatus::Candidate,
+            prompt: prompts.prompt.clone(),
+            negative_prompt: prompts.negative_prompt.clone(),
+            seed: output.seeds.get(i).copied(),
+            model: output.model.clone(),
+            model_version: output.model_revision.clone(),
+            job_id: Some(job_id),
+            created_at: Utc::now(),
+        };
+        ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+    }
+
+    finish_job(state, job_id, JobStatus::Ready, None).await?;
+    Ok(())
+}
+
+async fn run_on_image_worker(
+    state: &AppState,
+    job_id: Uuid,
+    prompts: &ReferencePrompts,
+    count: u32,
+    seed: Option<i64>,
+) -> std::result::Result<ImageWorkerOutput, RunError> {
+    let bridge = worker_bridge(state).await;
+    let worker_url = bridge.config.image_gen_url.clone();
+    bridge
+        .get_worker_status(WorkerType::ImageGen)
+        .await
+        .map_err(|e| {
+            RunError::Failed(format!(
+                "Image worker is not reachable at {worker_url} ({e}). Start it with: \
+                 docker compose -f docker/docker-compose.yml up -d image_gen"
+            ))
+        })?;
+
+    if is_cancelled(state, job_id).await? {
+        return Err(RunError::Cancelled);
+    }
+    let submitted = bridge
+        .image_generate(&ImageGenerateRequest {
+            prompt: prompts.prompt.clone(),
+            negative_prompt: prompts.negative_prompt.clone(),
+            num_images: count,
+            seed,
+            width: None,
+            height: None,
+            num_steps: None,
+            guidance_scale: None,
+        })
+        .await?;
+    let worker_job_id = submitted.job_id.clone();
+    update_job(state, job_id, |job| {
+        job.worker_job_id = Some(worker_job_id.clone());
+    })
+    .await?;
+
+    let started = Instant::now();
+    let finished = loop {
+        if is_cancelled(state, job_id).await? {
+            let _ = bridge.cancel_job(WorkerType::ImageGen, &worker_job_id).await;
+            return Err(RunError::Cancelled);
+        }
+        if started.elapsed() > MAX_GENERATION_TIME {
+            let _ = bridge.cancel_job(WorkerType::ImageGen, &worker_job_id).await;
+            return Err(RunError::Failed(format!(
+                "Reference generation exceeded {} minutes",
+                MAX_GENERATION_TIME.as_secs() / 60
+            )));
+        }
+        let w = bridge
+            .get_job_status(WorkerType::ImageGen, &worker_job_id)
+            .await?;
+        match w.status.as_str() {
+            "queued" => heartbeat(state, job_id, JobStatus::Queued, 0.02).await?,
+            "downloading_model" => {
+                heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
+            }
+            "running" => {
+                heartbeat(
+                    state,
+                    job_id,
+                    JobStatus::GeneratingReference,
+                    0.05 + w.progress.clamp(0.0, 1.0) * 0.85,
+                )
+                .await?
+            }
+            "completed" => break w,
+            "cancelled" => return Err(RunError::Cancelled),
+            "failed" => {
+                return Err(RunError::Failed(format!(
+                    "Image generation failed: {}",
+                    w.error.unwrap_or_else(|| "unknown error".into())
+                )));
+            }
+            other => {
+                return Err(RunError::Failed(format!(
+                    "Image worker reported unknown job status '{other}'"
+                )));
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+
+    if finished.result_count == 0 {
+        return Err(RunError::Failed("Image worker completed without images".into()));
+    }
+    let mut images = Vec::with_capacity(finished.result_count as usize);
+    for index in 0..finished.result_count {
+        let bytes = bridge.download_image_result(&worker_job_id, index).await?;
+        if !bytes.starts_with(b"\x89PNG") {
+            return Err(RunError::Failed(format!(
+                "Image worker returned a file that is not a PNG (image {})",
+                index + 1
+            )));
+        }
+        images.push(bytes);
+    }
+    Ok(ImageWorkerOutput {
+        images,
+        seeds: finished.seeds,
+        model: finished.model_name.unwrap_or_else(|| "unknown".into()),
+        model_revision: finished.model_revision.unwrap_or_else(|| "unknown".into()),
+    })
+}
+
+// ---------------- Review ----------------
+
+pub async fn list_references(state: &AppState, asset_id: Uuid) -> Result<Vec<AssetReference>> {
+    ReferenceRepository::list_references_for_asset(state.storage.as_ref(), asset_id).await
+}
+
+/// Approved references whose file still exists, oldest first.
+pub async fn approved_references(state: &AppState, asset_id: Uuid) -> Result<Vec<AssetReference>> {
+    Ok(list_references(state, asset_id)
+        .await?
+        .into_iter()
+        .filter(|r| r.status == ReferenceStatus::Approved && Path::new(&r.file_path).is_file())
+        .collect())
+}
+
+async fn get_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
+    ReferenceRepository::get_reference(state.storage.as_ref(), id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Reference image {id} not found")))
+}
+
+/// Approves a reference for image-to-3D.
+///
+/// Generated candidates come from different seeds, so they show different designs: approving
+/// one makes it the only approved reference (the others go back to candidates). Uploaded
+/// references are views the user chose and stay approved together.
+pub async fn approve_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
+    let mut reference = get_reference(state, id).await?;
+    if reference.source == ReferenceSource::Generated {
+        for mut other in list_references(state, reference.asset_id).await? {
+            if other.id != id && other.status == ReferenceStatus::Approved {
+                other.status = ReferenceStatus::Candidate;
+                ReferenceRepository::save_reference(state.storage.as_ref(), &other).await?;
+            }
+        }
+    }
+    reference.status = ReferenceStatus::Approved;
+    ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+    promote_asset(state, reference.asset_id).await?;
+    Ok(reference)
+}
+
+pub async fn reject_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
+    let mut reference = get_reference(state, id).await?;
+    reference.status = ReferenceStatus::Rejected;
+    ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+    demote_asset_if_unreferenced(state, reference.asset_id).await?;
+    Ok(reference)
+}
+
+/// Removes the reference and its file. Versions generated from it keep their provenance
+/// (which records the path), but the file is gone.
+pub async fn delete_reference(state: &AppState, id: Uuid) -> Result<()> {
+    let reference = get_reference(state, id).await?;
+    ReferenceRepository::delete_reference(state.storage.as_ref(), id).await?;
+    if let Err(e) = tokio::fs::remove_file(&reference.file_path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Could not remove reference file {}: {e}", reference.file_path);
+    }
+    demote_asset_if_unreferenced(state, reference.asset_id).await
+}
+
+/// Stores user-provided images as approved references of `asset`.
+pub async fn add_uploaded_references(
+    state: &AppState,
+    asset: &Asset,
+    images: &[ReferenceImage],
+) -> Result<Vec<AssetReference>> {
+    let dir = references_dir(state, asset);
+    tokio::fs::create_dir_all(&dir).await?;
+    let mut saved = Vec::with_capacity(images.len());
+    for (i, img) in images.iter().enumerate() {
+        if img.bytes.is_empty() {
+            return Err(LudiumError::ValidationError(format!(
+                "Reference image #{} is empty",
+                i + 1
+            )));
+        }
+        let ext = Path::new(&img.filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+            .unwrap_or_else(|| "png".into());
+        let id = Uuid::new_v4();
+        let path = dir.join(format!("upload_{}.{ext}", id.simple()));
+        tokio::fs::write(&path, &img.bytes).await?;
+        let reference = AssetReference {
+            id,
+            asset_id: asset.id,
+            project_id: asset.project_id,
+            file_path: path.to_string_lossy().into_owned(),
+            source: ReferenceSource::Uploaded,
+            status: ReferenceStatus::Approved,
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            seed: None,
+            model: String::new(),
+            model_version: String::new(),
+            job_id: None,
+            created_at: Utc::now(),
+        };
+        ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+        saved.push(reference);
+    }
+    if !saved.is_empty() {
+        promote_asset(state, asset.id).await?;
+    }
+    Ok(saved)
+}
+
+/// The image file of a reference with its MIME type.
+pub async fn read_reference_image(state: &AppState, id: Uuid) -> Result<(Vec<u8>, &'static str)> {
+    let reference = get_reference(state, id).await?;
+    let bytes = tokio::fs::read(&reference.file_path).await.map_err(|e| {
+        LudiumError::NotFound(format!("Reference file {} is missing: {e}", reference.file_path))
+    })?;
+    let mime = match Path::new(&reference.file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Ok((bytes, mime))
+}
+
+fn references_dir(state: &AppState, asset: &Asset) -> PathBuf {
+    state
+        .project_dir(asset.project_id)
+        .join("references")
+        .join(asset.id.to_string())
+}
+
+/// An approved reference is all generation needs: Planned / NeedsSpec / SpecReady -> ReadyToGenerate.
+async fn promote_asset(state: &AppState, asset_id: Uuid) -> Result<()> {
+    if let Some(asset) = AssetRepository::get(state.storage.as_ref(), asset_id).await?
+        && matches!(
+            asset.status,
+            AssetStatus::Planned | AssetStatus::NeedsSpec | AssetStatus::SpecReady
+        )
+    {
+        set_asset_status(state, asset_id, AssetStatus::ReadyToGenerate).await?;
+    }
+    Ok(())
+}
+
+/// ReadyToGenerate without an approved reference falls back to SpecReady (or Planned).
+async fn demote_asset_if_unreferenced(state: &AppState, asset_id: Uuid) -> Result<()> {
+    let Some(asset) = AssetRepository::get(state.storage.as_ref(), asset_id).await? else {
+        return Ok(());
+    };
+    if asset.status != AssetStatus::ReadyToGenerate
+        || !approved_references(state, asset_id).await?.is_empty()
+    {
+        return Ok(());
+    }
+    let has_spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id)
+        .await?
+        .is_some();
+    let status = if has_spec {
+        AssetStatus::SpecReady
+    } else {
+        AssetStatus::Planned
+    };
+    set_asset_status(state, asset_id, status).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::{asset_service, gpu_scheduler::VramMetrics, project_service};
+    use crate::test_support::{FakeResponse, fake_route_server};
+    use ludium_core::domain::{
+        asset::{AssetCategory, AssetType},
+        project::{GameEngine, ProjectStage},
+    };
+    use ludium_core::storage::{repository::SettingsRepository, sqlite::SqliteStorage};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Completes,
+        Fails,
+    }
+
+    /// Fake image worker; `submits` counts POST /generate calls
+    async fn fake_image_worker(outcome: Outcome, submits: Arc<AtomicUsize>) -> String {
+        let polls = Arc::new(AtomicUsize::new(0));
+        fake_route_server(Arc::new(move |line: &str| -> FakeResponse {
+            let json = "application/json";
+            if line.starts_with("GET /status") {
+                (200, json, br#"{"model_name":"sdxl-test","model_revision":"c0ffee"}"#.to_vec())
+            } else if line.starts_with("POST /generate") {
+                submits.fetch_add(1, Ordering::SeqCst);
+                (200, json, br#"{"job_id":"img-1","status":"queued","progress":0.0,"seed":10,"seeds":[10,11]}"#.to_vec())
+            } else if line.starts_with("GET /jobs/img-1/result/") {
+                let index = line.split('/').nth(4).unwrap_or("0").split([' ', '\r', '\n']).next().unwrap_or("0").to_string();
+                let mut png = b"\x89PNG-".to_vec();
+                png.extend_from_slice(index.as_bytes());
+                (200, "image/png", png)
+            } else if line.starts_with("GET /jobs/img-1") {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                let body = match (outcome, n) {
+                    (_, 0) => r#"{"job_id":"img-1","status":"running","progress":0.5,"seeds":[10,11]}"#,
+                    (Outcome::Completes, _) => r#"{"job_id":"img-1","status":"completed","progress":1.0,"seed":10,"seeds":[10,11],"result_count":2,"model_name":"sdxl-test","model_revision":"c0ffee"}"#,
+                    (Outcome::Fails, _) => r#"{"job_id":"img-1","status":"failed","progress":0.3,"error":"CUDA_OOM: out of memory"}"#,
+                };
+                (200, json, body.as_bytes().to_vec())
+            } else if line.starts_with("DELETE /jobs/") {
+                (200, json, br#"{"status":"cancelled"}"#.to_vec())
+            } else {
+                (404, json, br#"{"detail":"not found"}"#.to_vec())
+            }
+        }))
+        .await
+    }
+
+    async fn setup(image_url: &str) -> (AppState, Asset, PathBuf) {
+        let data_dir = std::env::temp_dir().join(format!("ludium-ref-test-{}", Uuid::new_v4()));
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let state = AppState::new(Arc::new(storage)).with_data_dir(data_dir.clone());
+        state
+            .gpu_scheduler
+            .set_simulated_vram(Some(VramMetrics {
+                total_mb: 16384,
+                used_mb: 1024,
+                free_mb: 15360,
+                queried_at: Utc::now(),
+                is_hardware_reported: true,
+            }))
+            .await;
+        SettingsRepository::set_setting(state.storage.as_ref(), "image_gen_url", image_url)
+            .await
+            .unwrap();
+        let project = project_service::create_project(
+            &state,
+            "Tavern".into(),
+            "Survival tavern".into(),
+            GameEngine::Godot,
+            ProjectStage::Prototype,
+        )
+        .await
+        .unwrap();
+        let mut asset = asset_service::create_asset(
+            &state,
+            project.id,
+            "Wooden Barrel".into(),
+            AssetType::Prop,
+            AssetCategory::Props,
+        )
+        .await
+        .unwrap();
+        asset.status = AssetStatus::SpecReady;
+        AssetRepository::save(state.storage.as_ref(), &asset).await.unwrap();
+        (state, asset, data_dir)
+    }
+
+    async fn wait_terminal(state: &AppState, job_id: Uuid) -> Job {
+        for _ in 0..200 {
+            let job = JobRepository::get(state.storage.as_ref(), job_id).await.unwrap().unwrap();
+            if job.status.is_terminal() {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("job {job_id} did not finish");
+    }
+
+    fn request(asset_id: Uuid) -> GenerateReferencesRequest {
+        GenerateReferencesRequest {
+            asset_id,
+            count: Some(2),
+            seed: Some(10),
+            prompt: None,
+            negative_prompt: None,
+        }
+    }
+
+    async fn status_of(state: &AppState, id: Uuid) -> AssetStatus {
+        AssetRepository::get(state.storage.as_ref(), id).await.unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn test_generates_candidates_with_provenance() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let url = fake_image_worker(Outcome::Completes, submits.clone()).await;
+        let (state, asset, data_dir) = setup(&url).await;
+
+        let job = start_reference_generation(&state, request(asset.id)).await.unwrap();
+        assert_eq!(job.job_type, JobType::GenerateReference);
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Ready, "{:?}", done.error);
+        assert_eq!(done.worker_job_id.as_deref(), Some("img-1"));
+        assert_eq!(submits.load(Ordering::SeqCst), 1);
+
+        let refs = list_references(&state, asset.id).await.unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r.status == ReferenceStatus::Candidate
+            && r.source == ReferenceSource::Generated
+            && r.model == "sdxl-test"
+            && r.model_version == "c0ffee"
+            && r.job_id == Some(job.id)
+            && r.prompt.contains("Wooden Barrel")));
+        assert_eq!(refs.iter().map(|r| r.seed).collect::<Vec<_>>(), vec![Some(10), Some(11)]);
+        assert_eq!(std::fs::read(&refs[1].file_path).unwrap(), b"\x89PNG-1");
+        // Candidates alone do not change the asset; the GPU was given back
+        assert_eq!(status_of(&state, asset.id).await, AssetStatus::SpecReady);
+        assert!(state.gpu_scheduler.try_acquire().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_approve_is_exclusive_for_generated_and_drives_status() {
+        let url = fake_image_worker(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        let job = start_reference_generation(&state, request(asset.id)).await.unwrap();
+        wait_terminal(&state, job.id).await;
+        let refs = list_references(&state, asset.id).await.unwrap();
+
+        approve_reference(&state, refs[0].id).await.unwrap();
+        assert_eq!(status_of(&state, asset.id).await, AssetStatus::ReadyToGenerate);
+        approve_reference(&state, refs[1].id).await.unwrap();
+        let approved = approved_references(&state, asset.id).await.unwrap();
+        assert_eq!(approved.iter().map(|r| r.id).collect::<Vec<_>>(), vec![refs[1].id]);
+
+        // Rejecting the only approved reference takes the asset out of ReadyToGenerate
+        // (to Planned here: the test asset has no saved spec)
+        reject_reference(&state, refs[1].id).await.unwrap();
+        assert_eq!(status_of(&state, asset.id).await, AssetStatus::Planned);
+
+        // Deleting removes the file too
+        delete_reference(&state, refs[0].id).await.unwrap();
+        assert!(!Path::new(&refs[0].file_path).exists());
+        assert_eq!(list_references(&state, asset.id).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_uploads_are_approved_together() {
+        let (state, asset, data_dir) = setup("http://127.0.0.1:9").await;
+        let images = vec![
+            ReferenceImage { bytes: b"\x89PNG front".to_vec(), filename: "front.png".into() },
+            ReferenceImage { bytes: b"jpeg side".to_vec(), filename: "side.JPG".into() },
+        ];
+        let saved = add_uploaded_references(&state, &asset, &images).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[1].file_path.ends_with(".jpg"));
+        assert_eq!(approved_references(&state, asset.id).await.unwrap().len(), 2);
+        assert_eq!(status_of(&state, asset.id).await, AssetStatus::ReadyToGenerate);
+        let (bytes, mime) = read_reference_image(&state, saved[1].id).await.unwrap();
+        assert_eq!((bytes.as_slice(), mime), (b"jpeg side".as_slice(), "image/jpeg"));
+
+        let empty = add_uploaded_references(
+            &state,
+            &asset,
+            &[ReferenceImage { bytes: vec![], filename: "x.png".into() }],
+        )
+        .await;
+        assert!(empty.unwrap_err().to_string().contains("empty"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worker_failure_fails_job_without_references() {
+        let url = fake_image_worker(Outcome::Fails, Arc::new(AtomicUsize::new(0))).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        let job = start_reference_generation(&state, request(asset.id)).await.unwrap();
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Failed);
+        assert!(done.error.unwrap().contains("CUDA_OOM"));
+        assert!(list_references(&state, asset.id).await.unwrap().is_empty());
+        assert_eq!(status_of(&state, asset.id).await, AssetStatus::SpecReady);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_worker_and_validation() {
+        let (state, asset, data_dir) = setup("http://127.0.0.1:9").await;
+        let mut bad = request(asset.id);
+        bad.count = Some(0);
+        assert!(start_reference_generation(&state, bad).await.is_err());
+        bad = request(asset.id);
+        bad.count = Some(MAX_REFERENCE_COUNT + 1);
+        assert!(start_reference_generation(&state, bad).await.is_err());
+
+        let job = start_reference_generation(&state, request(asset.id)).await.unwrap();
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Failed);
+        let err = done.error.unwrap();
+        assert!(err.contains("not reachable") && err.contains("image_gen"), "{err}");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_while_waiting_for_gpu_and_single_active_job() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let url = fake_image_worker(Outcome::Completes, submits.clone()).await;
+        let (state, asset, data_dir) = setup(&url).await;
+
+        let lease = state.gpu_scheduler.try_acquire().unwrap().unwrap();
+        let first = start_reference_generation(&state, request(asset.id)).await.unwrap();
+        let second = start_reference_generation(&state, request(asset.id)).await;
+        assert!(second.unwrap_err().to_string().contains("already has reference images"));
+
+        generation_service::cancel_generation(&state, first.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(lease);
+        let done = wait_terminal(&state, first.id).await;
+        assert_eq!(done.status, JobStatus::Cancelled);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(submits.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn test_prompt_comes_from_spec_and_style() {
+        let (state, asset, data_dir) = setup("http://127.0.0.1:9").await;
+        let mut style = style_service::get_style(&state, asset.project_id).await.unwrap();
+        style.style_description = "hand-painted dark fantasy".into();
+        style.avoid = "photorealism".into();
+        ludium_core::storage::repository::ArtStyleRepository::save(state.storage.as_ref(), &style)
+            .await
+            .unwrap();
+        let prompts = reference_prompts(&state, &asset).await.unwrap();
+        assert!(prompts.prompt.contains("Wooden Barrel"));
+        assert!(prompts.prompt.contains("hand-painted dark fantasy"));
+        assert!(prompts.prompt.contains("plain white background"));
+        assert!(prompts.negative_prompt.contains("photorealism"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+}

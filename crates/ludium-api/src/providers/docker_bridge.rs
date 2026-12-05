@@ -42,10 +42,37 @@ fn default_num_steps() -> i32 {
     12
 }
 
+/// Request for the reference image worker (`POST /generate`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerateRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: String,
+    pub num_images: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance_scale: Option<f32>,
+}
+
+pub const DEFAULT_IMAGE_GEN_URL: &str = "http://127.0.0.1:8003";
+
+fn default_image_gen_url() -> String {
+    DEFAULT_IMAGE_GEN_URL.into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerBridgeConfig {
     pub trellis_url: String,
     pub sf3d_url: String,
+    #[serde(default = "default_image_gen_url")]
+    pub image_gen_url: String,
     pub timeout_secs: u64,
 }
 
@@ -54,6 +81,7 @@ impl Default for DockerBridgeConfig {
         Self {
             trellis_url: "http://127.0.0.1:8001".into(),
             sf3d_url: "http://127.0.0.1:8002".into(),
+            image_gen_url: default_image_gen_url(),
             timeout_secs: 300,
         }
     }
@@ -79,6 +107,7 @@ impl DockerBridge {
         match worker {
             WorkerType::Trellis => &self.config.trellis_url,
             WorkerType::StableFast3D => &self.config.sf3d_url,
+            WorkerType::ImageGen => &self.config.image_gen_url,
         }
     }
 
@@ -190,6 +219,50 @@ impl DockerBridge {
             .await
             .map_err(|e| LudiumError::Provider(format!("Failed to read result body: {e}")))?;
 
+        Ok(bytes.to_vec())
+    }
+
+    /// Starts a batch of reference images on the image worker.
+    pub async fn image_generate(&self, req: &ImageGenerateRequest) -> Result<WorkerJobResponse> {
+        let url = format!("{}/generate", self.config.image_gen_url);
+        let resp = self
+            .client
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| LudiumError::Provider(format!("Failed to start image generation: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LudiumError::Provider(format!(
+                "Image worker returned {status} on generate: {body}"
+            )));
+        }
+        resp.json::<WorkerJobResponse>()
+            .await
+            .map_err(|e| LudiumError::Provider(format!("Failed to parse response: {e}")))
+    }
+
+    /// Image `index` of a completed image worker job (PNG bytes).
+    pub async fn download_image_result(&self, job_id: &str, index: u32) -> Result<Vec<u8>> {
+        let url = format!("{}/jobs/{job_id}/result/{index}", self.config.image_gen_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| LudiumError::Provider(format!("Failed to download image: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(LudiumError::Provider(format!(
+                "Image worker returned {} for image {index} of job {job_id}",
+                resp.status()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| LudiumError::Provider(format!("Failed to read image body: {e}")))?;
         Ok(bytes.to_vec())
     }
 
@@ -415,6 +488,44 @@ impl GenerationProvider for TrellisProvider {
     }
 }
 
+/// Reference image worker (text-to-image) behind the same provider interface.
+pub struct ImageGenProvider {
+    bridge: DockerBridge,
+}
+
+impl ImageGenProvider {
+    pub fn new(bridge: DockerBridge) -> Self {
+        Self { bridge }
+    }
+}
+
+#[async_trait]
+impl GenerationProvider for ImageGenProvider {
+    fn name(&self) -> &'static str {
+        "Reference Image Generator"
+    }
+
+    fn worker_type(&self) -> WorkerType {
+        WorkerType::ImageGen
+    }
+
+    async fn health(&self) -> Result<WorkerHealth> {
+        self.bridge.check_health(WorkerType::ImageGen).await
+    }
+
+    async fn get_job_status(&self, job_id: &str) -> Result<WorkerJobResponse> {
+        self.bridge.get_job_status(WorkerType::ImageGen, job_id).await
+    }
+
+    async fn download_result(&self, job_id: &str) -> Result<Vec<u8>> {
+        self.bridge.download_image_result(job_id, 0).await
+    }
+
+    async fn cancel_job(&self, job_id: &str) -> Result<()> {
+        self.bridge.cancel_job(WorkerType::ImageGen, job_id).await
+    }
+}
+
 pub struct Sf3dProvider {
     bridge: DockerBridge,
 }
@@ -467,6 +578,7 @@ mod tests {
         let config = DockerBridgeConfig::default();
         assert_eq!(config.trellis_url, "http://127.0.0.1:8001");
         assert_eq!(config.sf3d_url, "http://127.0.0.1:8002");
+        assert_eq!(config.image_gen_url, "http://127.0.0.1:8003");
         assert_eq!(config.timeout_secs, 300);
     }
 
@@ -481,6 +593,7 @@ mod tests {
             bridge.base_url(WorkerType::StableFast3D),
             "http://127.0.0.1:8002"
         );
+        assert_eq!(bridge.base_url(WorkerType::ImageGen), "http://127.0.0.1:8003");
     }
 
     #[test]
@@ -500,8 +613,11 @@ mod tests {
         assert_eq!(trellis.name(), "TRELLIS");
         assert_eq!(trellis.worker_type(), WorkerType::Trellis);
 
-        let sf3d = Sf3dProvider::new(bridge);
+        let sf3d = Sf3dProvider::new(bridge.clone());
         assert_eq!(sf3d.name(), "Stable Fast 3D");
         assert_eq!(sf3d.worker_type(), WorkerType::StableFast3D);
+
+        let image = ImageGenProvider::new(bridge);
+        assert_eq!(image.worker_type(), WorkerType::ImageGen);
     }
 }

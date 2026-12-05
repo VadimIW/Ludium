@@ -4,7 +4,7 @@ use ludium_api::{
     services::{
         asset_service::{self, UpdateAssetRequest},
         doctor_service, gdd_service, generation_service, job_service, planner_service,
-        project_service,
+        memory_service, project_service, reference_service,
         style_service::{self, UpdateStyleRequest},
     },
 };
@@ -141,7 +141,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.generate".into(),
-            description: "Generate a 3D model for an existing asset from reference image(s) with local TRELLIS. Runs in the background: returns a job; poll jobs.get. On success the GLB becomes the asset's current version (with provenance) and the asset moves to Review.".into(),
+            description: "Generate a 3D model for an existing asset from reference image(s) with local TRELLIS. Without image arguments the asset's approved references are used (see asset.generate_reference / asset.review_reference); images passed here are stored as approved references. Runs in the background: returns a job; poll jobs.get. On success the GLB becomes the asset's current version (with provenance) and the asset moves to Review.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -155,8 +155,94 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "memory.list_decisions".into(),
+            description: "Design decisions recorded for the project (by the user, the built-in assistant or agents). They are part of the assistant's context in every conversation.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional; defaults to the active project." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "memory.record_decision".into(),
+            description: "Record a design decision agreed with the user, so later conversations (yours, the built-in assistant's, other agents') respect it.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional; defaults to the active project." },
+                    "title": { "type": "string", "description": "The decision, e.g. 'No permadeath'." },
+                    "rationale": { "type": "string" },
+                    "alternatives": { "type": "array", "items": { "type": "string" }, "description": "Rejected options." },
+                    "impact": { "type": "string", "description": "Systems, assets or scope it affects." }
+                },
+                "required": ["title", "rationale"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.history".into(),
+            description: "An asset's history: every version (source, file, provenance with processing pipeline, latest health score, LODs; which one is current), every saved revision of its specification, and the stored Asset Doctor report of the current version. Switch versions with asset.set_version.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.set_version".into(),
+            description: "Make a version the asset's current one (e.g. undo a repair or decimation by switching back to its parent). Export, inspection and processing use the current version.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." },
+                    "version_id": { "type": "string", "description": "UUID of the version (from asset.history)." }
+                },
+                "required": ["asset_id", "version_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.generate_reference".into(),
+            description: "Generate candidate reference images for an asset with the local image model, from a prompt compiled from the asset spec and Art Style Guide (one object, three-quarter view, plain background). Runs in the background: returns a job; poll jobs.get, then list the candidates with asset.list_references and approve one with asset.review_reference.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." },
+                    "count": { "type": "integer", "minimum": 1, "maximum": reference_service::MAX_REFERENCE_COUNT, "description": "Number of candidates (default 4)." },
+                    "seed": { "type": "integer", "description": "Base seed; candidate i uses seed + i (always recorded)." },
+                    "prompt": { "type": "string", "description": "Replaces the compiled prompt (optional)." },
+                    "negative_prompt": { "type": "string", "description": "Replaces the compiled negative prompt (optional)." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.list_references".into(),
+            description: "List an asset's reference images (generated candidates and uploads) with status Candidate / Approved / Rejected, file path, prompt, seed and model. Approved references are what asset.generate uses.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": { "type": "string", "description": "UUID of the asset." }
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.review_reference".into(),
+            description: "Approve, reject or delete a reference image. Approving a generated candidate makes it the asset's only approved reference (candidates are different designs) and moves the asset to ReadyToGenerate; uploaded references stay approved together as multiple views.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "reference_id": { "type": "string", "description": "UUID of the reference image." },
+                    "decision": { "type": "string", "enum": ["approve", "reject", "delete"] }
+                },
+                "required": ["reference_id", "decision"]
+            }),
+        },
+        ToolDefinition {
             name: "asset.optimize".into(),
-            description: "Run Asset Doctor automated mesh repair and optimization pipeline (recalculating normals, merging duplicate vertices, resolving manifold issues).".into(),
+            description: "Run the Asset Doctor repair (merge duplicate vertices, dissolve degenerate faces, recalculate normals) on the asset's current version. The repaired mesh becomes a new current version with provenance (report.version_id); the previous version stays available. With file_path outside the asset's versions, a '<name>.repaired.<ext>' copy is written instead.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -193,7 +279,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.decimate".into(),
-            description: "Decimate an asset's 3D mesh polygon count by ratio or target face count.".into(),
+            description: "Decimate the asset's current version by ratio or target face count (Blender). The result becomes a new current version (version_id); the previous one stays available.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -206,7 +292,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.lod".into(),
-            description: "Generate Level of Detail (LOD0..LOD3) hierarchy for an asset 3D model.".into(),
+            description: "Generate LODs for the asset's current version with Blender (ratios from the lod_ratios setting, default 1, 0.5, 0.25, 0.1). The LODs are stored with that version.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -327,7 +413,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "runtime.get_health".into(),
-            description: "Run the full 8-step runtime health check (GPU, Docker, Ollama, Qwen, TRELLIS supervisor, metrics, inference test).".into(),
+            description: "Run the full runtime health check (GPU, Docker, Ollama, Qwen, TRELLIS supervisor, metrics, inference test, reference image worker).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -744,6 +830,197 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             }
         }
 
+        // --- memory.list_decisions ---
+        "memory.list_decisions" => {
+            let project_id = match resolve_project_id(state, arguments).await {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            match memory_service::list_decisions(state, project_id).await {
+                Ok(d) => ToolCallResult::text(serde_json::to_string_pretty(&d).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- memory.record_decision ---
+        "memory.record_decision" => {
+            let project_id = match resolve_project_id_for_mutation(state, arguments).await {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let text = |key: &str| arguments.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let alternatives = arguments
+                .get("alternatives")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let impact = arguments.get("impact").and_then(|v| v.as_str()).map(String::from);
+            match memory_service::record_decision(
+                state,
+                project_id,
+                &text("title"),
+                &text("rationale"),
+                alternatives,
+                impact,
+            )
+            .await
+            {
+                Ok(d) => ToolCallResult::text(serde_json::to_string_pretty(&d).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.history ---
+        "asset.history" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let asset = match asset_service::get_asset(state, asset_id).await {
+                Ok(Some(a)) => a,
+                Ok(None) => return ToolCallResult::error(format!("Asset {asset_id} not found")),
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            };
+            let history = async {
+                let mut versions = Vec::new();
+                for v in asset_service::list_asset_versions(state, asset_id).await? {
+                    let lods = doctor_service::list_version_lods(state, v.version_id).await?;
+                    versions.push(json!({
+                        "version_id": v.version_id,
+                        "version_number": v.version_number,
+                        "current": asset.current_version_id == Some(v.version_id),
+                        "source": v.source,
+                        "file_path": v.file_path,
+                        "created_at": v.created_at,
+                        "health_score": v.health_score,
+                        "provenance": v.provenance,
+                        "lods": lods,
+                    }));
+                }
+                let specs = planner_service::list_spec_revisions(state, asset_id).await?;
+                let health = doctor_service::latest_health_report(state, asset_id).await?;
+                Ok::<_, ludium_core::error::LudiumError>(json!({
+                    "asset_id": asset_id,
+                    "current_version_id": asset.current_version_id,
+                    "versions": versions,
+                    "spec_revisions": specs,
+                    "current_health": health,
+                }))
+            };
+            match history.await {
+                Ok(v) => ToolCallResult::text(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.set_version ---
+        "asset.set_version" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let version_id = match arguments
+                .get("version_id")
+                .and_then(|v| v.as_str())
+                .map(|s| Uuid::parse_str(s.trim()))
+            {
+                Some(Ok(id)) => id,
+                Some(Err(_)) => return ToolCallResult::error("Invalid version_id UUID"),
+                None => return ToolCallResult::error("Missing required argument 'version_id'"),
+            };
+            match asset_service::set_current_version(state, asset_id, version_id).await {
+                Ok(asset) => ToolCallResult::text(serde_json::to_string_pretty(&asset).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.generate_reference ---
+        "asset.generate_reference" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            let count = match arguments.get("count") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n.min(u32::MAX as u64) as u32),
+                    None => return ToolCallResult::error("'count' must be a positive integer"),
+                },
+            };
+            let text = |key: &str| arguments.get(key).and_then(|v| v.as_str()).map(String::from);
+            match reference_service::start_reference_generation(
+                state,
+                reference_service::GenerateReferencesRequest {
+                    asset_id,
+                    count,
+                    seed: arguments.get("seed").and_then(|v| v.as_i64()),
+                    prompt: text("prompt"),
+                    negative_prompt: text("negative_prompt"),
+                },
+            )
+            .await
+            {
+                Ok(job) => ToolCallResult::text(format!(
+                    "Reference generation started as job {}. Poll jobs.get until Ready, then call \
+                     asset.list_references and approve one candidate with asset.review_reference.\n{}",
+                    job.id,
+                    serde_json::to_string_pretty(&job).unwrap_or_default()
+                )),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.list_references ---
+        "asset.list_references" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return ToolCallResult::error(e),
+            };
+            match reference_service::list_references(state, asset_id).await {
+                Ok(refs) => ToolCallResult::text(serde_json::to_string_pretty(&refs).unwrap_or_default()),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        // --- asset.review_reference ---
+        "asset.review_reference" => {
+            let reference_id = match arguments
+                .get("reference_id")
+                .or_else(|| arguments.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| Uuid::parse_str(s.trim()))
+            {
+                Some(Ok(id)) => id,
+                Some(Err(_)) => return ToolCallResult::error("Invalid reference_id UUID"),
+                None => return ToolCallResult::error("Missing required argument 'reference_id'"),
+            };
+            let decision = arguments
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let result = match decision.as_str() {
+                "approve" => reference_service::approve_reference(state, reference_id)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default()),
+                "reject" => reference_service::reject_reference(state, reference_id)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default()),
+                "delete" => reference_service::delete_reference(state, reference_id)
+                    .await
+                    .map(|()| format!("Reference {reference_id} deleted")),
+                other => {
+                    return ToolCallResult::error(format!(
+                        "Invalid decision '{other}': use approve, reject or delete"
+                    ));
+                }
+            };
+            match result {
+                Ok(text) => ToolCallResult::text(text),
+                Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
         // --- asset.optimize ---
         "asset.optimize" => {
             let asset_id = match get_uuid_id_or_asset_id(arguments) {
@@ -1044,8 +1321,9 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
 
         // --- runtime.get_health ---
         "runtime.get_health" => {
-            let trellis =
-                ludium_api::providers::TrellisProvider::new((*state.docker_bridge).clone());
+            let bridge = generation_service::worker_bridge(state).await;
+            let trellis = ludium_api::providers::TrellisProvider::new(bridge.clone());
+            let image_gen = ludium_api::providers::ImageGenProvider::new(bridge);
             let llm = ludium_api::services::llm_config::resolve_llm(state).await;
             let report = state
                 .runtime_manager
@@ -1053,6 +1331,7 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                     llm.provider.as_ref(),
                     &llm.model,
                     &trellis,
+                    &image_gen,
                     &state.gpu_scheduler,
                 )
                 .await;

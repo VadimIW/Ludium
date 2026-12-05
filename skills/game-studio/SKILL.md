@@ -7,7 +7,7 @@ description: AI Game Studio Agent Skill for Ludium. Exposes game design document
 
 This skill equips AI agents (such as Codex, Claude Code, Antigravity, and custom LLM copilots) to collaborate directly with game developers using **Ludium Studio**.
 
-Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or HTTP/SSE), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
+Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or Streamable HTTP), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
 
 ---
 
@@ -27,8 +27,16 @@ In your client configuration (e.g. `claude_desktop_config.json` or MCP agent con
 }
 ```
 
-### HTTP / SSE Transport
-For remote orchestration, Ludium exposes JSON-RPC 2.0 endpoints over HTTP with Server-Sent Events (SSE) for real-time progress notifications.
+### Streamable HTTP
+For clients that connect by URL, run the server with `--http` (or set `LUDIUM_MCP_HTTP`):
+```bash
+cargo run -p ludium-mcp -- --http 127.0.0.1:8765
+```
+and point the client at `http://127.0.0.1:8765/mcp`:
+```json
+{ "mcpServers": { "ludium": { "type": "http", "url": "http://127.0.0.1:8765/mcp" } } }
+```
+JSON-RPC messages (and batches) are POSTed to `/mcp` and answered with JSON. The server never pushes messages, so progress is read by polling `jobs.get`. It only listens on loopback addresses and refuses browser requests from other origins: it has no authentication.
 
 ---
 
@@ -54,6 +62,22 @@ Updates or appends content to a specific GDD section.
   - `title` *(string, optional)*: Section title.
   - `content` *(string, optional)*: Markdown content.
   - `status` *(string, optional)*: `"Draft"` | `"InProgress"` | `"Review"` | `"Approved"`.
+
+---
+
+### Project Memory
+
+#### `memory.record_decision`
+Records a design decision the user agreed on. Decisions are part of the context of every later conversation, for you, for the built-in assistant and for other agents, so record settled questions instead of re-asking them.
+- **Arguments**:
+  - `title`, `rationale` *(string, required)*
+  - `alternatives` *(string[], optional)*: Rejected options.
+  - `impact` *(string, optional)*: Systems, assets or scope it affects.
+  - `project_id` *(string, optional)*: Defaults to the active project.
+
+#### `memory.list_decisions`
+Decisions recorded for the project, oldest first. Read them before proposing changes to the design.
+- **Arguments**: `project_id` *(string, optional)*.
 
 ---
 
@@ -123,26 +147,63 @@ Auto-generates a complete `AssetSpec` (polycount target, bounding box dimensions
   - `project_id` *(string, required)*: Project UUID.
   - `title` *(string, required)*: Asset concept name.
   - `category` *(string, optional)*: Asset category.
-  - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification and a `Planned` asset moves to `SpecReady`.
+  - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification (a new revision; earlier ones stay in `asset.history`) and a `Planned` asset moves to `SpecReady`. Generated versions record the spec revision they were made from.
+
+#### `asset.generate_reference`
+Generates candidate reference images for an asset with the local image model (Stable Diffusion XL by default). The prompt is compiled from the asset spec and the Art Style Guide: one object, three-quarter view, plain background, with the guide's "avoid" list as negative prompt. Returns a job; the candidates appear as `Candidate` references when it is `Ready`.
+- **Arguments**:
+  - `asset_id` *(string, required)*: Asset UUID.
+  - `count` *(integer, optional)*: Number of candidates, 1-4 (default 4).
+  - `seed` *(integer, optional)*: Base seed; candidate *i* uses `seed + i`. Always recorded.
+  - `prompt`, `negative_prompt` *(string, optional)*: Replace the compiled prompts.
+
+#### `asset.list_references`
+Lists an asset's reference images: `status` (`Candidate` / `Approved` / `Rejected`), `source` (`Generated` / `Uploaded`), `file_path`, prompt, seed, model and exact model revision.
+- **Arguments**: `asset_id` *(string, required)*.
+
+#### `asset.review_reference`
+Approves, rejects or deletes a reference. Approving a generated candidate makes it the asset's only approved reference (different seeds are different designs) and moves the asset to `ReadyToGenerate`. Uploaded references stay approved together and are used as multiple views of one object.
+- **Arguments**:
+  - `reference_id` *(string, required)*
+  - `decision` *(string, required)*: `"approve"` | `"reject"` | `"delete"`.
 
 #### `asset.generate`
-Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs at least one reference image; text-only generation is not supported. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
+Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs reference images; text-only generation is not supported. Without image arguments, the asset's approved references are used. Images passed here are stored as approved, uploaded references and used as they are. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID (create it with `asset.create` first).
-  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s); at least one is required. Several images are used as multiple views.
+  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s), optional when the asset has an approved reference. Several images are used as multiple views.
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
-Runs Asset Doctor mesh inspection (geometry manifoldness, vertex normals, UV unwrapping, PBR materials) and returns a health score (0-100).
+Runs the Asset Doctor and returns a health score (0-100) with six checks, each `Ok`, `Fixed`, `Warning`, `Fail` or `NotChecked`:
+- `geometry`: non-manifold edges, holes, duplicate vertices (seam splits are not counted), zero-area faces, loose parts, self-intersections
+- `normals`: missing normals, inconsistent winding, inverted (closed meshes)
+- `transform`: unapplied rotation/scale, pivot away from the bottom center, size against the spec's dimensions
+- `uv`: missing UVs, overlaps, coordinates outside 0..1, islands, texel density
+- `materials`: base color texture, PBR maps (when the spec asks for PBR), texture resolution against the spec
+- `polycount`: triangles against the spec's `max_triangles`
+
+`metrics` holds the measurements. Without Blender only GLB/OBJ counts are available: the other checks are `NotChecked` (not scored, and the score stays at most 90). Reports on the current version are stored with it (see `asset.history`).
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
 
+#### `asset.history`
+An asset's history: every version (source, file, provenance with its processing pipeline, latest health score, LODs, which one is `current`), every saved revision of its specification, and the stored Asset Doctor report of the current version.
+- **Arguments**: `asset_id` *(string, required)*.
+
+#### `asset.set_version`
+Makes a version the asset's current one, e.g. to undo a repair or decimation by switching back to its parent. Export, inspection and processing always use the current version.
+- **Arguments**: `asset_id`, `version_id` *(strings, required)*.
+
 #### `asset.optimize`
-Runs the automated repair and decimation pipeline to fix non-manifold edges, dissolve duplicate vertices, and recalculate normals.
+Repairs the asset's current version: applies rotation/scale, moves the pivot to the bottom center, welds vertices, dissolves degenerate faces and loose geometry, makes winding consistent and outward, rebuilds shading (keeps the file's hard edges; models without normals get smooth shading with hard edges above 30°) and unwraps UVs if there are none. The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `file_path` *(string, optional)*: Optional local file path.
+
+#### `asset.decimate` / `asset.lod`
+`asset.decimate` reduces the current version to a ratio or target face count; the result is a new current version (`version_id`). `asset.lod` generates LOD levels for the current version (ratios from the `lod_ratios` setting, default `1, 0.5, 0.25, 0.1`) and stores them with that version. Both need Blender.
 
 #### `asset.export`
 Exports an approved asset to game-ready formats (`glb`, `obj`, `fbx`) and updates pipeline status to `Exported`.
@@ -161,12 +222,12 @@ Lists generation and optimization jobs for a project.
   - `project_id` *(string, required)*: Project UUID.
 
 #### `jobs.get`
-Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Ready`, or end as `Failed` (see `error`) / `Cancelled`.
+Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Processing` (automatic repair) → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. The raw TRELLIS output is kept as one version and, unless the `auto_repair` setting is `false`, the repaired mesh is the next (current) version. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
 #### `jobs.cancel`
-Cancels a queued or running job and stops the TRELLIS worker process.
+Cancels a queued or running job and stops the worker process (TRELLIS or the image model).
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
@@ -181,6 +242,7 @@ When assisting a developer with game design and asset production:
 | 1. Game Design & Analysis                                         |
 |    - Call `game.get_project` to determine Stage & Engine.          |
 |    - Call `game.get_design` to examine current mechanics.          |
+|    - Call `memory.list_decisions`; record new ones as you agree. |
 |    - Update sections or resolve gaps via `game.update_design`.     |
 +-------------------------------------------------------------------+
                                  |
@@ -194,13 +256,16 @@ When assisting a developer with game design and asset production:
                                  |
                                  v
 +-------------------------------------------------------------------+
-| 3. Local 3D Generation & Quality Assurance                       |
-|    - Get a reference image of the asset (from the user or an     |
-|      image generator; Ludium does not create images yet).         |
-|    - Dispatch generation with `asset.generate` (asset + image).   |
+| 3. Reference Image, Local 3D Generation & Quality Assurance      |
+|    - `asset.generate_reference`, poll `jobs.get` until Ready.     |
+|    - `asset.list_references`; show the candidates to the user    |
+|      and approve the chosen one with `asset.review_reference`.   |
+|      (Or pass the user's own image to `asset.generate`.)         |
+|    - Dispatch generation with `asset.generate` (asset only).      |
 |    - Poll `jobs.get` every few seconds until Ready / Failed.      |
 |    - On Ready the asset is in 'Review'; check `asset.inspect`.    |
-|    - If health score < 90, run `asset.optimize`.                  |
+|    - Generated models are repaired automatically; if the health  |
+|      score is still < 90, run `asset.decimate` / `asset.optimize`.|
 +-------------------------------------------------------------------+
                                  |
                                  v

@@ -1,11 +1,17 @@
 import { useEffect } from 'react';
 import { Sidebar } from './components/layout/sidebar';
 import { Topbar } from './components/layout/topbar';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 import { useProjectStore } from './stores/project';
+import { useChatDrawer } from './stores/chatDrawer';
+import { ChatDrawer } from './components/ChatDrawer';
 
 export default function App() {
   const loadProjects = useProjectStore((s) => s.loadProjects);
+  const chatOpen = useChatDrawer((s) => s.open);
+  const { pathname } = useLocation();
+  // The assistant page is the full-size version of the panel
+  const showChat = chatOpen && pathname !== '/ai-assistant';
 
   useEffect(() => {
     loadProjects();
@@ -15,9 +21,12 @@ export default function App() {
       <Sidebar />
       <div className="flex-1 flex flex-col min-w-0">
         <Topbar />
-        <main className="flex-1 overflow-hidden flex flex-col">
-          <Outlet />
-        </main>
+        <div className="flex-1 flex min-h-0">
+          <main className="flex-1 min-w-0 overflow-hidden flex flex-col">
+            <Outlet />
+          </main>
+          {showChat && <ChatDrawer />}
+        </div>
       </div>
     </div>
   );

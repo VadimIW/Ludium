@@ -1,9 +1,10 @@
 //! Ludium MCP Server
 //!
-//! Model Context Protocol (MCP) server implementing JSON-RPC 2.0 over stdio
-//! and HTTP/SSE transports, connecting external AI agents directly to Ludium's
+//! Model Context Protocol (MCP) server implementing JSON-RPC 2.0 over stdio and Streamable
+//! HTTP (`POST /mcp`, loopback only), connecting external AI agents directly to Ludium's
 //! game design, asset planning, and 3D generation capabilities.
 
+pub mod http;
 pub mod protocol;
 pub mod server;
 pub mod tools;
@@ -125,6 +126,194 @@ mod tests {
         assert!(names.contains(&"style.update"));
         assert!(names.contains(&"jobs.list"));
         assert!(names.contains(&"jobs.get"));
+        assert!(names.contains(&"asset.generate_reference"));
+        assert!(names.contains(&"asset.list_references"));
+        assert!(names.contains(&"asset.review_reference"));
+        assert!(names.contains(&"asset.history"));
+        assert!(names.contains(&"asset.set_version"));
+        assert!(names.contains(&"memory.record_decision"));
+        assert!(names.contains(&"memory.list_decisions"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_project_memory() {
+        let (server, project_id) = setup_test_server().await;
+        let call = |name: &str, arguments: serde_json::Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+                .to_string()
+        };
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.record_decision", json!({
+                    "title": "Night raids every third day",
+                    "rationale": "Keeps tension without exhausting players",
+                    "alternatives": ["Every night"],
+                })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.record_decision", json!({ "title": "  ", "rationale": "x" })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let res: serde_json::Value = serde_json::from_str(
+            &server
+                .handle_message(&call("memory.list_decisions", json!({ "project_id": project_id.to_string() })))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let list: serde_json::Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["alternatives"][0], "Every night");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_history_and_set_version() {
+        use ludium_api::services::asset_service;
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            asset_version::VersionSource,
+        };
+        let dir = std::env::temp_dir().join(format!("ludium-mcp-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()));
+        let project = state
+            .storage
+            .create(CreateProjectRequest {
+                name: "History".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let asset = asset_service::create_asset(&state, project.id, "Anvil".into(), AssetType::Prop, AssetCategory::Props)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (n, source) in [(1, VersionSource::Generated), (2, VersionSource::Optimized)] {
+            let path = dir.join(format!("v{n}.glb"));
+            std::fs::write(&path, b"glTF").unwrap();
+            let v = asset_service::add_asset_version(&state, asset.id, source, path.to_string_lossy().into_owned(), "glb".into(), None)
+                .await
+                .unwrap();
+            ids.push(v.id);
+        }
+        let server = McpServer::new(state.clone());
+        let call = |name: &str, arguments: serde_json::Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+                .to_string()
+        };
+        let result = |raw: String| -> (bool, String) {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            (v["result"]["isError"] == true, v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+        };
+
+        let (err, text) = result(server.handle_message(&call("asset.history", json!({ "asset_id": asset.id.to_string() }))).await.unwrap());
+        assert!(!err, "{text}");
+        let history: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let versions = history["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[1]["current"], true);
+        assert_eq!(versions[0]["source"], "Generated");
+        assert!(history["spec_revisions"].as_array().unwrap().is_empty());
+
+        let (err, text) = result(
+            server
+                .handle_message(&call("asset.set_version", json!({ "asset_id": asset.id.to_string(), "version_id": ids[0].to_string() })))
+                .await
+                .unwrap(),
+        );
+        assert!(!err, "{text}");
+        let (_, text) = result(server.handle_message(&call("asset.history", json!({ "asset_id": asset.id.to_string() }))).await.unwrap());
+        let history: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(history["current_version_id"], ids[0].to_string());
+
+        let (err, _) = result(
+            server
+                .handle_message(&call("asset.set_version", json!({ "asset_id": asset.id.to_string(), "version_id": uuid::Uuid::new_v4().to_string() })))
+                .await
+                .unwrap(),
+        );
+        assert!(err);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_reference_tools() {
+        let (server, project_id) = setup_test_server().await;
+        let call = |id: u64, name: &str, arguments: serde_json::Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string()
+        };
+        let run = |req: String| {
+            let server = &server;
+            async move {
+                let res: serde_json::Value =
+                    serde_json::from_str(&server.handle_message(&req).await.unwrap()).unwrap();
+                let text = res["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+                (res["result"]["isError"] == true, text)
+            }
+        };
+
+        let (err, text) = run(call(
+            1,
+            "asset.create",
+            json!({ "project_id": project_id.to_string(), "name": "Lantern", "asset_type": "Prop", "category": "Props" }),
+        ))
+        .await;
+        assert!(!err, "{text}");
+        let asset_id = serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Without approved references, generation explains what is missing
+        let (err, text) = run(call(2, "asset.generate", json!({ "asset_id": asset_id }))).await;
+        assert!(err);
+        assert!(text.contains("no approved reference image"), "{text}");
+
+        // Reference generation starts a job (the worker itself is not running in tests)
+        let (err, text) = run(call(3, "asset.generate_reference", json!({ "asset_id": asset_id, "count": 2 }))).await;
+        assert!(!err, "{text}");
+        assert!(text.contains("GenerateReference"), "{text}");
+        let (err, _) = run(call(4, "asset.generate_reference", json!({ "asset_id": asset_id, "count": 9 }))).await;
+        assert!(err);
+
+        // An image passed to asset.generate becomes an approved, uploaded reference
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let (err, text) = run(call(5, "asset.generate", json!({ "asset_id": asset_id, "image_base64": png }))).await;
+        assert!(!err, "{text}");
+        let (err, text) = run(call(6, "asset.list_references", json!({ "asset_id": asset_id }))).await;
+        assert!(!err, "{text}");
+        let refs: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 1);
+        assert_eq!(refs[0]["status"], "Approved");
+        assert_eq!(refs[0]["source"], "Uploaded");
+        let ref_id = refs[0]["id"].as_str().unwrap().to_string();
+
+        let (err, text) = run(call(7, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "reject" }))).await;
+        assert!(!err, "{text}");
+        assert!(text.contains("Rejected"));
+        let (err, _) = run(call(8, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "maybe" }))).await;
+        assert!(err);
+        let (err, text) = run(call(9, "asset.review_reference", json!({ "reference_id": ref_id, "decision": "delete" }))).await;
+        assert!(!err, "{text}");
     }
 
 
@@ -346,10 +535,6 @@ mod tests {
                 .unwrap()
                 .contains("No model file")
         );
-
-        // 9. SSE format helper test
-        let sse = McpServer::format_sse_event("mcp-message", "{\"data\": 123}");
-        assert!(sse.starts_with("event: mcp-message\ndata: {\"data\": 123}\n\n"));
     }
 
     #[tokio::test]

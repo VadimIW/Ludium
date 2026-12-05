@@ -2,7 +2,7 @@
 """
 Ludium Blender Worker - lod.py
 Headless Level of Detail (LOD) generator for Blender.
-Generates LOD0 (100%), LOD1 (50%), LOD2 (25%), LOD3 (10%).
+Generates one LOD per ratio (default LOD0 100%, LOD1 50%, LOD2 25%, LOD3 10%).
 Usage:
     blender --background --python workers/blender/lod.py -- --input path/to/model.glb --output-dir path/to/lods/
 """
@@ -22,7 +22,19 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Ludium Blender LOD Generation Worker")
     parser.add_argument("--input", "-i", required=True, help="Input 3D model file (.glb, .gltf, .obj, .fbx)")
     parser.add_argument("--output-dir", "-o", required=True, help="Directory to save generated LOD files")
+    parser.add_argument(
+        "--ratios",
+        default="1.0,0.5,0.25,0.1",
+        help="Comma-separated face ratios, one per LOD level starting at LOD0 (e.g. 1.0,0.5,0.25,0.1)",
+    )
     return parser.parse_args(argv)
+
+
+def parse_ratios(text):
+    ratios = [float(r) for r in text.split(",") if r.strip()]
+    if not ratios or any(r <= 0 or r > 1 for r in ratios):
+        raise ValueError(f"LOD ratios must be in (0, 1]: {text}")
+    return ratios
 
 def clean_scene():
     import bpy
@@ -62,19 +74,14 @@ def export_model(filepath):
     else:
         raise ValueError(f"Unsupported export file extension: {ext}")
 
-def generate_lods(input_file, output_dir):
+def generate_lods(input_file, output_dir, ratios):
     import bpy
     os.makedirs(output_dir, exist_ok=True)
     base_name, ext = os.path.splitext(os.path.basename(input_file))
     if not ext:
         ext = ".glb"
 
-    lod_ratios = [
-        ("LOD0", 1.0),
-        ("LOD1", 0.5),
-        ("LOD2", 0.25),
-        ("LOD3", 0.10)
-    ]
+    lod_ratios = [(f"LOD{i}", ratio) for i, ratio in enumerate(ratios)]
 
     results = []
 
@@ -122,7 +129,7 @@ def main():
 
     has_error = False
     try:
-        lod_results = generate_lods(input_file, output_dir)
+        lod_results = generate_lods(input_file, output_dir, parse_ratios(args.ratios))
         report = {
             "success": True,
             "input": input_file,

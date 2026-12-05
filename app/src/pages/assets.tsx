@@ -1,4 +1,4 @@
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
@@ -20,7 +20,6 @@ import {
   ShieldCheck,
   RefreshCw,
   Download,
-  Upload,
   FolderSearch,
   GitBranch,
   Scissors,
@@ -34,6 +33,8 @@ import { useAssetStore } from "@/stores/asset";
 import { useProjectStore } from "@/stores/project";
 import { useGenerationStore } from "@/stores/generation";
 import { LazyModelViewer3D } from "@/components/LazyModelViewer3D";
+import { ReferencePanel } from "@/components/ReferencePanel";
+import { HealthReportCard } from "@/components/HealthReportCard";
 import {
   api,
   type AssetHealthReport,
@@ -91,9 +92,8 @@ export function Assets() {
   const [versions, setVersions] = useState<AssetVersionWithProvenance[]>([]);
   const [isLoadingVersions, setIsLoadingVersions] = useState(false);
 
-  // Image Upload for 3D Gen in Assets
-  const [uploadedGenImage, setUploadedGenImage] = useState<string | null>(null);
-  const [uploadedGenImageName, setUploadedGenImageName] = useState<string | null>(null);
+  // Approved reference images of the preview asset (what image-to-3D uses)
+  const [approvedReferenceCount, setApprovedReferenceCount] = useState(0);
 
   // Asset planning from the GDD (LLM)
   const [isPlanOpen, setIsPlanOpen] = useState(false);
@@ -105,6 +105,8 @@ export function Assets() {
 
   // Asset specification (source of truth for generation)
   const [spec, setSpec] = useState<AssetSpec | null>(null);
+  const [specVersion, setSpecVersion] = useState(0);
+  const [switchingVersionId, setSwitchingVersionId] = useState<string | null>(null);
   const [isWritingSpec, setIsWritingSpec] = useState(false);
   const [specError, setSpecError] = useState<string | null>(null);
 
@@ -129,6 +131,10 @@ export function Assets() {
     try {
       const rep = await api.doctor.repairAsset(assetId);
       setHealthReport(rep);
+      // The repaired mesh is a new current version
+      const data = await api.assets.getModelData({ assetId });
+      setActiveModel(data);
+      setVersions(await api.assets.listVersions(assetId));
     } catch (e) {
       console.warn("Repair warning:", e);
     } finally {
@@ -139,10 +145,10 @@ export function Assets() {
   const kanbanColumns = [
     { id: "planned", label: "Planned", statuses: ["Planned", "NeedsSpec"], targetStatus: "Planned" as const, color: "border-stone/40" },
     { id: "spec_ready", label: "Spec Ready", statuses: ["SpecReady"], targetStatus: "SpecReady" as const, color: "border-stone" },
-    { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate", "ReferenceApproved"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
+    { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
     { id: "generating", label: "Generating", statuses: ["Generating"], targetStatus: "Generating" as const, color: "border-gold" },
-    { id: "processing", label: "Processing", statuses: ["Processing", "Generated", "MeshGenerated", "Inspecting"], targetStatus: "Processing" as const, color: "border-bronze" },
-    { id: "review", label: "In Review", statuses: ["Review", "ReadyForReview"], targetStatus: "Review" as const, color: "border-crimson" },
+    { id: "processing", label: "Processing", statuses: ["Processing", "Generated"], targetStatus: "Processing" as const, color: "border-bronze" },
+    { id: "review", label: "In Review", statuses: ["Review"], targetStatus: "Review" as const, color: "border-crimson" },
     { id: "approved", label: "Approved", statuses: ["Approved"], targetStatus: "Approved" as const, color: "border-laurel" },
     { id: "exported", label: "Exported", statuses: ["Exported"], targetStatus: "Exported" as const, color: "border-gold/80" },
   ];
@@ -321,6 +327,7 @@ export function Assets() {
     try {
       const res = await api.doctor.generateLods(activePreviewAsset.id);
       setLodResult(res);
+      setSelectedLodLevel(0);
     } catch (err: any) {
       alert(`LOD generation failed: ${err.message || err}`);
     } finally {
@@ -351,18 +358,18 @@ export function Assets() {
 
   const handleGenerateVersion = async () => {
     if (!activePreviewAsset || !currentProject) return;
-    if (!uploadedGenImage) {
-      setFeedbackMessage("Add a reference image first: TRELLIS generates 3D models from images.");
+    if (approvedReferenceCount === 0) {
+      setFeedbackMessage("Approve a reference image first: TRELLIS generates 3D models from images.");
       return;
     }
     setIsGeneratingVersion(true);
     setFeedbackMessage(null);
     try {
+      // No images: the backend uses the asset's approved references
       const job = await generateAsset({
         assetId: activePreviewAsset.id,
         projectId: currentProject.id,
-        imagesBase64: [uploadedGenImage],
-        filenames: [uploadedGenImageName || "reference.png"],
+        imagesBase64: [],
         seed: variationSeed,
       });
       setFeedbackMessage(`Generation queued (job ${job.id.slice(0, 8)}…). The model appears as a new version when it finishes.`);
@@ -406,7 +413,11 @@ export function Assets() {
         .then((data) => setActiveModel(data))
         .catch(() => setActiveModel(null));
       loadAssetVersions(activePreviewAsset.id);
-      handleInspect(activePreviewAsset.id);
+      // The generation run already inspected (and repaired) the model and stored the report
+      api.doctor
+        .getLatestReport(activePreviewAsset.id)
+        .then(setHealthReport)
+        .catch(() => {});
     } else if (activeAssetJob.status === "Failed") {
       setFeedbackMessage(`Generation failed: ${activeAssetJob.error || "unknown error"}`);
     }
@@ -465,7 +476,9 @@ export function Assets() {
 
   useEffect(() => {
     setSpec(null);
+    setSpecVersion(0);
     setSpecError(null);
+    setHealthReport(null);
     if (!activePreviewAsset?.id) return;
     let cancelled = false;
     api.assets
@@ -474,10 +487,45 @@ export function Assets() {
         if (!cancelled) setSpec(s);
       })
       .catch(() => {});
+    api.assets
+      .listSpecRevisions(activePreviewAsset.id)
+      .then((revs) => {
+        if (!cancelled) setSpecVersion(revs.length ? revs[revs.length - 1].version : 0);
+      })
+      .catch(() => {});
+    // LODs stored for the current version
+    setLodResult(null);
+    setSelectedLodLevel(0);
+    const versionId = activePreviewAsset.current_version_id;
+    if (versionId) {
+      api.doctor
+        .listLods(versionId)
+        .then((lods) => {
+          if (cancelled || lods.length === 0) return;
+          setLodResult({
+            asset_id: activePreviewAsset.id,
+            version_id: versionId,
+            lods: lods.map((l) => ({
+              level: l.level,
+              target_ratio: l.ratio,
+              actual_faces: l.face_count,
+              file_path: l.file_path,
+            })),
+          });
+        })
+        .catch(() => {});
+    }
+    // The last inspection of the current version, without running a new one
+    api.doctor
+      .getLatestReport(activePreviewAsset.id)
+      .then((r) => {
+        if (!cancelled && r) setHealthReport(r);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [activePreviewAsset?.id]);
+  }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id]);
 
   const handleWriteSpec = async () => {
     if (!activePreviewAsset || !currentProject) return;
@@ -491,6 +539,7 @@ export function Assets() {
         category: activePreviewAsset.category,
       });
       setSpec(written);
+      setSpecVersion((v) => v + 1);
       await loadAssets(currentProject.id);
     } catch (err: any) {
       setSpecError(err.message || String(err));
@@ -499,23 +548,17 @@ export function Assets() {
     }
   };
 
-  useEffect(() => {
-    if (activePreviewAsset?.id) {
-      handleInspect(activePreviewAsset.id);
-    }
-  }, [activePreviewAsset?.id, handleInspect]);
-
   return (
     <div className="flex h-full overflow-hidden bg-obsidian text-marble">
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 border-r border-bronze/20">
         <header className="p-8 pb-4 border-b border-bronze/20 bg-obsidian-lighter">
-          <div className="flex justify-between items-start mb-6">
+          <div className="flex flex-wrap justify-between items-start gap-4 mb-6">
             <div>
               <h1 className="text-3xl font-display font-bold text-gold tracking-wider">ASSET STUDIO</h1>
               <p className="text-sm text-marble-dim mt-1">Build Legendary Worlds</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <Button
                 variant="secondary"
                 onClick={handleScanProjectAssets}
@@ -537,7 +580,9 @@ export function Assets() {
             </div>
           </div>
           
-          <Tabs tabs={categories} activeTab={activeCategory} onTabChange={setActiveCategory} />
+          <div className="overflow-x-auto">
+            <Tabs tabs={categories} activeTab={activeCategory} onTabChange={setActiveCategory} className="min-w-max" />
+          </div>
 
           {scanMessage && (
             <div className="mt-3 p-2.5 rounded bg-obsidian border border-gold/40 text-xs text-gold flex items-center justify-between font-mono">
@@ -549,8 +594,8 @@ export function Assets() {
           )}
         </header>
 
-        <div className="p-6 border-b border-bronze/10 bg-obsidian-light/30 flex items-center justify-between">
-          <div className="flex gap-3 flex-1">
+        <div className="p-6 border-b border-bronze/10 bg-obsidian-light/30 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-3 flex-1">
             <div className="relative w-64">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-marble-dim" />
               <Input
@@ -806,7 +851,9 @@ export function Assets() {
             <div className="space-y-4">
               <div className="p-3 bg-obsidian border border-bronze/30 rounded space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-marble-dim uppercase">Specification</span>
+                  <span className="text-xs font-semibold text-marble-dim uppercase">
+                    Specification{specVersion > 0 && <span className="ml-1.5 font-mono normal-case text-stone">rev {specVersion}</span>}
+                  </span>
                   <button
                     type="button"
                     onClick={handleWriteSpec}
@@ -834,71 +881,20 @@ export function Assets() {
                 {specError && <p className="text-xs text-crimson font-mono break-words">{specError}</p>}
               </div>
 
+                {activePreviewAsset && (
+                  <ReferencePanel
+                    asset={activePreviewAsset}
+                    jobs={jobs}
+                    onChanged={() => {
+                      if (!currentProject) return;
+                      loadJobs(currentProject.id);
+                      loadAssets(currentProject.id);
+                    }}
+                    onApprovedCountChange={setApprovedReferenceCount}
+                  />
+                )}
+
                 <div className="space-y-3">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Upload 2D Reference</label>
-                  {uploadedGenImage ? (
-                    <div className="p-3 bg-obsidian border border-gold/40 rounded flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <img src={uploadedGenImage} alt="Ref" className="w-12 h-12 object-cover rounded border" />
-                        <span className="text-xs text-marble truncate max-w-[160px]">{uploadedGenImageName}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setUploadedGenImage(null);
-                          setUploadedGenImageName(null);
-                        }}
-                        className="text-marble-dim hover:text-crimson p-1"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
-                    <label 
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }}
-                      onDragLeave={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const file = e.dataTransfer.files?.[0];
-                        if (file && file.type.startsWith('image/')) {
-                          const reader = new FileReader();
-                          reader.onload = () => {
-                            setUploadedGenImage(reader.result as string);
-                            setUploadedGenImageName(file.name);
-                          };
-                          reader.readAsDataURL(file);
-                        }
-                      }}
-                      className="p-6 border-2 border-dashed border-bronze/30 rounded-lg flex flex-col items-center justify-center cursor-pointer hover:border-gold/50 bg-obsidian/40 text-center"
-                    >
-                      <Upload className="w-6 h-6 text-gold mb-1" />
-                      <span className="text-xs text-marble font-medium">Click or drop reference image</span>
-                      <span className="text-[10px] text-marble-dim mt-0.5">PNG, JPG, WEBP</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              setUploadedGenImage(reader.result as string);
-                              setUploadedGenImageName(file.name);
-                            };
-                            reader.readAsDataURL(file);
-                          }
-                        }}
-                      />
-                    </label>
-                  )}
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-marble-dim">Seed:</span>
                     <input
@@ -932,13 +928,17 @@ export function Assets() {
                 disabled={
                   isGeneratingVersion ||
                   !activePreviewAsset ||
-                  !uploadedGenImage ||
+                  approvedReferenceCount === 0 ||
                   (activeAssetJob !== undefined && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status))
                 }
                 className="w-full border-gold/50 text-gold hover:bg-gold/10"
               >
                 <Sparkles className={`h-4 w-4 mr-2 ${isGeneratingVersion ? 'animate-spin' : ''}`} />
-                {isGeneratingVersion ? 'Generating in Background...' : '✦ Generate New Version'}
+                {isGeneratingVersion
+                  ? 'Generating in Background...'
+                  : versions.length > 0
+                    ? '✦ Generate New 3D Version'
+                    : '✦ Generate 3D Model'}
               </Button>
               {feedbackMessage && (
                 <p className="text-xs text-gold font-mono text-center">{feedbackMessage}</p>
@@ -980,30 +980,7 @@ export function Assets() {
                   </div>
                 </div>
 
-                <Card className="bg-obsidian border-bronze/30">
-                  <CardContent className="p-3.5 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-marble">Mesh Health Score</span>
-                      <div className="h-8 w-8 rounded-full border-2 border-laurel text-laurel font-bold text-xs flex items-center justify-center">
-                        {healthReport?.overall_score ?? 92}
-                      </div>
-                    </div>
-                    <div className="space-y-1.5 text-[11px]">
-                      <div className="flex justify-between text-marble-dim">
-                        <span>Geometry:</span>
-                        <span className="text-stone">{healthReport?.geometry.details || 'Manifold clean'}</span>
-                      </div>
-                      <div className="flex justify-between text-marble-dim">
-                        <span>Normals:</span>
-                        <span className="text-stone">{healthReport?.normals.details || 'Outward vectors'}</span>
-                      </div>
-                      <div className="flex justify-between text-marble-dim">
-                        <span>UV Map:</span>
-                        <span className="text-stone">{healthReport?.uv.details || 'UV unwrapped'}</span>
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
+                <HealthReportCard report={healthReport} />
               </div>
 
               {/* Decimation Controls */}
@@ -1080,12 +1057,12 @@ export function Assets() {
                   className="w-full border-bronze/40 text-marble hover:text-gold"
                 >
                   <Layers className={`h-3.5 w-3.5 mr-1.5 ${isGeneratingLods ? 'animate-spin' : ''}`} />
-                  {isGeneratingLods ? 'Generating LODs...' : 'Generate LOD Chain (0..3)'}
+                  {isGeneratingLods ? 'Generating LODs...' : lodResult ? 'Regenerate LODs' : 'Generate LODs'}
                 </Button>
 
                 {lodResult && (
                   <div className="space-y-1.5 pt-1">
-                    <span className="text-[10px] text-marble-dim uppercase font-semibold">Switch LOD Preview:</span>
+                    <span className="text-[10px] text-marble-dim uppercase font-semibold">Preview LOD in the viewer:</span>
                     <div className="grid grid-cols-4 gap-1.5">
                       {lodResult.lods.map((lod) => (
                         <button
@@ -1166,31 +1143,71 @@ export function Assets() {
                     No prior versions tracked yet.
                   </div>
                 ) : (
-                  versions.map((ver) => (
-                    <div
-                      key={ver.version_id}
-                      className="p-3 rounded bg-obsidian border border-bronze/20 space-y-1.5 text-xs font-mono"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-gold">v{ver.version_number}</span>
-                        <span className="text-[10px] text-stone">
-                          {ver.worker ? ver.worker.toUpperCase() : 'TRELLIS'}
-                        </span>
+                  [...versions].reverse().map((ver) => {
+                    const isCurrent = activePreviewAsset?.current_version_id === ver.version_id;
+                    const steps = ver.provenance?.processing_pipeline ?? [];
+                    return (
+                      <div
+                        key={ver.version_id}
+                        className={`p-3 rounded bg-obsidian border space-y-1.5 text-xs font-mono ${
+                          isCurrent ? "border-gold/60" : "border-bronze/20"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2">
+                            <span className="font-bold text-gold">v{ver.version_number}</span>
+                            <span className="text-[10px] text-marble-dim">{ver.source}</span>
+                            {isCurrent && (
+                              <span className="text-[10px] px-1.5 rounded border border-gold/50 text-gold">current</span>
+                            )}
+                          </span>
+                          {ver.health_score != null && (
+                            <span
+                              title="Asset Doctor score"
+                              className={`text-[10px] ${ver.health_score >= 80 ? "text-laurel" : ver.health_score >= 50 ? "text-gold" : "text-crimson"}`}
+                            >
+                              health {ver.health_score}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-stone">
+                          {ver.provenance?.model || (ver.worker ? ver.worker.toUpperCase() : "external file")}
+                          {ver.seed != null && ` · seed ${ver.seed}`}
+                          {ver.provenance && ver.provenance.asset_spec_version > 0 && ` · spec rev ${ver.provenance.asset_spec_version}`}
+                        </div>
+                        {steps.length > 0 && (
+                          <ol className="text-[10px] text-marble-dim list-decimal list-inside space-y-0.5">
+                            {steps.map((step, i) => (
+                              <li key={i} className="truncate" title={step}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                        {!isCurrent && (
+                          <button
+                            type="button"
+                            disabled={switchingVersionId !== null}
+                            onClick={async () => {
+                              if (!activePreviewAsset || !currentProject) return;
+                              setSwitchingVersionId(ver.version_id);
+                              try {
+                                await api.assets.setCurrentVersion(activePreviewAsset.id, ver.version_id);
+                                await loadAssets(currentProject.id);
+                                const data = await api.assets.getModelData({ assetId: activePreviewAsset.id });
+                                setActiveModel(data);
+                              } catch (err: any) {
+                                setFeedbackMessage(`Could not switch version: ${err.message || err}`);
+                              } finally {
+                                setSwitchingVersionId(null);
+                              }
+                            }}
+                            className="text-[11px] text-gold hover:underline disabled:opacity-50"
+                          >
+                            {switchingVersionId === ver.version_id ? "Switching…" : "Make current"}
+                          </button>
+                        )}
                       </div>
-                      <div className="flex justify-between text-[11px] text-marble-dim">
-                        <span>Faces: {ver.triangle_count ?? 10240}</span>
-                        <span>Verts: {ver.vertex_count ?? 5120}</span>
-                      </div>
-                      {ver.prompt && (
-                        <p className="text-[11px] text-marble italic line-clamp-2">
-                          "{ver.prompt}"
-                        </p>
-                      )}
-                      {ver.seed !== undefined && (
-                        <div className="text-[10px] text-stone">Seed: {ver.seed}</div>
-                      )}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

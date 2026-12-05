@@ -230,12 +230,13 @@ impl AIRuntimeManager {
         }
     }
 
-    /// Section 34 Full Runtime Health Checks (8 steps)
+    /// Section 34 Full Runtime Health Checks (8 steps), plus the reference image worker
     pub async fn run_runtime_health_check(
         &self,
         llm: &dyn LLMProvider,
         llm_model: &str,
         trellis: &dyn GenerationProvider,
+        image_gen: &dyn GenerationProvider,
         scheduler: &GpuScheduler,
     ) -> RuntimeHealthReport {
         let mut steps = Vec::new();
@@ -369,6 +370,24 @@ impl AIRuntimeManager {
             },
         });
 
+        // 9. Reference image worker (Asset Spec -> reference image -> image-to-3D)
+        let image_health = image_gen.health().await;
+        steps.push(HealthStepResult {
+            step_name: "9. Image Worker Reachable".into(),
+            is_healthy: image_health.is_ok(),
+            details: match &image_health {
+                Ok(h) => format!(
+                    "Image worker '{}' up; model {}",
+                    h.status,
+                    if h.model_loaded { "generating" } else { "idle (not in VRAM)" }
+                ),
+                Err(e) => format!(
+                    "{e}. Reference images can still be uploaded; start the generator with \
+                     docker compose -f docker/docker-compose.yml up -d image_gen"
+                ),
+            },
+        });
+
         let overall = steps.iter().all(|s| s.is_healthy);
 
         RuntimeHealthReport {
@@ -396,7 +415,7 @@ impl AIRuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{DockerBridge, MockLLMProvider, TrellisProvider};
+    use crate::providers::{DockerBridge, ImageGenProvider, MockLLMProvider, TrellisProvider};
 
     #[test]
     fn test_rtx_4080_balanced_profile_specs() {
@@ -410,10 +429,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_runtime_health_check_runs_all_8_steps() {
+    async fn test_runtime_health_check_runs_all_steps() {
         let manager = AIRuntimeManager::new();
         let llm = MockLLMProvider::default();
         let trellis = TrellisProvider::new(DockerBridge::default_bridge());
+        let image_gen = ImageGenProvider::new(DockerBridge::default_bridge());
         let scheduler = GpuScheduler::default_scheduler();
         scheduler
             .set_simulated_vram(Some(crate::services::gpu_scheduler::VramMetrics {
@@ -426,10 +446,11 @@ mod tests {
             .await;
 
         let report = manager
-            .run_runtime_health_check(&llm, "qwen3.5:9b", &trellis, &scheduler)
+            .run_runtime_health_check(&llm, "qwen3.5:9b", &trellis, &image_gen, &scheduler)
             .await;
 
-        assert_eq!(report.steps.len(), 8);
+        assert_eq!(report.steps.len(), 9);
+        assert_eq!(report.steps[8].step_name, "9. Image Worker Reachable");
         assert_eq!(report.steps[0].step_name, "1. NVIDIA GPU Available");
         assert_eq!(report.steps[7].step_name, "8. Inference Test Successful");
         assert_eq!(report.active_profile.context_size, 262_144);
