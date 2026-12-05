@@ -1,17 +1,24 @@
 use crate::AppState;
 use chrono::Utc;
+use crate::services::asset_service;
+use crate::services::doctor_checks::{self, DoctorBudget, MeshMetrics};
 use ludium_core::{
     domain::{
         asset::AssetStatus,
+        asset_version::{AssetLod, AssetVersion},
         health::{AssetHealthReport, HealthCheck, HealthStatus},
         project::GameEngine,
     },
     error::{LudiumError, Result},
-    storage::repository::{AssetRepository, AssetVersionRepository, ProjectRepository, SettingsRepository},
+    storage::repository::{
+        AssetRepository, AssetSpecRepository, AssetVersionRepository, HealthReportRepository,
+        LodRepository, ProjectRepository, SettingsRepository,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -42,6 +49,9 @@ pub struct DecimateResult {
     pub target_faces: u64,
     pub decimated_faces: u64,
     pub reduction_ratio: f32,
+    /// New asset version holding the decimated mesh (None for a file outside the asset's versions)
+    #[serde(default)]
+    pub version_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -62,24 +72,13 @@ pub struct LodGenerationResult {
     pub asset_id: Uuid,
     pub lods: Vec<LodItem>,
     pub error: Option<String>,
+    /// Version the LODs were generated from and stored for (None for an outside file)
+    #[serde(default)]
+    pub version_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct BlenderAnalysisJson {
-    pub vertex_count: Option<u64>,
-    pub triangle_count: Option<u64>,
-    pub face_count: Option<u64>,
-    pub non_manifold_edges: Option<u64>,
-    pub holes: Option<u64>,
-    pub duplicate_vertices: Option<u64>,
-    pub degenerate_faces: Option<u64>,
-    pub has_uv: Option<bool>,
-    pub has_normals: Option<bool>,
-    pub material_count: Option<u64>,
-    pub overall_score: Option<u32>,
-    pub status: Option<String>,
-    pub error: Option<String>,
-}
+/// What `analyze.py` (or the Blender-free parser) measured.
+pub type BlenderAnalysisJson = MeshMetrics;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BlenderRepairSummary {
@@ -87,6 +86,11 @@ pub struct BlenderRepairSummary {
     pub degenerate_dissolved: Option<u64>,
     pub normals_recalculated: Option<u64>,
     pub processed_objects: Option<u64>,
+    pub loose_removed: Option<u64>,
+    pub transforms_applied: Option<u64>,
+    pub uv_unwrapped: Option<u64>,
+    pub custom_normals_cleared: Option<u64>,
+    pub pivot_offset_removed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -158,10 +162,11 @@ pub fn get_blender_script_path(script_name: &str) -> PathBuf {
         .iter()
         .map(|r| r.join("blender").join(script_name))
         .collect();
+    // Absolute: Blender resolves a relative --python path against its own working directory
     candidates
         .iter()
         .find(|p| p.is_file())
-        .cloned()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
         .unwrap_or_else(|| candidates[0].clone())
 }
 
@@ -271,236 +276,97 @@ fn read_glb_json(file_path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&json).ok()
 }
 
-/// Blender-free mesh analysis for GLB / OBJ files.
-///
-/// Only reads what the file declares (counts, normals, UVs, materials); topology checks
-/// (non-manifold edges, holes, doubles) need Blender, so geometry is reported as a warning.
-pub fn analyze_fallback(file_path: &Path) -> Result<(AssetHealthReport, BlenderAnalysisJson)> {
-    let dummy_id = Uuid::new_v4();
-    let now = Utc::now();
-
+/// Blender-free measurements of a GLB or OBJ file: counts and which attributes exist.
+/// Topology, transforms and textures need Blender and stay unmeasured.
+pub fn fallback_metrics(file_path: &Path) -> Result<MeshMetrics> {
     if !file_path.is_file() {
         return Err(LudiumError::NotFound(format!(
             "Model file not found: {}",
             file_path.display()
         )));
     }
-
-    let ext = file_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
+    let ext = extension_of(file_path);
     if ext == "glb"
-        && let Some(gltf_json) = read_glb_json(file_path)
+        && let Some(gltf) = read_glb_json(file_path)
     {
-        let meshes = gltf_json.get("meshes").and_then(|v| v.as_array());
-        let materials = gltf_json.get("materials").and_then(|v| v.as_array());
-        let accessors = gltf_json.get("accessors").and_then(|v| v.as_array());
-
-        let mut vertex_count: u64 = 0;
-        let mut tri_count: u64 = 0;
-        let mut has_uv = false;
-        let mut has_normals = false;
-        let mut prim_count: u64 = 0;
-
-        if let Some(mesh_list) = meshes {
-            for m in mesh_list {
-                if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
-                    for p in prims {
-                        prim_count += 1;
-                        if let Some(attrs) = p.get("attributes").and_then(|v| v.as_object())
-                        {
-                            if attrs.contains_key("POSITION")
-                                && let Some(acc_idx) =
-                                    attrs.get("POSITION").and_then(|v| v.as_u64())
-                                && let Some(accs) = accessors
-                                && let Some(acc) = accs.get(acc_idx as usize)
-                            {
-                                vertex_count +=
-                                    acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                            }
-                            if attrs.contains_key("NORMAL") {
-                                has_normals = true;
-                            }
-                            if attrs.contains_key("TEXCOORD_0") {
-                                has_uv = true;
-                            }
-                        }
-                        // Read triangle count from primitive indices or vertex count
-                        if let Some(indices_idx) = p.get("indices").and_then(|v| v.as_u64())
-                            && let Some(accs) = accessors
-                            && let Some(acc) = accs.get(indices_idx as usize)
-                        {
-                            let idx_count =
-                                acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                            tri_count += idx_count / 3;
-                        }
-                    }
-                }
+        let accessors = gltf.get("accessors").and_then(|v| v.as_array());
+        let count_of = |idx: Option<u64>| {
+            idx.and_then(|i| accessors?.get(i as usize))
+                .and_then(|a| a.get("count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        };
+        let (mut vertices, mut triangles, mut prims) = (0u64, 0u64, 0u64);
+        let (mut has_uv, mut has_normals) = (true, true);
+        for mesh in gltf.get("meshes").and_then(|v| v.as_array()).into_iter().flatten() {
+            for primitive in mesh.get("primitives").and_then(|v| v.as_array()).into_iter().flatten() {
+                prims += 1;
+                let attrs = primitive.get("attributes");
+                let attr = |name: &str| attrs.and_then(|a| a.get(name)).and_then(|v| v.as_u64());
+                let verts = count_of(attr("POSITION"));
+                vertices += verts;
+                has_normals &= attr("NORMAL").is_some();
+                has_uv &= attr("TEXCOORD_0").is_some();
+                triangles += match primitive.get("indices").and_then(|v| v.as_u64()) {
+                    Some(i) => count_of(Some(i)) / 3,
+                    None => verts / 3,
+                };
             }
         }
-
-        if tri_count == 0 && vertex_count > 0 {
-            tri_count = vertex_count / 3;
-        }
-
-        let mat_count = materials.map(|m| m.len() as u64).unwrap_or(0);
-
-        // Topology is unchecked without Blender, so never report a perfect score
-        let mut score = 90;
-        if !has_uv {
-            score -= 15;
-        }
-        if !has_normals {
-            score -= 10;
-        }
-
-        return Ok((
-            AssetHealthReport {
-                id: dummy_id,
-                asset_id: dummy_id,
-                version_id: dummy_id,
-                overall_score: score,
-                geometry: HealthCheck {
-                    status: HealthStatus::Warning,
-                    details: format!(
-                        "glTF declares {} vertices, {} triangles, {} primitives. Topology not checked (Blender unavailable).",
-                        vertex_count, tri_count, prim_count
-                    ),
-                },
-                normals: HealthCheck {
-                    status: if has_normals {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: if has_normals {
-                        "Vertex normals verified".into()
-                    } else {
-                        "Missing vertex normals".into()
-                    },
-                },
-                uv: HealthCheck {
-                    status: if has_uv {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: if has_uv {
-                        "Primary UV set verified (TEXCOORD_0)".into()
-                    } else {
-                        "No UV layers detected".into()
-                    },
-                },
-                materials: HealthCheck {
-                    status: if mat_count > 0 {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: format!("{} material(s) declared", mat_count),
-                },
-                created_at: now,
-            },
-            BlenderAnalysisJson {
-                vertex_count: Some(vertex_count),
-                triangle_count: Some(tri_count),
-                has_uv: Some(has_uv),
-                has_normals: Some(has_normals),
-                material_count: Some(mat_count),
-                overall_score: Some(score),
-                status: Some("Ok".into()),
-                ..Default::default()
-            },
-        ));
+        let materials = gltf
+            .get("materials")
+            .and_then(|v| v.as_array())
+            .map(|m| m.len() as u64)
+            .unwrap_or(0);
+        return Ok(MeshMetrics {
+            vertex_count: Some(vertices),
+            triangle_count: Some(triangles),
+            has_uv: Some(prims > 0 && has_uv),
+            has_normals: Some(prims > 0 && has_normals),
+            material_count: Some(materials),
+            analyzer: Some("gltf".into()),
+            ..Default::default()
+        });
     }
-
     if ext == "obj"
         && let Ok(content) = std::fs::read_to_string(file_path)
     {
-        let mut v_count = 0u64;
-        let mut vn_count = 0u64;
-        let mut vt_count = 0u64;
-        let mut f_count = 0u64;
-
+        let (mut v, mut vn, mut vt, mut triangles, mut faces) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("v ") || trimmed.starts_with("v\t") {
-                v_count += 1;
-            } else if trimmed.starts_with("vn ") || trimmed.starts_with("vn\t") {
-                vn_count += 1;
-            } else if trimmed.starts_with("vt ") || trimmed.starts_with("vt\t") {
-                vt_count += 1;
-            } else if trimmed.starts_with("f ") || trimmed.starts_with("f\t") {
-                f_count += 1;
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("v") => v += 1,
+                Some("vn") => vn += 1,
+                Some("vt") => vt += 1,
+                Some("f") => {
+                    faces += 1;
+                    triangles += (parts.count() as u64).saturating_sub(2);
+                }
+                _ => {}
             }
         }
-
-        let has_uv = vt_count > 0;
-        let has_normals = vn_count > 0;
-        // Topology is unchecked without Blender, so never report a perfect score
-        let score = if has_uv && has_normals {
-            90
-        } else if has_uv || has_normals {
-            80
-        } else {
-            70
-        };
-
-        return Ok((
-            AssetHealthReport {
-                id: dummy_id,
-                asset_id: dummy_id,
-                version_id: dummy_id,
-                overall_score: score,
-                geometry: HealthCheck {
-                    status: HealthStatus::Warning,
-                    details: format!(
-                        "Wavefront OBJ: {} vertices, {} faces. Topology not checked (Blender unavailable).",
-                        v_count, f_count
-                    ),
-                },
-                normals: HealthCheck {
-                    status: if has_normals {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: format!("{} normal vectors declared", vn_count),
-                },
-                uv: HealthCheck {
-                    status: if has_uv {
-                        HealthStatus::Ok
-                    } else {
-                        HealthStatus::Warning
-                    },
-                    details: format!("{} texture coordinates declared", vt_count),
-                },
-                materials: HealthCheck {
-                    status: HealthStatus::Warning,
-                    details: "MTL materials not checked (Blender unavailable)".into(),
-                },
-                created_at: now,
-            },
-            BlenderAnalysisJson {
-                vertex_count: Some(v_count),
-                face_count: Some(f_count),
-                has_uv: Some(has_uv),
-                has_normals: Some(has_normals),
-                overall_score: Some(score),
-                status: Some("Ok".into()),
-                ..Default::default()
-            },
-        ));
+        return Ok(MeshMetrics {
+            vertex_count: Some(v),
+            triangle_count: Some(triangles),
+            face_count: Some(faces),
+            has_uv: Some(vt > 0),
+            has_normals: Some(vn > 0),
+            analyzer: Some("obj".into()),
+            ..Default::default()
+        });
     }
-
     Err(LudiumError::ValidationError(format!(
         "Cannot analyze {} without Blender: only valid .glb and .obj files can be parsed directly. {}",
         file_path.display(),
         BLENDER_REQUIRED_HINT
     )))
+}
+
+/// Blender-free inspection of a GLB or OBJ file (no spec budget).
+pub fn analyze_fallback(file_path: &Path) -> Result<(AssetHealthReport, MeshMetrics)> {
+    let metrics = fallback_metrics(file_path)?;
+    let report = doctor_checks::build_report(Uuid::nil(), &metrics, &DoctorBudget::default());
+    Ok((report, metrics))
 }
 
 /// Fallback mesh repair for OBJ files welding duplicate vertices and dissolving degenerate faces
@@ -758,75 +624,6 @@ pub async fn resolve_asset_path(
     file_path.unwrap_or_else(|| PathBuf::from(format!("{}.glb", asset_id)))
 }
 
-/// Builds a health report from Blender's `analyze.py` output.
-fn report_from_blender_analysis(asset_id: Uuid, parsed: &BlenderAnalysisJson) -> AssetHealthReport {
-    let triangles = parsed.triangle_count.unwrap_or(0);
-    let non_manifold = parsed.non_manifold_edges.unwrap_or(0);
-    let holes = parsed.holes.unwrap_or(0);
-    let doubles = parsed.duplicate_vertices.unwrap_or(0);
-    let degenerate = parsed.degenerate_faces.unwrap_or(0);
-    let has_uv = parsed.has_uv.unwrap_or(false);
-    let materials = parsed.material_count.unwrap_or(0);
-
-    let (geom_status, score) = if triangles == 0 {
-        (HealthStatus::Fail, 0)
-    } else if non_manifold > 0 || degenerate > 0 || doubles > 0 || holes > 0 {
-        (HealthStatus::Warning, parsed.overall_score.unwrap_or(0))
-    } else {
-        (HealthStatus::Ok, parsed.overall_score.unwrap_or(0))
-    };
-
-    AssetHealthReport {
-        id: Uuid::new_v4(),
-        asset_id,
-        version_id: Uuid::new_v4(),
-        overall_score: score,
-        geometry: HealthCheck {
-            status: geom_status,
-            details: if triangles == 0 {
-                "No mesh geometry found in file".into()
-            } else {
-                format!(
-                    "Vertices: {}, Triangles: {}, Non-manifold edges: {}, Boundary edges: {}, Doubles: {}, Degenerate: {}",
-                    parsed.vertex_count.unwrap_or(0),
-                    triangles,
-                    non_manifold,
-                    holes,
-                    doubles,
-                    degenerate
-                )
-            },
-        },
-        normals: HealthCheck {
-            // analyze.py does not inspect normal orientation yet
-            status: HealthStatus::Warning,
-            details: "Normal orientation not checked by the analyzer".into(),
-        },
-        uv: HealthCheck {
-            status: if has_uv {
-                HealthStatus::Ok
-            } else {
-                HealthStatus::Warning
-            },
-            details: if has_uv {
-                "UV layers present on all meshes"
-            } else {
-                "At least one mesh has no UV layer"
-            }
-            .into(),
-        },
-        materials: HealthCheck {
-            status: if materials > 0 {
-                HealthStatus::Ok
-            } else {
-                HealthStatus::Warning
-            },
-            details: format!("Material slots: {}", materials),
-        },
-        created_at: Utc::now(),
-    }
-}
-
 /// What an inspection result depends on: the file (path, size, modification time) and the
 /// analyzer that produced it (Blender binary, or the built-in parser when `None`).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -849,60 +646,94 @@ impl InspectionKey {
     }
 }
 
-/// Recent inspection reports. The Asset Studio inspects the previewed asset every time it is
-/// selected, and with Blender installed each inspection is a multi-second headless run; an
-/// unchanged file gets the same report, so it is served from here.
+/// Reuse measurements for an unchanged mesh. Reports are rebuilt with the current asset spec.
 static INSPECTIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<InspectionKey, AssetHealthReport>>,
+    std::sync::Mutex<std::collections::HashMap<InspectionKey, Arc<MeshMetrics>>>,
 > = std::sync::LazyLock::new(Default::default);
 const MAX_CACHED_INSPECTIONS: usize = 256;
 
-fn cached_inspection(key: &InspectionKey) -> Option<AssetHealthReport> {
+fn cached_inspection(key: &InspectionKey) -> Option<Arc<MeshMetrics>> {
     let cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     cache.get(key).cloned()
 }
 
-fn cache_inspection(key: InspectionKey, report: &AssetHealthReport) {
+fn cache_inspection(key: InspectionKey, metrics: Arc<MeshMetrics>) {
     let mut cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= MAX_CACHED_INSPECTIONS {
         cache.clear();
     }
-    cache.insert(key, report.clone());
+    cache.insert(key, metrics);
 }
 
-/// Drops cached reports of `path` (called after the file is rewritten in place).
+/// Drops cached measurements of `path` (called after the file is rewritten in place).
 fn invalidate_inspections(path: &Path) {
     let mut cache = INSPECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|k, _| k.path != path);
 }
 
 /// Inspect asset mesh with Blender, or by parsing GLB/OBJ directly when Blender is not installed
+/// Inspects the asset's current version (or `file_path`). Reports on an asset version are
+/// stored with it (`report.version_id`); for other files `version_id` is nil.
 pub async fn inspect_asset(
     state: &AppState,
     asset_id: Uuid,
     file_path: Option<PathBuf>,
 ) -> Result<AssetHealthReport> {
-    let target_path = resolve_asset_path(state, asset_id, file_path).await;
-    require_model_file(asset_id, &target_path)?;
-
-    let blender = find_blender_binary_with_state(state).await;
-    let key = InspectionKey::new(&target_path, blender.as_deref());
-    if let Some(mut report) = key.as_ref().and_then(cached_inspection) {
-        report.asset_id = asset_id;
-        return Ok(report);
-    }
-    let report = analyze_model(asset_id, &target_path, blender.as_deref()).await?;
-    if let Some(key) = key {
-        cache_inspection(key, &report);
+    let source = resolve_model_source(state, asset_id, file_path).await?;
+    let mut report = analyze_model(state, asset_id, &source.path).await?;
+    report.version_id = source.version.as_ref().map(|v| v.id).unwrap_or_else(Uuid::nil);
+    if source.version.is_some() {
+        HealthReportRepository::save_health_report(state.storage.as_ref(), &report).await?;
     }
     Ok(report)
 }
 
+/// The stored report of the asset's current version, if it was ever inspected.
+pub async fn latest_health_report(
+    state: &AppState,
+    asset_id: Uuid,
+) -> Result<Option<AssetHealthReport>> {
+    let Some(version_id) = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .and_then(|a| a.current_version_id)
+    else {
+        return Ok(None);
+    };
+    HealthReportRepository::latest_health_report(state.storage.as_ref(), version_id).await
+}
+
+/// Stores `report` as the inspection of `version_id`.
+pub async fn store_health_report(
+    state: &AppState,
+    report: &mut AssetHealthReport,
+    version_id: Uuid,
+) -> Result<()> {
+    report.version_id = version_id;
+    HealthReportRepository::save_health_report(state.storage.as_ref(), report).await
+}
+
 async fn analyze_model(
+    state: &AppState,
     asset_id: Uuid,
     target_path: &Path,
-    blender: Option<&Path>,
 ) -> Result<AssetHealthReport> {
+    let blender = find_blender_binary_with_state(state).await;
+    let key = InspectionKey::new(target_path, blender.as_deref());
+    let metrics = if let Some(metrics) = key.as_ref().and_then(cached_inspection) {
+        metrics
+    } else {
+        let metrics = Arc::new(measure_model(target_path, blender.as_deref()).await?);
+        if let Some(key) = key {
+            cache_inspection(key, Arc::clone(&metrics));
+        }
+        metrics
+    };
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
+    let budget = DoctorBudget::from_spec(spec.as_ref());
+    Ok(doctor_checks::build_report(asset_id, &metrics, &budget))
+}
+
+async fn measure_model(target_path: &Path, blender: Option<&Path>) -> Result<MeshMetrics> {
     if let Some(blender_bin) = blender {
         let value = run_blender_script(
             blender_bin,
@@ -911,95 +742,237 @@ async fn analyze_model(
             &["--input".as_ref(), target_path.as_os_str()],
         )
         .await?;
-        let parsed: BlenderAnalysisJson = serde_json::from_value(value)
-            .map_err(|e| LudiumError::Parse(format!("Unexpected analyze.py output: {e}")))?;
-        return Ok(report_from_blender_analysis(asset_id, &parsed));
+        let mut metrics: MeshMetrics = serde_json::from_value(value)
+            .map_err(|error| LudiumError::Parse(format!("Unexpected analyze.py output: {error}")))?;
+        metrics.analyzer.get_or_insert_with(|| "blender".into());
+        return Ok(metrics);
     }
 
-    // Parsing reads the file synchronously: keep it off the async runtime threads
     let path = target_path.to_path_buf();
-    let (mut report, _) = tokio::task::spawn_blocking(move || analyze_fallback(&path))
+    tokio::task::spawn_blocking(move || fallback_metrics(&path))
         .await
-        .map_err(|e| LudiumError::Provider(format!("Mesh analysis task failed: {e}")))??;
-    report.asset_id = asset_id;
-    report.id = Uuid::new_v4();
-    report.version_id = Uuid::new_v4();
-    report.created_at = Utc::now();
-    Ok(report)
+        .map_err(|error| LudiumError::Provider(format!("Mesh analysis task failed: {error}")))?
 }
 
-/// Repair asset mesh with Blender (any supported format) or the built-in OBJ cleaner,
-/// then re-inspect the result so the report reflects the repaired file.
+/// The model file an operation reads, and the asset version it belongs to (if any).
+pub struct ModelSource {
+    pub path: PathBuf,
+    pub version: Option<AssetVersion>,
+}
+
+/// Resolves the file of an asset operation (an explicit path, else the current version) and
+/// finds the asset version that owns it.
+pub async fn resolve_model_source(
+    state: &AppState,
+    asset_id: Uuid,
+    file_path: Option<PathBuf>,
+) -> Result<ModelSource> {
+    let path = resolve_asset_path(state, asset_id, file_path).await;
+    require_model_file(asset_id, &path)?;
+    let canonical = path.canonicalize().ok();
+    let version = AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset_id)
+        .await?
+        .into_iter()
+        .find(|v| {
+            let vp = Path::new(&v.file_path);
+            vp == path || (canonical.is_some() && vp.canonicalize().ok() == canonical)
+        });
+    Ok(ModelSource { path, version })
+}
+
+/// Where a processing step writes. For an asset version: a new file in the project's
+/// `processed/<asset>` folder (it becomes the next version). For any other file: a sibling named
+/// `<stem>.<step>.<ext>`. The source file is never overwritten.
+async fn processing_output(
+    state: &AppState,
+    asset_id: Uuid,
+    source: &ModelSource,
+    step: &str,
+    ext: &str,
+) -> Result<PathBuf> {
+    if source.version.is_some() {
+        let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+            .await?
+            .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+        let next = AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset_id)
+            .await?
+            .len()
+            + 1;
+        let dir = state
+            .project_dir(asset.project_id)
+            .join("processed")
+            .join(asset_id.to_string());
+        tokio::fs::create_dir_all(&dir).await?;
+        let unique = Uuid::new_v4().simple().to_string();
+        Ok(dir.join(format!("v{next}_{step}_{}.{ext}", &unique[..8])))
+    } else {
+        let stem = source
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model");
+        Ok(source.path.with_file_name(format!("{stem}.{step}.{ext}")))
+    }
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+/// What a repair changed.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RepairStats {
+    pub doubles_removed: u64,
+    pub degenerate_dissolved: u64,
+    pub normals_recalculated: u64,
+    #[serde(default)]
+    pub loose_removed: u64,
+    #[serde(default)]
+    pub transforms_applied: u64,
+    #[serde(default)]
+    pub uv_unwrapped: u64,
+    #[serde(default)]
+    pub pivot_offset_removed: f64,
+}
+
+/// Repairs `input` into `output` with Blender (any supported format) or, without Blender, the
+/// built-in OBJ cleaner. `input` is left untouched.
+pub async fn repair_file(state: &AppState, input: &Path, output: &Path) -> Result<RepairStats> {
+    let ext = extension_of(input);
+    if let Some(blender_bin) = find_blender_binary_with_state(state).await {
+        let value = run_blender_script(
+            &blender_bin,
+            "repair.py",
+            "REPAIR",
+            &[
+                "--input".as_ref(),
+                input.as_os_str(),
+                "--output".as_ref(),
+                output.as_os_str(),
+            ],
+        )
+        .await?;
+        let parsed: BlenderRepairJson = serde_json::from_value(value)
+            .map_err(|e| LudiumError::Parse(format!("Unexpected repair.py output: {e}")))?;
+        if !output.is_file() {
+            return Err(LudiumError::Provider(format!(
+                "Blender repair reported success but wrote no file at {}",
+                output.display()
+            )));
+        }
+        let summary = parsed.repair_summary.unwrap_or_default();
+        Ok(RepairStats {
+            doubles_removed: summary.doubles_removed.unwrap_or(0),
+            degenerate_dissolved: summary.degenerate_dissolved.unwrap_or(0),
+            normals_recalculated: summary.normals_recalculated.unwrap_or(0),
+            loose_removed: summary.loose_removed.unwrap_or(0),
+            transforms_applied: summary.transforms_applied.unwrap_or(0),
+            uv_unwrapped: summary.uv_unwrapped.unwrap_or(0),
+            pivot_offset_removed: summary.pivot_offset_removed.unwrap_or(0.0),
+        })
+    } else if ext == "obj" {
+        tokio::fs::copy(input, output).await?;
+        let path = output.to_path_buf();
+        let (doubles, degen, norms) = tokio::task::spawn_blocking(move || repair_fallback_obj(&path))
+            .await
+            .map_err(|error| LudiumError::Provider(format!("Mesh repair task failed: {error}")))?;
+        Ok(RepairStats {
+            doubles_removed: doubles,
+            degenerate_dissolved: degen,
+            normals_recalculated: norms,
+            ..Default::default()
+        })
+    } else {
+        Err(LudiumError::ValidationError(format!(
+            "Repairing .{ext} files requires Blender. {BLENDER_REQUIRED_HINT}"
+        )))
+    }
+}
+
+/// Repairs the asset's current version (or `file_path`) and inspects the result.
+///
+/// For an asset version the repaired mesh becomes a new current version (`report.version_id`);
+/// the previous version stays available to switch back to. Any other file is repaired into a
+/// sibling `<stem>.repaired.<ext>`.
 pub async fn repair_asset(
     state: &AppState,
     asset_id: Uuid,
     file_path: Option<PathBuf>,
 ) -> Result<AssetHealthReport> {
-    let target_path = resolve_asset_path(state, asset_id, file_path).await;
-    require_model_file(asset_id, &target_path)?;
-    let ext = target_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let source = resolve_model_source(state, asset_id, file_path).await?;
+    let ext = extension_of(&source.path);
+    let output = processing_output(state, asset_id, &source, "repaired", &ext).await?;
+    let stats = repair_file(state, &source.path, &output).await?;
 
-    let (doubles, degen, norms) =
-        if let Some(blender_bin) = find_blender_binary_with_state(state).await {
-            // Keep the original extension so the repaired file can replace the source
-            let output_path = target_path.with_extension(format!("repaired.{ext}"));
-            let value = run_blender_script(
-                &blender_bin,
-                "repair.py",
-                "REPAIR",
-                &[
-                    "--input".as_ref(),
-                    target_path.as_os_str(),
-                    "--output".as_ref(),
-                    output_path.as_os_str(),
-                ],
-            )
-            .await?;
-            let parsed: BlenderRepairJson = serde_json::from_value(value)
-                .map_err(|e| LudiumError::Parse(format!("Unexpected repair.py output: {e}")))?;
-            if !output_path.is_file() {
-                return Err(LudiumError::Provider(format!(
-                    "Blender repair reported success but wrote no file at {}",
-                    output_path.display()
-                )));
-            }
-            tokio::fs::rename(&output_path, &target_path).await?;
-            let summary = parsed.repair_summary.unwrap_or_default();
-            (
-                summary.doubles_removed.unwrap_or(0),
-                summary.degenerate_dissolved.unwrap_or(0),
-                summary.normals_recalculated.unwrap_or(0),
-            )
-        } else if ext == "obj" {
-            let path = target_path.clone();
-            tokio::task::spawn_blocking(move || repair_fallback_obj(&path))
-                .await
-                .map_err(|e| LudiumError::Provider(format!("OBJ repair task failed: {e}")))?
-        } else {
-            return Err(LudiumError::ValidationError(format!(
-                "Repairing .{ext} files requires Blender. {BLENDER_REQUIRED_HINT}"
-            )));
-        };
-
-    // The file was rewritten: never serve the pre-repair report
-    invalidate_inspections(&target_path);
-    let mut report = inspect_asset(state, asset_id, Some(target_path)).await?;
-    let repair_note = format!(
-        "Repair: {doubles} duplicate vertices merged, {degen} degenerate faces dissolved."
-    );
-    report.geometry.details = format!("{repair_note} {}", report.geometry.details);
-    if doubles + degen > 0 && report.geometry.status == HealthStatus::Ok {
-        report.geometry.status = HealthStatus::Fixed;
+    invalidate_inspections(&output);
+    let mut report = inspect_asset(state, asset_id, Some(output.clone())).await?;
+    let mut changes = Vec::new();
+    if stats.transforms_applied > 0 {
+        changes.push("rotation/scale applied".to_string());
     }
-    if norms > 0 {
-        report.normals = HealthCheck {
-            status: HealthStatus::Fixed,
-            details: format!("Recalculated {norms} face normals outward."),
-        };
+    if stats.pivot_offset_removed > 0.0 {
+        changes.push(format!("pivot moved {:.2} m to the bottom center", stats.pivot_offset_removed));
+    }
+    if stats.doubles_removed > 0 {
+        changes.push(format!("{} vertices welded", stats.doubles_removed));
+    }
+    if stats.degenerate_dissolved > 0 {
+        changes.push(format!("{} degenerate faces dissolved", stats.degenerate_dissolved));
+    }
+    if stats.loose_removed > 0 {
+        changes.push(format!("{} loose vertices/edges removed", stats.loose_removed));
+    }
+    if stats.normals_recalculated > 0 {
+        changes.push("winding made consistent and outward".to_string());
+    }
+    if stats.uv_unwrapped > 0 {
+        changes.push("UVs unwrapped".to_string());
+    }
+    let summary = if changes.is_empty() {
+        "nothing to change".to_string()
+    } else {
+        changes.join(", ")
+    };
+
+    // A check that is fine now because of the repair is reported as Fixed
+    let fixed = |check: &mut HealthCheck, repaired: bool, what: &str| {
+        if repaired && check.status == HealthStatus::Ok {
+            check.status = HealthStatus::Fixed;
+            check.details = format!("Fixed: {what}. {}", check.details);
+        }
+    };
+    fixed(
+        &mut report.geometry,
+        stats.doubles_removed + stats.degenerate_dissolved + stats.loose_removed > 0,
+        "duplicate, degenerate and loose geometry cleaned up",
+    );
+    fixed(&mut report.normals, stats.normals_recalculated > 0, "winding recalculated");
+    fixed(
+        &mut report.transform,
+        stats.transforms_applied > 0 || stats.pivot_offset_removed > 0.0,
+        "transforms applied and pivot centered",
+    );
+    fixed(&mut report.uv, stats.uv_unwrapped > 0, "UVs unwrapped");
+    doctor_checks::rescore(&mut report);
+
+    if let Some(parent) = &source.version {
+        let version = asset_service::record_processing_step(
+            state,
+            parent,
+            &output,
+            format!("doctor.repair: {summary}; score {}", report.overall_score),
+            serde_json::to_value(stats).unwrap_or_default(),
+        )
+        .await?;
+        report.version_id = version.id;
+    } else {
+        report.geometry.details = format!("Repaired copy: {}. {}", output.display(), report.geometry.details);
+    }
+    if source.version.is_some() {
+        HealthReportRepository::save_health_report(state.storage.as_ref(), &report).await?;
     }
     Ok(report)
 }
@@ -1179,7 +1152,8 @@ ModelImporter:
     })
 }
 
-/// Decimate 3D asset mesh via ratio or target face count (requires Blender)
+/// Decimates the asset's current version (or `file_path`) via ratio or target face count
+/// (requires Blender). For an asset version the result becomes a new current version.
 pub async fn decimate_asset(
     state: &AppState,
     asset_id: Uuid,
@@ -1187,28 +1161,23 @@ pub async fn decimate_asset(
     target_faces: Option<u64>,
     file_path: Option<PathBuf>,
 ) -> Result<DecimateResult> {
-    let target_path = resolve_asset_path(state, asset_id, file_path).await;
-    require_model_file(asset_id, &target_path)?;
+    let source = resolve_model_source(state, asset_id, file_path).await?;
     let blender_bin = find_blender_binary_with_state(state).await.ok_or_else(|| {
         LudiumError::ValidationError(format!("Decimation requires Blender. {BLENDER_REQUIRED_HINT}"))
     })?;
 
-    let base_stem = target_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    let ext = target_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("glb");
-    let output_path = target_path.with_file_name(format!("{}_decimated.{}", base_stem, ext));
+    let ext = match extension_of(&source.path) {
+        e if e.is_empty() => "glb".to_string(),
+        e => e,
+    };
+    let output_path = processing_output(state, asset_id, &source, "decimated", &ext).await?;
     let effective_ratio = ratio.unwrap_or(0.5).clamp(0.01, 1.0);
 
     let ratio_arg = effective_ratio.to_string();
     let target_faces_arg = target_faces.map(|tf| tf.to_string());
     let mut args: Vec<&std::ffi::OsStr> = vec![
         "--input".as_ref(),
-        target_path.as_os_str(),
+        source.path.as_os_str(),
         "--output".as_ref(),
         output_path.as_os_str(),
         "--ratio".as_ref(),
@@ -1236,6 +1205,26 @@ pub async fn decimate_asset(
         )));
     }
 
+    let version_id = match &source.version {
+        Some(parent) => Some(
+            asset_service::record_processing_step(
+                state,
+                parent,
+                &output_path,
+                format!("doctor.decimate: {in_faces} -> {out_faces} faces"),
+                serde_json::json!({
+                    "ratio": effective_ratio,
+                    "target_faces": target_faces,
+                    "initial_faces": in_faces,
+                    "final_faces": out_faces,
+                }),
+            )
+            .await?
+            .id,
+        ),
+        None => None,
+    };
+
     let reduction_ratio = if in_faces > 0 {
         out_faces as f32 / in_faces as f32
     } else {
@@ -1252,40 +1241,94 @@ pub async fn decimate_asset(
         target_faces: target_faces.unwrap_or(out_faces),
         decimated_faces: out_faces,
         reduction_ratio,
+        version_id,
     })
 }
 
-/// Generate LODs (LOD0..LOD3) for an asset mesh (requires Blender)
+/// Default LOD ratios (LOD0..LOD3); override with the `lod_ratios` setting, e.g. "1,0.5,0.25,0.1".
+pub const DEFAULT_LOD_RATIOS: &[f32] = &[1.0, 0.5, 0.25, 0.1];
+
+/// LOD ratios from the `lod_ratios` setting, or the defaults. LOD0 is always 1.0.
+pub async fn lod_ratios(state: &AppState) -> Result<Vec<f32>> {
+    let Some(text) = SettingsRepository::get_setting(state.storage.as_ref(), "lod_ratios")
+        .await?
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return Ok(DEFAULT_LOD_RATIOS.to_vec());
+    };
+    parse_lod_ratios(&text)
+}
+
+pub fn parse_lod_ratios(text: &str) -> Result<Vec<f32>> {
+    let ratios = text
+        .split(',')
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .map(|r| r.parse::<f32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| LudiumError::ValidationError(format!("Invalid LOD ratios '{text}'")))?;
+    let valid = !ratios.is_empty()
+        && ratios[0] == 1.0
+        && ratios.iter().all(|r| *r > 0.0 && *r <= 1.0)
+        && ratios.windows(2).all(|w| w[1] < w[0]);
+    if !valid {
+        return Err(LudiumError::ValidationError(format!(
+            "LOD ratios must start at 1 and decrease, each in (0, 1]: '{text}'"
+        )));
+    }
+    Ok(ratios)
+}
+
+/// Generates LODs for the asset's current version (or `file_path`) with Blender. LODs of an
+/// asset version are stored with that version (replacing earlier ones).
 pub async fn generate_lods(
     state: &AppState,
     asset_id: Uuid,
     file_path: Option<PathBuf>,
 ) -> Result<LodGenerationResult> {
-    let target_path = resolve_asset_path(state, asset_id, file_path).await;
-    require_model_file(asset_id, &target_path)?;
+    let source = resolve_model_source(state, asset_id, file_path).await?;
     let blender_bin = find_blender_binary_with_state(state).await.ok_or_else(|| {
         LudiumError::ValidationError(format!("LOD generation requires Blender. {BLENDER_REQUIRED_HINT}"))
     })?;
+    let ratios = lod_ratios(state).await?;
 
-    let base_stem = target_path
+    let base_stem = source
+        .path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    let lods_dir = target_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("{}_lods", base_stem));
+        .unwrap_or("model")
+        .to_string();
+    let lods_dir = match &source.version {
+        Some(version) => {
+            let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+                .await?
+                .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+            state
+                .project_dir(asset.project_id)
+                .join("processed")
+                .join(asset_id.to_string())
+                .join(format!("v{}_lods", version.version_number))
+        }
+        None => source
+            .path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!("{base_stem}_lods")),
+    };
     tokio::fs::create_dir_all(&lods_dir).await?;
 
+    let ratios_arg = ratios.iter().map(f32::to_string).collect::<Vec<_>>().join(",");
     let value = run_blender_script(
         &blender_bin,
         "lod.py",
         "LOD",
         &[
             "--input".as_ref(),
-            target_path.as_os_str(),
+            source.path.as_os_str(),
             "--output-dir".as_ref(),
             lods_dir.as_os_str(),
+            "--ratios".as_ref(),
+            ratios_arg.as_ref(),
         ],
     )
     .await?;
@@ -1310,12 +1353,11 @@ pub async fn generate_lods(
         let ratio = item.get("ratio").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let faces = item.get("face_count").and_then(|v| v.as_u64()).unwrap_or(0);
         let verts = item.get("vertex_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        let level = match lod.to_uppercase().as_str() {
-            "LOD1" => 1,
-            "LOD2" => 2,
-            "LOD3" => 3,
-            _ => 0,
-        };
+        let level = lod
+            .to_uppercase()
+            .strip_prefix("LOD")
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or_else(|| LudiumError::Parse(format!("lod.py returned an unknown level '{lod}'")))?;
         lods.push(LodItem {
             lod,
             ratio,
@@ -1332,12 +1374,36 @@ pub async fn generate_lods(
         return Err(LudiumError::Provider("Blender produced no LOD levels".into()));
     }
 
+    if let Some(version) = &source.version {
+        let now = Utc::now();
+        let records: Vec<AssetLod> = lods
+            .iter()
+            .map(|l| AssetLod {
+                id: Uuid::new_v4(),
+                version_id: version.id,
+                level: l.level,
+                file_path: l.file_path.clone(),
+                ratio: l.ratio,
+                face_count: l.face_count,
+                vertex_count: l.vertex_count,
+                created_at: now,
+            })
+            .collect();
+        LodRepository::replace_lods(state.storage.as_ref(), version.id, &records).await?;
+    }
+
     Ok(LodGenerationResult {
         success: true,
         asset_id,
         lods,
         error: None,
+        version_id: source.version.as_ref().map(|v| v.id),
     })
+}
+
+/// LODs stored for a version, ordered by level.
+pub async fn list_version_lods(state: &AppState, version_id: Uuid) -> Result<Vec<AssetLod>> {
+    LodRepository::list_lods(state.storage.as_ref(), version_id).await
 }
 
 #[cfg(test)]
@@ -1377,12 +1443,14 @@ f 1/1/1 3/3/1 4/4/1
         let (report, json) = analyze_fallback(&obj_path).unwrap();
         let _ = std::fs::remove_file(&obj_path);
 
-        // Topology is not checked without Blender
-        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        // Topology, transforms and materials are not checked without Blender
+        assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert_eq!(report.transform.status, HealthStatus::NotChecked);
         assert_eq!(report.normals.status, HealthStatus::Ok);
         assert_eq!(report.uv.status, HealthStatus::Ok);
         assert_eq!(json.vertex_count, Some(4));
         assert_eq!(json.face_count, Some(2));
+        assert_eq!(json.triangle_count, Some(2));
         assert_eq!(report.overall_score, 90);
     }
 
@@ -1476,7 +1544,8 @@ f 1 3 2
         let _ = std::fs::remove_file(&glb_path);
 
         assert_eq!(report.overall_score, 90);
-        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert_eq!(json.analyzer.as_deref(), Some("gltf"));
         assert_eq!(json.vertex_count, Some(12));
         assert_eq!(json.triangle_count, Some(6));
         assert_eq!(json.has_uv, Some(true));
@@ -1671,13 +1740,17 @@ f -3 -2 -1
         let asset = Uuid::new_v4();
 
         let first = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
+        let key = InspectionKey::new(&path, None).unwrap();
+        let cached = cached_inspection(&key).unwrap();
         let again = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
-        assert_eq!(first.id, again.id, "unchanged file is served from the cache");
+        assert_eq!(first.uv.status, again.uv.status);
+        assert!(Arc::ptr_eq(&cached, &cached_inspection(&key).unwrap()));
 
         std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1 2 3\n").unwrap();
         let changed = inspect_asset(&state, asset, Some(path.clone())).await.unwrap();
+        let changed_key = InspectionKey::new(&path, None).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_ne!(changed.id, first.id, "a rewritten file is analyzed again");
+        assert!(!Arc::ptr_eq(&cached, &cached_inspection(&changed_key).unwrap()));
         assert_eq!(changed.uv.status, HealthStatus::Ok);
     }
 
@@ -1735,7 +1808,7 @@ f -3 -2 -1
 
         // Register a real GLB file as the asset's current version
         let model_path = work_dir.join("gladius.glb");
-        std::fs::write(&model_path, b"glTF      ").unwrap();
+        std::fs::write(&model_path, b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00").unwrap();
         asset_service::add_asset_version(
             &state,
             asset.id,
@@ -1791,5 +1864,315 @@ f -3 -2 -1
         }
 
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn test_parse_lod_ratios() {
+        assert_eq!(parse_lod_ratios("1, 0.5,0.2").unwrap(), vec![1.0, 0.5, 0.2]);
+        assert!(parse_lod_ratios("0.5,0.2").is_err(), "LOD0 must be the full mesh");
+        assert!(parse_lod_ratios("1,0.5,0.6").is_err(), "ratios must decrease");
+        assert!(parse_lod_ratios("1,0").is_err());
+        assert!(parse_lod_ratios("1,abc").is_err());
+    }
+
+    /// Project + asset with one generated version (with provenance) and a fake Blender.
+    #[cfg(unix)]
+    async fn versioned_asset() -> (AppState, ludium_core::domain::asset::Asset, AssetVersion, PathBuf) {
+        use crate::services::{asset_service, project_service};
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            asset_version::{Provenance, VersionSource},
+            project::ProjectStage,
+        };
+        use ludium_core::storage::sqlite::SqliteStorage;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("ludium-doctor-test-{}", Uuid::new_v4()));
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()))
+            .with_data_dir(dir.clone());
+        let blender = crate::test_support::fake_blender(&dir.join("bin"));
+        SettingsRepository::set_setting(state.storage.as_ref(), "blender_path", &blender.to_string_lossy())
+            .await
+            .unwrap();
+        let project = project_service::create_project(
+            &state,
+            "Tavern".into(),
+            String::new(),
+            GameEngine::Godot,
+            ProjectStage::Prototype,
+        )
+        .await
+        .unwrap();
+        let asset = asset_service::create_asset(
+            &state,
+            project.id,
+            "Barrel".into(),
+            AssetType::Prop,
+            AssetCategory::Props,
+        )
+        .await
+        .unwrap();
+        let model = dir.join("v1.glb");
+        std::fs::write(&model, b"glTF-raw").unwrap();
+        let v1 = asset_service::add_asset_version(
+            &state,
+            asset.id,
+            VersionSource::Generated,
+            model.to_string_lossy().into_owned(),
+            "glb".into(),
+            Some(Provenance {
+                id: Uuid::nil(),
+                version_id: Uuid::nil(),
+                generator: "trellis".into(),
+                model: "microsoft/TRELLIS-image-large".into(),
+                model_version: "rev".into(),
+                seed: Some(7),
+                prompt: "a barrel".into(),
+                asset_spec_version: 1,
+                reference_images: vec!["ref.png".into()],
+                generation_parameters: serde_json::json!({ "mode": "image_to_3d" }),
+                processing_pipeline: vec!["trellis.image_to_3d".into()],
+                created_at: Utc::now(),
+            }),
+        )
+        .await
+        .unwrap();
+        (state, asset, v1, dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_processing_steps_become_versions() {
+        use crate::services::asset_service;
+        let (state, asset, v1, dir) = versioned_asset().await;
+
+        // Repair: new current version, inherited provenance, parent file untouched
+        let report = repair_asset(&state, asset.id, None).await.unwrap();
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        let v2 = &versions[1];
+        assert_eq!(report.version_id, v2.version.id);
+        assert_eq!(v2.version.source, ludium_core::domain::asset_version::VersionSource::Optimized);
+        assert_eq!(std::fs::read(&v1.file_path).unwrap(), b"glTF-raw");
+        assert_eq!(std::fs::read(&v2.version.file_path).unwrap(), b"glTF-rawREPAIRED");
+        assert!(v2.version.file_path.contains("processed"));
+        let prov = v2.provenance.as_ref().unwrap();
+        assert_eq!((prov.seed, prov.generator.as_str()), (Some(7), "trellis"));
+        assert_eq!(prov.processing_pipeline[0], "trellis.image_to_3d");
+        assert!(
+            prov.processing_pipeline[1].starts_with("doctor.repair: rotation/scale applied, pivot moved 0.50 m"),
+            "{}",
+            prov.processing_pipeline[1]
+        );
+        assert!(prov.processing_pipeline[1].contains("4 vertices welded"));
+        let step = &prov.generation_parameters["processing_steps"][0];
+        assert_eq!(step["parent_version_id"], v1.id.to_string());
+        assert_eq!(step["details"]["doubles_removed"], 4);
+        assert_eq!(prov.generation_parameters["mode"], "image_to_3d");
+        assert_eq!(report.normals.status, HealthStatus::Fixed);
+        // The report is stored with the new version and is what the asset shows now
+        let stored = latest_health_report(&state, asset.id).await.unwrap().unwrap();
+        assert_eq!((stored.id, stored.version_id), (report.id, v2.version.id));
+        assert_eq!(stored.normals.status, HealthStatus::Fixed);
+
+        // Inspecting an outside file stores nothing and reports a nil version
+        let outside = dir.join("loose.glb");
+        std::fs::write(&outside, b"glTF-loose").unwrap();
+        let loose = inspect_asset(&state, asset.id, Some(outside)).await.unwrap();
+        assert!(loose.version_id.is_nil());
+        assert_eq!(latest_health_report(&state, asset.id).await.unwrap().unwrap().id, report.id);
+
+        // Decimate the repaired version: a third version whose pipeline has both steps
+        let dec = decimate_asset(&state, asset.id, Some(0.5), None, None).await.unwrap();
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        assert_eq!(versions.len(), 3);
+        assert_eq!(dec.version_id, Some(versions[2].version.id));
+        let pipeline = &versions[2].provenance.as_ref().unwrap().processing_pipeline;
+        assert_eq!(pipeline.len(), 3);
+        assert!(pipeline[2].starts_with("doctor.decimate: 100 -> 50"));
+
+        // LODs follow the configured ratios and are stored with the current version
+        SettingsRepository::set_setting(state.storage.as_ref(), "lod_ratios", "1,0.4,0.1").await.unwrap();
+        let lods = generate_lods(&state, asset.id, None).await.unwrap();
+        assert_eq!(lods.version_id, Some(versions[2].version.id));
+        let stored = list_version_lods(&state, versions[2].version.id).await.unwrap();
+        assert_eq!(stored.iter().map(|l| l.level).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(stored[1].ratio, 0.4);
+        assert!(stored.iter().all(|l| Path::new(&l.file_path).is_file()));
+        assert!(list_version_lods(&state, v1.id).await.unwrap().is_empty());
+
+        // Every step can be undone by switching back
+        let restored = asset_service::set_current_version(&state, asset.id, v1.id).await.unwrap();
+        assert_eq!(restored.current_version_id, Some(v1.id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_repair_of_outside_file_writes_a_sibling() {
+        use crate::services::asset_service;
+        let (state, asset, _v1, dir) = versioned_asset().await;
+        let outside = dir.join("imported.glb");
+        std::fs::write(&outside, b"glTF-outside").unwrap();
+
+        let report = repair_asset(&state, asset.id, Some(outside.clone())).await.unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"glTF-outside");
+        assert_eq!(std::fs::read(dir.join("imported.repaired.glb")).unwrap(), b"glTF-outsideREPAIRED");
+        assert!(report.geometry.details.contains("imported.repaired.glb"));
+        assert_eq!(asset_service::list_asset_versions(&state, asset.id).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Real Blender: `cargo test -p ludium-api real_blender -- --ignored` (needs Blender 4.x)
+    #[tokio::test]
+    #[ignore]
+    async fn test_real_blender_processing_chain() {
+        use crate::services::{asset_service, project_service};
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            asset_version::VersionSource,
+            project::ProjectStage,
+        };
+        use ludium_core::storage::sqlite::SqliteStorage;
+        use std::sync::Arc;
+
+        assert!(find_blender_binary().is_some(), "Blender is not installed");
+        let dir = std::env::temp_dir().join(format!("ludium-real-blender-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()))
+            .with_data_dir(dir.clone());
+        let project = project_service::create_project(
+            &state, "Real".into(), String::new(), GameEngine::Godot, ProjectStage::Prototype,
+        )
+        .await
+        .unwrap();
+        let asset = asset_service::create_asset(
+            &state, project.id, "Crate".into(), AssetType::Prop, AssetCategory::Props,
+        )
+        .await
+        .unwrap();
+        // A cube whose faces do not share vertices (24 vertices for 8 corners)
+        let mut obj = String::new();
+        let corners = [
+            [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+            [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
+        ];
+        let faces = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        for (fi, f) in faces.iter().enumerate() {
+            for &c in f {
+                let p = corners[c];
+                obj.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
+            }
+            let b = fi * 4;
+            obj.push_str(&format!("f {} {} {} {}\n", b + 1, b + 2, b + 3, b + 4));
+        }
+        let model = dir.join("crate.obj");
+        std::fs::write(&model, obj).unwrap();
+        asset_service::add_asset_version(
+            &state, asset.id, VersionSource::Generated, model.to_string_lossy().into_owned(), "obj".into(), None,
+        )
+        .await
+        .unwrap();
+
+        let report = repair_asset(&state, asset.id, None).await.unwrap();
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        let step = versions[1].provenance.as_ref().unwrap().processing_pipeline.last().unwrap().clone();
+        assert!(step.contains("16 vertices welded"), "{step}");
+        // Blender measured everything; the cube is clean after the repair
+        assert_eq!(report.geometry.status, HealthStatus::Fixed, "{}", report.geometry.details);
+        assert_eq!(report.uv.status, HealthStatus::Fixed, "{}", report.uv.details);
+        assert_eq!(report.metrics["analyzer"], "blender");
+        assert_eq!(report.metrics["holes"], 0);
+        let dec = decimate_asset(&state, asset.id, Some(0.5), None, None).await.unwrap();
+        assert!(dec.version_id.is_some());
+        let lods = generate_lods(&state, asset.id, None).await.unwrap();
+        assert_eq!(lods.lods.len(), DEFAULT_LOD_RATIOS.len());
+        let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
+        assert_eq!(versions.len(), 3);
+        assert!(versions.iter().all(|v| Path::new(&v.version.file_path).is_file()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Real Blender: every fixture of workers/blender/tests/make_fixtures.py gets the expected
+    /// verdict, and repair fixes what it can.
+    /// `cargo test -p ludium-api real_blender -- --ignored` (needs Blender 4.x)
+    #[tokio::test]
+    #[ignore]
+    async fn test_real_blender_fixture_verdicts() {
+        use crate::services::project_service;
+        use ludium_core::domain::{
+            asset::{AssetCategory, AssetType},
+            project::ProjectStage,
+        };
+        use ludium_core::storage::sqlite::SqliteStorage;
+        use std::sync::Arc;
+
+        let blender = find_blender_binary().expect("Blender is not installed");
+        let dir = std::env::temp_dir().join(format!("ludium-fixtures-{}", Uuid::new_v4()));
+        let script = get_blender_script_path("tests/make_fixtures.py");
+        let out = tokio::process::Command::new(&blender)
+            .args(["--background", "--python"])
+            .arg(&script)
+            .arg("--")
+            .arg(&dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("FIXTURES_OK"), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()))
+            .with_data_dir(dir.join("data"));
+        let project = project_service::create_project(
+            &state, "Fixtures".into(), String::new(), GameEngine::Godot, ProjectStage::Prototype,
+        )
+        .await
+        .unwrap();
+        let asset = asset_service::create_asset(
+            &state, project.id, "Fixture".into(), AssetType::Prop, AssetCategory::Props,
+        )
+        .await
+        .unwrap();
+        let inspect = |name: &str| {
+            let path = dir.join(name);
+            let state = &state;
+            async move { inspect_asset(state, asset.id, Some(path)).await.unwrap() }
+        };
+
+        let clean = inspect("clean.glb").await;
+        assert_eq!(clean.geometry.status, HealthStatus::Ok, "{}", clean.geometry.details);
+        assert_eq!(clean.normals.status, HealthStatus::Ok, "{}", clean.normals.details);
+        assert_eq!(clean.transform.status, HealthStatus::Ok, "{}", clean.transform.details);
+        assert_eq!(clean.uv.status, HealthStatus::Ok, "{}", clean.uv.details);
+        assert_eq!(clean.materials.status, HealthStatus::Warning, "no material on the plain cube");
+
+        let hole = inspect("hole.glb").await;
+        assert!(hole.geometry.details.contains("1 holes"), "{}", hole.geometry.details);
+        assert_eq!(inspect("inverted.glb").await.normals.status, HealthStatus::Fail);
+        let flipped = inspect("flipped_face.glb").await;
+        assert_eq!(flipped.normals.status, HealthStatus::Warning);
+        assert!(flipped.normals.details.contains("4 edges"), "{}", flipped.normals.details);
+        let crossing = inspect("intersecting.glb").await;
+        assert!(crossing.geometry.details.contains("self-intersecting"), "{}", crossing.geometry.details);
+        let dupes = inspect("duplicates.obj").await;
+        assert!(dupes.geometry.details.contains("2 duplicate vertices"), "{}", dupes.geometry.details);
+        assert_eq!(dupes.uv.status, HealthStatus::Fail);
+        let degenerate = inspect("degenerate.obj").await;
+        assert!(degenerate.geometry.details.contains("1 zero-area faces"), "{}", degenerate.geometry.details);
+        let scaled = inspect("scaled.glb").await;
+        assert_eq!(scaled.transform.status, HealthStatus::Warning, "{}", scaled.transform.details);
+        let textured = inspect("textured.glb").await;
+        assert_eq!(textured.materials.status, HealthStatus::Ok, "{}", textured.materials.details);
+        assert!(textured.materials.details.contains("512 px"));
+        assert!(textured.uv.details.contains("px/m"));
+
+        // Repair turns the defects into Fixed checks (outside files: repaired copy next to them)
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("inverted.glb"))).await.unwrap();
+        assert_eq!(repaired.normals.status, HealthStatus::Fixed, "{}", repaired.normals.details);
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("scaled.glb"))).await.unwrap();
+        assert_eq!(repaired.transform.status, HealthStatus::Fixed, "{}", repaired.transform.details);
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("duplicates.obj"))).await.unwrap();
+        assert_eq!(repaired.uv.status, HealthStatus::Fixed, "{}", repaired.uv.details);
+        assert!(repaired.overall_score > dupes.overall_score);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

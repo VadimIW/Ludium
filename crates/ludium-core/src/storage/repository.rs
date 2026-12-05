@@ -1,12 +1,15 @@
 use crate::domain::{
     art_style::ArtStyleGuide,
     asset::Asset,
-    asset_spec::AssetSpec,
-    asset_version::{AssetVersion, Provenance},
+    asset_spec::{AssetSpec, AssetSpecRevision},
+    asset_version::{AssetLod, AssetVersion, Provenance},
     conversation::ConversationMessage,
     gdd::{DesignGap, GameDesignDocument},
+    health::AssetHealthReport,
     job::Job,
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
+    project_memory::{Decision, ToolExecution},
+    reference::AssetReference,
 };
 use crate::error::Result;
 use async_trait::async_trait;
@@ -50,8 +53,22 @@ pub trait JobRepository: Send + Sync {
 #[async_trait]
 pub trait AssetSpecRepository: Send + Sync {
     async fn get_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetSpec>>;
-    /// Inserts or replaces the single spec of `spec.asset_id`.
-    async fn save_spec(&self, spec: &AssetSpec) -> Result<()>;
+    /// Inserts or replaces the current spec of `spec.asset_id` and records it as a new
+    /// revision. Returns the revision number.
+    async fn save_spec(&self, spec: &AssetSpec) -> Result<u32>;
+    /// Revision number of the current spec (0 when the asset has none)
+    async fn current_spec_version(&self, asset_id: Uuid) -> Result<u32>;
+    /// Oldest first
+    async fn list_spec_revisions(&self, asset_id: Uuid) -> Result<Vec<AssetSpecRevision>>;
+}
+
+#[async_trait]
+pub trait HealthReportRepository: Send + Sync {
+    async fn save_health_report(&self, report: &AssetHealthReport) -> Result<()>;
+    /// Newest report of a version
+    async fn latest_health_report(&self, version_id: Uuid) -> Result<Option<AssetHealthReport>>;
+    /// Newest first
+    async fn list_health_reports(&self, asset_id: Uuid) -> Result<Vec<AssetHealthReport>>;
 }
 
 #[async_trait]
@@ -73,6 +90,14 @@ pub trait AssetVersionRepository: Send + Sync {
     async fn list_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetVersion>>;
     async fn get_latest_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetVersion>>;
     async fn create_version(&self, version: &AssetVersion) -> Result<()>;
+}
+
+#[async_trait]
+pub trait LodRepository: Send + Sync {
+    /// Replaces every LOD of `version_id` with `lods`
+    async fn replace_lods(&self, version_id: Uuid, lods: &[AssetLod]) -> Result<()>;
+    /// Ordered by level
+    async fn list_lods(&self, version_id: Uuid) -> Result<Vec<AssetLod>>;
 }
 
 #[async_trait]
@@ -98,3 +123,23 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
 }
 
+
+#[async_trait]
+pub trait ProjectMemoryRepository: Send + Sync {
+    async fn save_decision(&self, decision: &Decision) -> Result<()>;
+    /// Oldest first
+    async fn list_decisions(&self, project_id: Uuid) -> Result<Vec<Decision>>;
+    async fn delete_decision(&self, id: Uuid) -> Result<()>;
+    async fn save_tool_execution(&self, execution: &ToolExecution) -> Result<()>;
+    /// Newest first, at most `limit`
+    async fn list_tool_executions(&self, project_id: Uuid, limit: u32) -> Result<Vec<ToolExecution>>;
+}
+
+#[async_trait]
+pub trait ReferenceRepository: Send + Sync {
+    async fn get_reference(&self, id: Uuid) -> Result<Option<AssetReference>>;
+    /// Oldest first
+    async fn list_references_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetReference>>;
+    async fn save_reference(&self, reference: &AssetReference) -> Result<()>;
+    async fn delete_reference(&self, id: Uuid) -> Result<()>;
+}

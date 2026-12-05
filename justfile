@@ -53,6 +53,12 @@ test-rust:
 test-web:
     cd app && npx tsc --noEmit
 
+# Run Python worker tests (stub workers, no GPU or model weights needed).
+# Needs fastapi, pillow, pydantic, uvicorn, python-multipart and workers/*/requirements-test.txt
+test-workers:
+    cd workers/trellis && python -m pytest -q
+    cd workers/image_gen && python -m pytest -q
+
 # Run all tests
 test: test-rust test-web
 

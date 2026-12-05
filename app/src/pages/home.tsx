@@ -28,6 +28,7 @@ import { useProjectStore } from "@/stores/project";
 import { useAssetStore } from "@/stores/asset";
 import { useGenerationStore } from "@/stores/generation";
 import { CreateProjectModal } from "@/components/CreateProjectModal";
+import { TERMINAL_JOB_STATUSES } from "@/lib/api";
 
 export function Home() {
   const navigate = useNavigate();
@@ -57,11 +58,10 @@ export function Home() {
     setIsCreateModalOpen(true);
   };
 
-  const generatingJobs = jobs.filter(
-    (j) => j.status === "Queued" || j.status === "Processing" || j.status === "GeneratingGeometry"
-  ).length;
-  const inReviewAssets = assets.filter((a) => a.status === "ReadyForReview").length;
-  const approvedAssets = assets.filter((a) => a.status === "Approved" || a.status === "MeshGenerated").length;
+  // Every job that has not finished (queued, downloading, generating, processing, validating)
+  const generatingJobs = jobs.filter((j) => !TERMINAL_JOB_STATUSES.includes(j.status)).length;
+  const inReviewAssets = assets.filter((a) => a.status === "Review").length;
+  const approvedAssets = assets.filter((a) => a.status === "Approved" || a.status === "Exported").length;
 
   const displayAssets = useMemo(
     () =>
