@@ -1,21 +1,18 @@
-import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
 import { Input } from "@/components/ui/input";
 import { Tabs } from "@/components/ui/tabs";
+import { PageHero, EmptyState } from "@/components/roman/ornaments";
+import { AssetArt } from "@/components/roman/AssetArt";
 import {
   Sparkles,
   FolderPlus,
-  Search,
   Filter,
   Grid,
   Columns3,
   ChevronLeft,
   ChevronRight,
-  ChevronDown,
-  Image as ImageIcon,
-  MoreVertical,
   Wrench,
   ShieldCheck,
   RefreshCw,
@@ -27,6 +24,13 @@ import {
   CheckCircle2,
   X,
   Share2,
+  Landmark,
+  Trees,
+  UserRound,
+  Amphora,
+  Swords,
+  Castle,
+  Flame,
 } from "lucide-react";
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useAssetStore } from "@/stores/asset";
@@ -35,6 +39,7 @@ import { useGenerationStore } from "@/stores/generation";
 import { LazyModelViewer3D } from "@/components/LazyModelViewer3D";
 import { ReferencePanel } from "@/components/ReferencePanel";
 import { HealthReportCard } from "@/components/HealthReportCard";
+import { statusLabel } from "@/lib/utils";
 import {
   api,
   type AssetHealthReport,
@@ -56,6 +61,8 @@ export function Assets() {
   const loadJobs = useGenerationStore((s) => s.loadJobs);
 
   const [activeCategory, setActiveCategory] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [activeSidebarTab, setActiveSidebarTab] = useState("generate");
   const [searchQuery, setSearchQuery] = useState("");
   const [variationPrompt, setVariationPrompt] = useState("");
@@ -190,36 +197,41 @@ export function Assets() {
   }, [currentProject, loadAssets]);
 
   const categories = [
-    { id: "all", label: "ALL ASSETS" },
-    { id: "environment", label: "ENVIRONMENT" },
-    { id: "characters", label: "CHARACTERS" },
-    { id: "props", label: "PROPS" },
-    { id: "architecture", label: "ARCHITECTURE" },
-    { id: "materials", label: "MATERIALS" },
-    { id: "vfx", label: "VFX" },
-    { id: "concepts", label: "CONCEPTS" },
+    { id: "all", label: "All assets", icon: Landmark },
+    { id: "environment", label: "Environment", icon: Trees },
+    { id: "characters", label: "Characters", icon: UserRound },
+    { id: "props", label: "Props", icon: Amphora },
+    { id: "weapons", label: "Weapons", icon: Swords },
+    { id: "architecture", label: "Architecture", icon: Columns3 },
+    { id: "buildings", label: "Buildings", icon: Castle },
+    { id: "vfx", label: "VFX", icon: Flame },
   ];
 
   const sidebarTabs = [
-    { id: "generate", label: "GENERATE" },
-    { id: "doctor", label: "DOCTOR & LODS" },
-    { id: "versions", label: "VERSIONS & PROVENANCE" },
+    { id: "generate", label: "Generate" },
+    { id: "doctor", label: "Doctor" },
+    { id: "versions", label: "Versions" },
   ];
 
-  const displayList = assets;
-  const filteredAssets = useMemo(
-    () =>
-      displayList.filter((a) => {
-        const matchesCat =
-          activeCategory === "all" ||
-          a.category.toLowerCase().includes(activeCategory.toLowerCase()) ||
-          a.asset_type.toLowerCase().includes(activeCategory.toLowerCase());
-        const matchesSearch =
-          !searchQuery || a.name.toLowerCase().includes(searchQuery.toLowerCase());
-        return matchesCat && matchesSearch;
-      }),
-    [displayList, activeCategory, searchQuery]
+  const matchesCategory = useCallback(
+    (a: { category: string; asset_type: string }, cat: string) =>
+      cat === "all" ||
+      a.category.toLowerCase().includes(cat.slice(0, 5)) ||
+      a.asset_type.toLowerCase().includes(cat.slice(0, 5)),
+    []
   );
+  const filteredAssets = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = assets.filter(
+      (a) =>
+        matchesCategory(a, activeCategory) &&
+        (statusFilter === "all" || a.status === statusFilter) &&
+        (!q || a.name.toLowerCase().includes(q) || a.style.toLowerCase().includes(q))
+    );
+    return [...list].sort((a, b) =>
+      sortBy === "name" ? a.name.localeCompare(b.name) : b.updated_at.localeCompare(a.updated_at)
+    );
+  }, [assets, activeCategory, searchQuery, statusFilter, sortBy, matchesCategory]);
 
   const activePreviewAsset = selectedAsset || filteredAssets[0];
 
@@ -549,89 +561,110 @@ export function Assets() {
   };
 
   return (
-    <div className="flex h-full overflow-hidden bg-obsidian text-marble">
+    <div className="flex h-full overflow-hidden text-marble">
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 border-r border-bronze/20">
-        <header className="p-8 pb-4 border-b border-bronze/20 bg-obsidian-lighter">
-          <div className="flex flex-wrap justify-between items-start gap-4 mb-6">
-            <div>
-              <h1 className="text-3xl font-display font-bold text-gold tracking-wider">ASSET STUDIO</h1>
-              <p className="text-sm text-marble-dim mt-1">Build Legendary Worlds</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                variant="secondary"
-                onClick={handleScanProjectAssets}
-                disabled={isScanning}
-                className="border-bronze/40 text-marble hover:text-gold"
-                title="Scan game project directory for .glb, .gltf, .fbx, .obj models"
-              >
-                <FolderSearch className={`h-4 w-4 mr-2 ${isScanning ? 'animate-spin' : ''}`} />
-                {isScanning ? 'Scanning...' : 'Scan Project Assets'}
-              </Button>
-              <Button variant="secondary" onClick={handleCreateAsset}>
-                <FolderPlus className="h-4 w-4 mr-2" />
-                New Asset
-              </Button>
-              <Button variant="primary" onClick={handleOpenPlan} disabled={!currentProject}>
-                <Sparkles className="h-4 w-4 mr-2" />
-                Plan from GDD
-              </Button>
-            </div>
-          </div>
-          
-          <div className="overflow-x-auto">
-            <Tabs tabs={categories} activeTab={activeCategory} onTabChange={setActiveCategory} className="min-w-max" />
+      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto">
+        <div className="space-y-4 px-6 pt-6">
+          <PageHero
+            eyebrow="Asset Studio"
+            title="Build legendary worlds"
+            subtitle="Plan assets from the design, generate them from reference images, inspect, version and ship them to your engine."
+            actions={
+              <>
+                <Button variant="primary" onClick={handleOpenPlan} disabled={!currentProject}>
+                  <Sparkles className="h-4 w-4" />
+                  Plan from GDD
+                </Button>
+                <Button variant="secondary" onClick={handleCreateAsset} disabled={!currentProject}>
+                  <FolderPlus className="h-4 w-4 text-gold" />
+                  New asset
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={handleScanProjectAssets}
+                  disabled={isScanning}
+                  title="Scan the game project for .glb, .gltf, .fbx and .obj models"
+                >
+                  <FolderSearch className={`h-4 w-4 text-gold ${isScanning ? "animate-spin" : ""}`} />
+                  {isScanning ? "Scanning…" : "Import from project"}
+                </Button>
+              </>
+            }
+          />
+
+          <div className="flex flex-wrap gap-2">
+            {categories.map((c) => {
+              const Icon = c.icon;
+              const active = activeCategory === c.id;
+              const count = assets.filter((a) => matchesCategory(a, c.id)).length;
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => setActiveCategory(c.id)}
+                  className={`flex items-center gap-2 rounded-sm border px-3 py-2 text-xs uppercase tracking-[0.14em] font-display transition-colors ${
+                    active
+                      ? "border-gold/50 bg-gradient-to-b from-crimson to-burgundy text-marble"
+                      : "border-bronze/25 bg-obsidian/50 text-marble-dim hover:border-gold/40 hover:text-marble"
+                  }`}
+                >
+                  <Icon className={`h-4 w-4 ${active ? "text-gold-light" : "text-gold/70"}`} strokeWidth={1.6} />
+                  {c.label}
+                  <span className={active ? "text-gold-light" : "text-stone"}>{count}</span>
+                </button>
+              );
+            })}
           </div>
 
           {scanMessage && (
-            <div className="mt-3 p-2.5 rounded bg-obsidian border border-gold/40 text-xs text-gold flex items-center justify-between font-mono">
+            <div className="flex items-center justify-between rounded-sm border border-gold/40 bg-obsidian/70 px-3 py-2 text-xs text-gold-light">
               <span>{scanMessage}</span>
               <button onClick={() => setScanMessage(null)} className="text-marble-dim hover:text-marble">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
-        </header>
+        </div>
 
-        <div className="p-6 border-b border-bronze/10 bg-obsidian-light/30 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-3 flex-1">
-            <div className="relative w-64">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-marble-dim" />
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+          <div className="flex flex-1 flex-wrap items-center gap-3">
+            <div className="w-56">
               <Input
-                placeholder="Search assets..."
+                isSearch
+                placeholder="Search by name or style…"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 bg-obsidian border-bronze/30"
               />
             </div>
-            <Button variant="secondary" size="sm" className="bg-obsidian">
-              <Filter className="h-4 w-4 mr-2" />
-              Type <ChevronDown className="h-3 w-3 ml-2" />
-            </Button>
-            <Button variant="secondary" size="sm" className="bg-obsidian">
-              Style <ChevronDown className="h-3 w-3 ml-2" />
-            </Button>
-            <Button variant="secondary" size="sm" className="bg-obsidian">
-              Status <ChevronDown className="h-3 w-3 ml-2" />
-            </Button>
+            <label className="flex items-center gap-2 text-xs text-marble-dim">
+              <Filter className="h-3.5 w-3.5 text-gold/70" />
+              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="field h-10 w-40 py-0">
+                <option value="all">All statuses</option>
+                {["Planned", "SpecReady", "Generating", "Processing", "Review", "Approved", "Exported"].map((st) => (
+                  <option key={st} value={st}>{st}</option>
+                ))}
+              </select>
+            </label>
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as "recent" | "name")} className="field h-10 w-44 py-0">
+              <option value="recent">Recently updated</option>
+              <option value="name">Name A–Z</option>
+            </select>
           </div>
           <div className="flex items-center gap-4">
-            <span className="text-xs font-semibold text-marble-dim tracking-wider">
-              {filteredAssets.length} ASSETS
+            <span className="engraved text-[10px] text-marble-dim">
+              {filteredAssets.length} of {assets.length} assets
             </span>
-            <div className="flex bg-obsidian rounded border border-bronze/30">
+            <div className="flex rounded-sm border border-bronze/30 bg-obsidian/70">
               <button
                 onClick={() => setViewMode("grid")}
-                className={`p-2 transition-colors ${viewMode === "grid" ? "text-gold bg-obsidian-light" : "text-marble-dim hover:text-marble"}`}
-                title="Grid View"
+                className={`p-2 transition-colors ${viewMode === "grid" ? "bg-gold/10 text-gold" : "text-marble-dim hover:text-marble"}`}
+                title="Grid view"
               >
                 <Grid className="h-4 w-4" />
               </button>
               <button
                 onClick={() => setViewMode("kanban")}
-                className={`p-2 transition-colors ${viewMode === "kanban" ? "text-gold bg-obsidian-light" : "text-marble-dim hover:text-marble"}`}
-                title="Kanban Board View"
+                className={`p-2 transition-colors ${viewMode === "kanban" ? "bg-gold/10 text-gold" : "text-marble-dim hover:text-marble"}`}
+                title="Pipeline board"
               >
                 <Columns3 className="h-4 w-4" />
               </button>
@@ -641,42 +674,49 @@ export function Assets() {
 
         {viewMode === "grid" ? (
           <div className="flex-1 overflow-y-auto p-6">
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-              {filteredAssets.map((asset) => (
-                <Card
-                  key={asset.id}
-                  onClick={() => setSelectedAsset(asset as any)}
-                  className={`group overflow-hidden cursor-pointer relative transition-all ${
-                    activePreviewAsset?.id === asset.id ? 'border-gold shadow-[0_0_12px_rgba(212,175,55,0.25)]' : ''
-                  }`}
-                >
-                  <div className="aspect-square bg-obsidian flex items-center justify-center border-b border-bronze/20 relative">
-                    <ImageIcon className="h-16 w-16 text-stone/20 group-hover:scale-110 transition-transform duration-500" />
-                    
-                    {/* Hover Overlay */}
-                    <div className="absolute inset-0 bg-obsidian/80 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2">
-                      <Button variant="primary" size="sm" className="w-32">Select Asset</Button>
+            {filteredAssets.length === 0 ? (
+              <EmptyState
+                title={assets.length ? "No asset matches these filters" : "The registry is empty"}
+                hint={assets.length ? "Clear the search or pick another category." : "Plan assets from the GDD, add one by hand, or import the models already in your game project."}
+                action={!assets.length && currentProject ? <Button onClick={handleOpenPlan}><Sparkles className="h-4 w-4" />Plan from GDD</Button> : undefined}
+              />
+            ) : (
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 2xl:grid-cols-4">
+              {filteredAssets.map((asset, i) => {
+                const isSelected = activePreviewAsset?.id === asset.id;
+                return (
+                  <button
+                    key={asset.id}
+                    type="button"
+                    onClick={() => setSelectedAsset(asset as any)}
+                    className={`group relative overflow-hidden rounded-md border bg-obsidian-light text-left transition-all animate-fade-up hover:-translate-y-0.5 ${
+                      isSelected
+                        ? "border-gold/80 shadow-[0_0_0_1px_rgba(212,175,55,0.4),0_14px_34px_-14px_rgba(212,175,55,0.45)]"
+                        : "border-gold/15 hover:border-gold/45"
+                    }`}
+                    style={{ animationDelay: `${Math.min(i, 12) * 30}ms` }}
+                  >
+                    <AssetArt category={asset.category} className="aspect-[4/3] transition-transform duration-500 group-hover:scale-[1.03]" />
+                    <div className="absolute left-2 top-2">
+                      <Badge variant={asset.status} className="bg-obsidian/80 backdrop-blur-sm">{statusLabel(asset.status)}</Badge>
                     </div>
-                  </div>
-                  <CardHeader className="p-4">
-                    <div className="flex justify-between items-start mb-1">
-                      <CardTitle className="text-sm truncate">{asset.name}</CardTitle>
-                      <button className="text-marble-dim hover:text-gold">
-                        <MoreVertical className="h-4 w-4" />
-                      </button>
+                    {isSelected && (
+                      <div className="absolute right-2 top-2 grid h-6 w-6 place-items-center rounded-full border border-gold/70 bg-obsidian/80">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-gold" />
+                      </div>
+                    )}
+                    <div className="space-y-1 p-3">
+                      <div className="truncate font-display text-sm font-semibold text-marble">{asset.name}</div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-marble-dim">
+                        <span className="truncate">{asset.category} · {asset.asset_type}</span>
+                        {asset.reusable && <span className="shrink-0 text-gold/80">Reusable</span>}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 mt-2">
-                      <Chip type={asset.category === "Environment" ? "environment" : asset.category === "Characters" ? "character" : "ui"}>
-                        {asset.category}
-                      </Chip>
-                      <Badge variant={asset.status.toLowerCase() as any} className="text-[10px] py-0">
-                        {asset.status.toUpperCase()}
-                      </Badge>
-                    </div>
-                  </CardHeader>
-                </Card>
-              ))}
+                  </button>
+                );
+              })}
             </div>
+            )}
           </div>
         ) : (
           /* Kanban Board View */
@@ -701,11 +741,11 @@ export function Assets() {
                         setDraggedAssetId(null);
                       }
                     }}
-                    className={`w-72 flex flex-col rounded-lg border-t-2 ${col.color} border-bronze/20 bg-obsidian/60 p-3 h-full`}
+                    className={`panel w-72 flex flex-col border-t-2 ${col.color} p-3 h-full`}
                   >
                     {/* Column Header */}
                     <div className="flex items-center justify-between pb-3 border-b border-bronze/15 mb-3 px-1">
-                      <span className="text-xs font-bold tracking-wider text-marble uppercase">
+                      <span className="engraved text-[10px] text-marble">
                         {col.label}
                       </span>
                       <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-obsidian-lighter text-gold border border-bronze/30">
@@ -798,8 +838,8 @@ export function Assets() {
       </div>
 
       {/* Asset Preview Sidebar */}
-      <div className="w-[360px] flex flex-col bg-obsidian-lighter shrink-0 overflow-y-auto">
-        <div className="aspect-square bg-obsidian border-b border-bronze/20 flex items-center justify-center relative overflow-hidden">
+      <div className="m-6 ml-0 flex w-[380px] shrink-0 flex-col overflow-y-auto panel">
+        <div className="relative flex aspect-square shrink-0 items-center justify-center overflow-hidden rounded-t-[13px] border-b border-gold/15 bg-obsidian">
           <LazyModelViewer3D
             modelData={activeModel}
             assetName={activePreviewAsset?.name}
@@ -812,13 +852,13 @@ export function Assets() {
           />
         </div>
         
-        <div className="p-6 border-b border-bronze/20 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xl font-display font-bold truncate">
+        <div className="space-y-4 border-b border-gold/15 p-5">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="truncate font-display text-xl font-bold text-marble-metal">
               {activePreviewAsset?.name || "No asset selected"}
             </h2>
             {activePreviewAsset && (
-              <Badge variant="online">{activePreviewAsset.status.toUpperCase()}</Badge>
+              <Badge variant={activePreviewAsset.status}>{statusLabel(activePreviewAsset.status)}</Badge>
             )}
           </div>
           <div className="flex gap-2">
@@ -833,16 +873,16 @@ export function Assets() {
             <Button
               variant="secondary"
               onClick={() => setActiveSidebarTab("versions")}
-              className="flex-1 border-gold/40 text-gold hover:bg-gold/10 gap-1.5"
+              className="flex-1 gap-1.5"
             >
-              <GitBranch className="w-4 h-4" />
-              Variations ({versions.length})
+              <GitBranch className="w-4 h-4 text-gold" />
+              History ({versions.length})
             </Button>
           </div>
         </div>
 
         <div className="border-b border-bronze/20">
-          <Tabs tabs={sidebarTabs} activeTab={activeSidebarTab} onTabChange={setActiveSidebarTab} className="px-6" />
+          <Tabs tabs={sidebarTabs} activeTab={activeSidebarTab} onTabChange={setActiveSidebarTab} className="px-3" />
         </div>
 
         <div className="p-6 space-y-6 flex-1">
@@ -851,7 +891,7 @@ export function Assets() {
             <div className="space-y-4">
               <div className="p-3 bg-obsidian border border-bronze/30 rounded space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-marble-dim uppercase">
+                  <span className="engraved text-[10px] text-marble-dim">
                     Specification{specVersion > 0 && <span className="ml-1.5 font-mono normal-case text-stone">rev {specVersion}</span>}
                   </span>
                   <button
@@ -878,7 +918,7 @@ export function Assets() {
                 ) : (
                   <p className="text-xs text-marble-dim">No specification yet.</p>
                 )}
-                {specError && <p className="text-xs text-crimson font-mono break-words">{specError}</p>}
+                {specError && <p className="text-xs text-crimson-light font-mono break-words">{specError}</p>}
               </div>
 
                 {activePreviewAsset && (
@@ -916,7 +956,7 @@ export function Assets() {
                   <div className="h-1.5 bg-obsidian-light rounded overflow-hidden">
                     <div className="h-full bg-gold transition-all" style={{ width: `${Math.round(activeAssetJob.progress * 100)}%` }} />
                   </div>
-                  <button type="button" onClick={handleCancelGeneration} className="text-[11px] text-crimson hover:underline">
+                  <button type="button" onClick={handleCancelGeneration} className="text-[11px] text-crimson-light hover:underline">
                     Cancel generation
                   </button>
                 </div>
@@ -1231,7 +1271,7 @@ export function Assets() {
 
             <div className="flex-1 overflow-y-auto space-y-2 text-xs">
               {isPlanning && <p className="text-marble-dim">The AI is reading the design document...</p>}
-              {planError && <p className="text-crimson font-mono break-words">{planError}</p>}
+              {planError && <p className="text-crimson-light font-mono break-words">{planError}</p>}
               {!isPlanning && !planError && planItems.length === 0 && (
                 <p className="text-marble-dim">No new assets proposed: the registry already covers the design.</p>
               )}

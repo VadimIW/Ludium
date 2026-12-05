@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Tabs } from '@/components/ui/tabs';
+import { PageHero } from '@/components/roman/ornaments';
 import { useProjectStore } from '@/stores/project';
 import { useGenerationStore } from '@/stores/generation';
 import {
@@ -27,10 +28,10 @@ import {
 } from '@/lib/api';
 
 const SETTINGS_TABS = [
-  { id: 'project', label: 'PROJECT' },
-  { id: 'llm', label: 'AI & LLM (QWEN 262K)' },
-  { id: 'generation', label: '3D WORKERS (TRELLIS)' },
-  { id: 'blender', label: 'BLENDER & DOCTOR' },
+  { id: 'project', label: 'Project' },
+  { id: 'llm', label: 'AI & LLM' },
+  { id: 'generation', label: '3D Workers' },
+  { id: 'blender', label: 'Blender & Doctor' },
 ];
 
 export default function Settings() {
@@ -216,33 +217,27 @@ export default function Settings() {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-8 space-y-8 bg-obsidian text-marble">
-      {/* Page Header */}
-      <div className="flex items-center justify-between border-b border-bronze/20 pb-6">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="font-display text-3xl font-bold text-gold tracking-wider">
-              SETTINGS &amp; CONFIGURATION
-            </h1>
-            <Badge variant="draft">RTX 4080 RUNTIME</Badge>
-          </div>
-          <p className="text-sm text-marble-dim mt-1">
-            Local Ollama LLM (Qwen3.5-9B 262k), Microsoft TRELLIS lazy worker, and GPU Task Scheduler.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          {saveSuccess && (
-            <div className="flex items-center gap-1 text-sm text-laurel font-medium">
-              <CheckCircle2 className="h-4 w-4" />
-              Settings saved!
-            </div>
-          )}
-          <Button variant="primary" onClick={handleSave} disabled={isSaving}>
-            <Save className="h-4 w-4 mr-2" />
-            {isSaving ? 'Saving...' : 'Save Changes'}
-          </Button>
-        </div>
-      </div>
+    <div className="flex-1 overflow-y-auto">
+     <div className="mx-auto max-w-[1200px] space-y-6 p-6">
+      <PageHero
+        eyebrow="Settings"
+        title="The tabularium"
+        subtitle="Project identity, the language model that drives the assistant, the 3D workers and Blender for the Asset Doctor."
+        actions={
+          <>
+            <Button variant="primary" onClick={handleSave} disabled={isSaving}>
+              <Save className="h-4 w-4" />
+              {isSaving ? 'Saving…' : 'Save changes'}
+            </Button>
+            {saveSuccess && (
+              <span className="flex items-center gap-1.5 text-sm font-medium text-laurel animate-fade-up">
+                <CheckCircle2 className="h-4 w-4" />
+                Settings saved
+              </span>
+            )}
+          </>
+        }
+      />
 
       {/* Tabs */}
       <Tabs tabs={SETTINGS_TABS} activeTab={activeTab} onTabChange={setActiveTab} />
@@ -250,38 +245,37 @@ export default function Settings() {
       {/* Tab: Project Settings */}
       {activeTab === 'project' && (
         <div className="space-y-6 max-w-4xl">
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader>
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Folder className="h-5 w-5" />
                 Project Identity &amp; Target Engine
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-marble-dim uppercase">Project Title</label>
+                <label className="engraved text-[10px] text-marble-dim">Project Title</label>
                 <Input
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
                   placeholder="e.g. Imperial Conquest"
-                  className="bg-obsidian border-bronze/30 text-marble"
                 />
               </div>
 
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-marble-dim uppercase">Project Description &amp; Lore Hook</label>
+                <label className="engraved text-[10px] text-marble-dim">Project Description &amp; Lore Hook</label>
                 <textarea
                   value={projectDesc}
                   onChange={(e) => setProjectDesc(e.target.value)}
                   rows={3}
                   placeholder="Briefly describe the game universe..."
-                  className="w-full bg-obsidian border border-bronze/30 rounded-md p-3 text-sm focus:outline-none focus:border-gold resize-none text-marble"
+                  className="field resize-none leading-relaxed"
                 />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Target Engine</label>
+                  <label className="engraved text-[10px] text-marble-dim">Target Engine</label>
                   <select
                     value={engine}
                     onChange={(e) => setEngine(e.target.value as GameEngine)}
@@ -295,7 +289,7 @@ export default function Settings() {
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Project Stage</label>
+                  <label className="engraved text-[10px] text-marble-dim">Project Stage</label>
                   <select
                     value={stage}
                     onChange={(e) => setStage(e.target.value as ProjectStage)}
@@ -311,22 +305,22 @@ export default function Settings() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Engine Project Path</label>
+                  <label className="engraved text-[10px] text-marble-dim">Engine Project Path</label>
                   <Input
                     value={projectPath}
                     onChange={(e) => setProjectPath(e.target.value)}
                     placeholder="e.g. C:/Projects/MyGame"
-                    className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                    className="font-mono text-xs"
                   />
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Export Assets Path</label>
+                  <label className="engraved text-[10px] text-marble-dim">Export Assets Path</label>
                   <Input
                     value={assetsPath}
                     onChange={(e) => setAssetsPath(e.target.value)}
                     placeholder="e.g. C:/Projects/MyGame/assets/3d"
-                    className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                    className="font-mono text-xs"
                   />
                 </div>
               </div>
@@ -339,9 +333,9 @@ export default function Settings() {
       {activeTab === 'llm' && (
         <div className="space-y-6 max-w-4xl">
           {/* AI Profiles */}
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Zap className="h-5 w-5" />
                 AI Runtime Profiles (GPU Memory Management)
               </CardTitle>
@@ -435,9 +429,9 @@ export default function Settings() {
           </Card>
 
           {/* 8-Step Runtime Health Check */}
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Activity className="h-5 w-5" />
                 Runtime Health Diagnostic (8-Step Pre-Flight)
               </CardTitle>
@@ -496,9 +490,9 @@ export default function Settings() {
           </Card>
 
           {/* Provider Details */}
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader>
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Bot className="h-5 w-5" />
                 Ollama Endpoint &amp; Model Configuration
               </CardTitle>
@@ -506,7 +500,7 @@ export default function Settings() {
             <CardContent className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">LLM Provider</label>
+                  <label className="engraved text-[10px] text-marble-dim">LLM Provider</label>
                   <select
                     value={llmProvider}
                     onChange={(e) => setLlmProvider(e.target.value)}
@@ -519,23 +513,22 @@ export default function Settings() {
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">Model Name</label>
+                  <label className="engraved text-[10px] text-marble-dim">Model Name</label>
                   <Input
                     value={llmModel}
                     onChange={(e) => setLlmModel(e.target.value)}
                     placeholder="qwen3.5:9b"
-                    className="bg-obsidian border-bronze/30 text-marble"
                   />
                 </div>
               </div>
 
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-marble-dim uppercase">Ollama Endpoint URL</label>
+                <label className="engraved text-[10px] text-marble-dim">Ollama Endpoint URL</label>
                 <Input
                   value={llmEndpoint}
                   onChange={(e) => setLlmEndpoint(e.target.value)}
                   placeholder="http://localhost:11434"
-                  className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                  className="font-mono text-xs"
                 />
                 <p className="text-[11px] text-marble-dim">
                   {llmProvider === 'ollama'
@@ -562,7 +555,7 @@ export default function Settings() {
               {llmProvider === 'ollama' && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-marble-dim uppercase">Reasoning (thinking)</label>
+                    <label className="engraved text-[10px] text-marble-dim">Reasoning (thinking)</label>
                     <select
                       value={llmThink}
                       onChange={(e) => setLlmThink(e.target.value)}
@@ -573,13 +566,13 @@ export default function Settings() {
                     </select>
                   </div>
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-marble-dim uppercase">Context size (tokens)</label>
+                    <label className="engraved text-[10px] text-marble-dim">Context size (tokens)</label>
                     <Input
                       type="number"
                       value={llmContextSize}
                       onChange={(e) => setLlmContextSize(e.target.value)}
                       placeholder="262144 (AI profile default)"
-                      className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                      className="font-mono text-xs"
                     />
                   </div>
                 </div>
@@ -587,13 +580,13 @@ export default function Settings() {
 
               {llmProvider !== 'ollama' && (
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-marble-dim uppercase">API Key (if required)</label>
+                  <label className="engraved text-[10px] text-marble-dim">API Key (if required)</label>
                   <Input
                     type="password"
                     value={llmApiKey}
                     onChange={(e) => setLlmApiKey(e.target.value)}
                     placeholder="Enter API key for cloud provider"
-                    className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                    className="font-mono text-xs"
                   />
                 </div>
               )}
@@ -605,9 +598,9 @@ export default function Settings() {
       {/* Tab: 3D Workers (TRELLIS) */}
       {activeTab === 'generation' && (
         <div className="space-y-6 max-w-4xl">
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Server className="h-5 w-5" />
                 Microsoft TRELLIS Worker (Official Image-Conditioned Pipeline)
               </CardTitle>
@@ -670,7 +663,7 @@ export default function Settings() {
               </div>
 
               <div className="space-y-2 pt-2">
-                <label className="text-xs font-semibold text-marble-dim uppercase">Maximum GPU VRAM Allocation (GB)</label>
+                <label className="engraved text-[10px] text-marble-dim">Maximum GPU VRAM Allocation (GB)</label>
                 <div className="flex items-center gap-4">
                   <Input
                     type="number"
@@ -693,21 +686,21 @@ export default function Settings() {
       {/* Tab: Blender & Mesh Doctor */}
       {activeTab === 'blender' && (
         <div className="space-y-6 max-w-4xl">
-          <Card className="bg-obsidian-lighter border-bronze/30">
+          <Card>
             <CardHeader>
-              <CardTitle className="text-base text-gold flex items-center gap-2">
+              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
                 <Wrench className="h-5 w-5" />
                 Asset Doctor &amp; Blender Headless Pipeline
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-marble-dim uppercase">Blender Executable Path</label>
+                <label className="engraved text-[10px] text-marble-dim">Blender Executable Path</label>
                 <Input
                   value={blenderPath}
                   onChange={(e) => setBlenderPath(e.target.value)}
                   placeholder="C:\Program Files\Blender Foundation\Blender 4.2\blender.exe"
-                  className="bg-obsidian border-bronze/30 text-marble font-mono text-xs"
+                  className="font-mono text-xs"
                 />
                 <p className="text-[11px] text-marble-dim">
                   Invoked headlessly (`blender --background --python`) for mesh inspection, LOD decimation, and texture baking.
@@ -753,6 +746,7 @@ export default function Settings() {
           </Card>
         </div>
       )}
+     </div>
     </div>
   );
 }

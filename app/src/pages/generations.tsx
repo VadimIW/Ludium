@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { LazyModelViewer3D } from '@/components/LazyModelViewer3D';
+import { PageHero, Medallion } from '@/components/roman/ornaments';
 import {
   api,
   TERMINAL_JOB_STATUSES,
@@ -192,43 +193,46 @@ export default function Generations() {
   };
 
   return (
-    <div className="flex-1 overflow-auto p-8 space-y-8 bg-obsidian text-marble">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="font-display text-3xl font-bold text-gold tracking-wider">
-            AI GENERATION DOCK
-          </h1>
-          <p className="text-sm text-marble-dim mt-1">
-            Local TRELLIS image-to-3D worker (Docker, port 8001)
-          </p>
+    <div className="flex-1 overflow-auto">
+     <div className="mx-auto max-w-[1300px] space-y-6 p-6">
+      <PageHero
+        eyebrow="Generations"
+        title="The forge of worlds"
+        subtitle="Turn a reference image into a game-ready 3D model with TRELLIS on your own GPU. Every run is inspected and versioned."
+        actions={
+          <Button
+            variant="secondary"
+            onClick={() => {
+              checkWorkers();
+              if (currentProject) loadJobs(currentProject.id);
+            }}
+            disabled={isLoading}
+          >
+            <RefreshCw className={`h-4 w-4 text-gold ${isLoading ? 'animate-spin' : ''}`} />
+            Refresh status
+          </Button>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={trellisHealth ? 'online' : 'failed'}>
+            TRELLIS {trellisHealth ? 'online' : 'offline'}
+          </Badge>
+          {anyJobActive && <Badge variant="generating">Generation running</Badge>}
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            checkWorkers();
-            if (currentProject) loadJobs(currentProject.id);
-          }}
-          disabled={isLoading}
-        >
-          <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? 'animate-spin' : ''}`} />
-          Refresh Status
-        </Button>
-      </div>
+      </PageHero>
 
       {/* Worker health */}
-      <Card className="bg-obsidian-lighter border-bronze/30">
+      <Card>
         <CardHeader className="flex flex-row items-center justify-between pb-2">
           <div className="flex items-center gap-3">
-            <Server className="h-5 w-5 text-gold" />
+            <Medallion size="sm"><Server /></Medallion>
             <div>
-              <CardTitle className="text-base text-marble">TRELLIS Worker</CardTitle>
+              <CardTitle className="engraved text-[13px]">TRELLIS worker</CardTitle>
               <span className="text-xs text-marble-dim font-mono">http://localhost:8001</span>
             </div>
           </div>
           <Badge variant={trellisHealth ? 'online' : 'failed'}>
-            {trellisHealth ? 'ONLINE' : 'OFFLINE'}
+            {trellisHealth ? 'Online' : 'Offline'}
           </Badge>
         </CardHeader>
         <CardContent className="pt-2 text-xs space-y-2">
@@ -263,11 +267,11 @@ export default function Generations() {
       </Card>
 
       {/* Generation panel */}
-      <Card className="bg-obsidian-lighter border-bronze/30 p-6 space-y-5">
+      <Card className="corners p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-bronze/20 pb-3">
-          <h2 className="text-lg font-display font-semibold text-gold flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-gold" />
-            Generation Pipeline Dock
+          <h2 className="engraved flex items-center gap-2 text-[13px] text-marble">
+            <Sparkles className="h-4 w-4 text-gold" />
+            New generation
           </h2>
 
           <div className="flex items-center gap-1.5 p-1 bg-obsidian rounded border border-bronze/30 text-xs">
@@ -275,7 +279,7 @@ export default function Generations() {
               onClick={() => setGenMode('image-to-3d')}
               className={`px-3 py-1 rounded transition-colors flex items-center gap-1.5 ${
                 genMode === 'image-to-3d'
-                  ? 'bg-gold text-obsidian font-semibold'
+                  ? 'bg-gradient-to-b from-crimson to-burgundy text-marble shadow-[inset_0_0_0_1px_rgba(212,175,55,0.45)]'
                   : 'text-marble-dim hover:text-marble'
               }`}
             >
@@ -286,7 +290,7 @@ export default function Generations() {
               onClick={() => setGenMode('reference-2d')}
               className={`px-3 py-1 rounded transition-colors flex items-center gap-1.5 ${
                 genMode === 'reference-2d'
-                  ? 'bg-gold text-obsidian font-semibold'
+                  ? 'bg-gradient-to-b from-crimson to-burgundy text-marble shadow-[inset_0_0_0_1px_rgba(212,175,55,0.45)]'
                   : 'text-marble-dim hover:text-marble'
               }`}
             >
@@ -304,7 +308,7 @@ export default function Generations() {
               <select
                 value={targetAssetId}
                 onChange={(e) => setTargetAssetId(e.target.value)}
-                className="bg-obsidian border border-bronze/30 rounded px-2 py-1 text-xs text-marble"
+                className="field h-9 w-auto py-0 text-xs"
               >
                 <option value={NEW_ASSET}>+ New asset</option>
                 {assets.map((a) => (
@@ -319,12 +323,12 @@ export default function Generations() {
                     value={newAssetName}
                     onChange={(e) => setNewAssetName(e.target.value)}
                     placeholder="Asset name"
-                    className="w-56 h-7 bg-obsidian border-bronze/30 text-xs"
+                    className="h-9 w-56 text-xs"
                   />
                   <select
                     value={newAssetCategory}
                     onChange={(e) => setNewAssetCategory(e.target.value as AssetCategory)}
-                    className="bg-obsidian border border-bronze/30 rounded px-2 py-1 text-xs text-marble"
+                    className="field h-9 w-auto py-0 text-xs"
                   >
                     {Object.keys(TYPE_FOR_CATEGORY).map((c) => (
                       <option key={c} value={c}>
@@ -353,7 +357,7 @@ export default function Generations() {
                     setUploadedImageBase64(null);
                     setUploadedImageName(null);
                   }}
-                  className="p-1 rounded text-marble-dim hover:text-crimson transition-colors"
+                  className="p-1 rounded text-marble-dim hover:text-crimson-light transition-colors"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -407,7 +411,7 @@ export default function Generations() {
                   placeholder="Random"
                   value={imageSeed ?? ''}
                   onChange={(e) => setImageSeed(e.target.value ? parseInt(e.target.value) : undefined)}
-                  className="w-24 px-2 py-1 bg-obsidian border border-bronze/30 rounded text-xs text-marble font-mono"
+                  className="field h-9 w-28 py-0 font-mono text-xs"
                 />
               </div>
 
@@ -437,7 +441,7 @@ export default function Generations() {
                 value={conceptDescription}
                 onChange={(e) => setConceptDescription(e.target.value)}
                 placeholder="e.g. Oak barrel with iron bands, slightly worn"
-                className="w-full px-3 py-2 bg-obsidian border border-bronze/30 rounded text-xs text-marble focus:outline-none focus:border-gold resize-none"
+                className="field resize-none text-xs leading-relaxed"
               />
             </div>
 
@@ -447,7 +451,7 @@ export default function Generations() {
                 <select
                   value={conceptCategory}
                   onChange={(e) => setConceptCategory(e.target.value)}
-                  className="bg-obsidian border border-bronze/30 rounded px-2 py-1 text-xs text-marble"
+                  className="field h-9 w-auto py-0 text-xs"
                 >
                   {Object.keys(TYPE_FOR_CATEGORY).map((c) => (
                     <option key={c} value={c}>
@@ -489,7 +493,7 @@ export default function Generations() {
 
       {/* 3D preview of a finished asset */}
       {previewAssetId && (
-        <Card className="bg-obsidian-lighter border-bronze/40 p-6 space-y-4">
+        <Card className="p-6 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-display font-semibold text-gold flex items-center gap-2">
               <Box className="h-5 w-5 text-gold" />
@@ -533,7 +537,7 @@ export default function Generations() {
             {jobs.map((job) => {
               const active = !TERMINAL_JOB_STATUSES.includes(job.status);
               return (
-                <Card key={job.id} className="bg-obsidian-lighter border-bronze/20 p-4 space-y-2">
+                <Card key={job.id} className="p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
@@ -567,13 +571,13 @@ export default function Generations() {
                           <CheckCircle2 className="h-5 w-5 text-laurel" />
                         </>
                       )}
-                      {job.status === 'Failed' && <AlertCircle className="h-5 w-5 text-crimson" />}
+                      {job.status === 'Failed' && <AlertCircle className="h-5 w-5 text-crimson-light" />}
                       {active && (
                         <Button
                           variant="ghost"
                           size="sm"
                           onClick={() => handleCancel(job.id)}
-                          className="text-xs text-stone hover:text-crimson"
+                          className="text-xs text-stone hover:text-crimson-light"
                         >
                           <X className="h-3.5 w-3.5 mr-1" />
                           Cancel
@@ -590,7 +594,7 @@ export default function Generations() {
                     </div>
                   )}
                   {job.error && job.status !== 'Ready' && (
-                    <p className="text-xs text-crimson font-mono break-words">{job.error}</p>
+                    <p className="text-xs text-crimson-light font-mono break-words">{job.error}</p>
                   )}
                 </Card>
               );
@@ -598,6 +602,7 @@ export default function Generations() {
           </div>
         )}
       </div>
+     </div>
     </div>
   );
 }

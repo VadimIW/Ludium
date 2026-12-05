@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { X, Sparkles, FolderGit2, Gamepad2, Layers, Cpu } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -86,17 +87,17 @@ export function CreateProjectModal({ isOpen, onClose, onCreated }: CreateProject
     }
   };
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="relative w-full max-w-2xl bg-charcoal-light border border-bronze/40 rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="panel corners relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden animate-fade-up">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-bronze/20 bg-charcoal flex items-center justify-between">
+        <div className="flex items-center justify-between border-b border-gold/15 px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded bg-gold/10 border border-gold/30 text-gold">
               <Sparkles className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-display font-semibold text-marble">Create New Project Wizard</h2>
+              <h2 className="engraved text-sm text-marble">Found a new project</h2>
               <p className="text-xs text-marble-dim">Configure engine, genre & pitch to initiate AI game design interview</p>
             </div>
           </div>
@@ -254,6 +255,7 @@ export function CreateProjectModal({ isOpen, onClose, onCreated }: CreateProject
           </div>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
