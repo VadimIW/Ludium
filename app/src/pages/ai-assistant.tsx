@@ -1,29 +1,24 @@
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Chip } from "@/components/ui/chip";
-import { Input } from "@/components/ui/input";
-import { Tabs } from "@/components/ui/tabs";
 import {
   Send,
   Sparkles,
   ChevronDown,
   ChevronRight,
   User,
-  History,
-  Download,
   AlertTriangle,
   ArrowRight,
   CheckCircle,
-  RefreshCw,
-  FileText,
-  Database,
+  ScrollText,
   Brain,
   Wrench,
   Trash2,
   Bookmark,
+  Cpu,
+  Loader2,
 } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useProjectStore } from "@/stores/project";
 import { useGddStore } from "@/stores/gdd";
 import {
@@ -36,6 +31,9 @@ import {
   type DesignGap,
   type ToolRun,
 } from "@/lib/api";
+import { Markdown } from "@/components/Markdown";
+import { Medallion, SectionHeading } from "@/components/roman/ornaments";
+import { cn } from "@/lib/utils";
 
 /** "38k" for 38 000 tokens; "—" when unknown */
 function kTokens(n: number | undefined | null): string {
@@ -74,25 +72,23 @@ function ThinkingCard({ thinking, isStreaming }: { thinking: string; isStreaming
   }, [isStreaming]);
 
   return (
-    <div className="w-full bg-obsidian-light/60 border border-gold/30 rounded-md overflow-hidden text-xs">
+    <div className="w-full overflow-hidden rounded-sm border border-purple/30 bg-purple-deep/20 text-xs">
       <button
         type="button"
         onClick={() => setIsExpanded(!isExpanded)}
-        className="w-full px-3 py-2 flex items-center justify-between bg-obsidian/40 hover:bg-obsidian/70 transition-colors text-left"
+        className="flex w-full items-center justify-between px-3 py-2 text-left transition-colors hover:bg-purple-deep/30"
       >
-        <div className="flex items-center gap-2 text-gold">
+        <div className="flex items-center gap-2 text-purple">
           <Brain className="w-3.5 h-3.5" />
-          <span className="font-semibold font-mono text-[11px] uppercase tracking-wider">
-            Thinking Process (Qwen 3.5 Reasoning)
-          </span>
+          <span className="engraved text-[10px]">Reasoning</span>
           {isStreaming && (
-            <span className="w-2 h-2 rounded-full bg-gold animate-ping" />
+            <span className="h-2 w-2 animate-ping rounded-full bg-purple" />
           )}
         </div>
         <div className="flex items-center gap-1.5 text-marble-dim">
           <span className="text-[10px] font-mono">{isExpanded ? 'Hide' : 'Expand'}</span>
           {isExpanded ? (
-            <ChevronDown className="w-3.5 h-3.5 text-gold" />
+            <ChevronDown className="h-3.5 w-3.5 text-purple" />
           ) : (
             <ChevronRight className="w-3.5 h-3.5" />
           )}
@@ -100,7 +96,7 @@ function ThinkingCard({ thinking, isStreaming }: { thinking: string; isStreaming
       </button>
 
       {isExpanded && (
-        <div className="p-3 border-t border-gold/20 font-mono text-[11px] text-marble-dim/90 whitespace-pre-wrap leading-relaxed bg-obsidian/20">
+        <div className="whitespace-pre-wrap border-t border-purple/20 p-3 font-mono text-[11px] leading-relaxed text-marble-dim/90">
           {thinking}
         </div>
       )}
@@ -111,39 +107,52 @@ function ThinkingCard({ thinking, isStreaming }: { thinking: string; isStreaming
 export function AIAssistant() {
   const currentProject = useProjectStore((s) => s.currentProject);
   const { gdd, loadGdd, saveGdd } = useGddStore();
+  const location = useLocation();
+  const navigate = useNavigate();
 
-  const [activeTab, setActiveTab] = useState("overview");
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
-  const [inputMessage, setInputMessage] = useState("");
+  const [inputMessage, setInputMessage] = useState(
+    () => (location.state as { prompt?: string } | null)?.prompt ?? ""
+  );
   const [isSending, setIsSending] = useState(false);
   const [appliedProposals, setAppliedProposals] = useState<Record<string, boolean>>({});
   const [aiMemory, setAiMemory] = useState<AiMemoryUsage | null>(null);
-  const [showMemoryBreakdown, setShowMemoryBreakdown] = useState(false);
-  const [gpuState, setGpuState] = useState<string>("LlmActive");
+  const [modelLabel, setModelLabel] = useState<string>("");
+  const [gpuState, setGpuState] = useState<string>("");
   const [decisions, setDecisions] = useState<Decision[]>([]);
-  // Configured LLM, for the header (Settings)
-  const [llmLabel, setLlmLabel] = useState<string>("");
-  const [gaps, setGaps] = useState<DesignGap[]>([]);
+  const [critiqueGaps, setCritiqueGaps] = useState<DesignGap[]>([]);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // A prompt handed over from Home: keep it in the box (focused) and drop it from history
+  useEffect(() => {
+    if ((location.state as { prompt?: string } | null)?.prompt) {
+      navigate(location.pathname, { replace: true, state: null });
+      inputRef.current?.focus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Which model answers (from Settings)
+  useEffect(() => {
+    api.settings
+      .getAll()
+      .then((s) => {
+        const provider = s.llm_provider || "ollama";
+        const label = provider === "llamacpp" ? "llama.cpp" : provider === "openai" ? "OpenAI-compatible" : "Ollama";
+        setModelLabel(`${label} · ${s.llm_model || "default model"}`);
+      })
+      .catch(() => setModelLabel(""));
+  }, []);
 
   // Load project GDD and conversation messages
   useEffect(() => {
     if (currentProject) {
       loadGdd(currentProject.id);
-      api.runtime.getAiMemory(currentProject.id).then(setAiMemory).catch(console.error);
-      api.runtime.getGpuStatus().then((s) => setGpuState(s.state)).catch(console.error);
+      api.runtime.getAiMemory(currentProject.id).then(setAiMemory).catch(() => setAiMemory(null));
+      api.runtime.getGpuStatus().then((s) => setGpuState(s.state)).catch(() => setGpuState(""));
       api.memory.listDecisions(currentProject.id).then(setDecisions).catch(console.error);
-      api.gdd.listGaps(currentProject.id).then(setGaps).catch(console.error);
-      api.settings
-        .getAll()
-        .then((s) => {
-          const provider = s.llm_provider || "ollama";
-          const model = s.llm_model || (provider === "ollama" ? "qwen3.5:9b" : "");
-          const runtime =
-            provider === "ollama" ? "Ollama" : provider === "llamacpp" ? "llama.cpp" : "OpenAI-compatible";
-          setLlmLabel([model, runtime].filter(Boolean).join(" · "));
-        })
-        .catch(() => {});
+      api.gdd.listGaps(currentProject.id).then(setCritiqueGaps).catch(console.error);
       api.chat.listMessages(currentProject.id).then((msgs) => {
         if (msgs && msgs.length > 0) {
           setMessages(msgs);
@@ -154,7 +163,7 @@ export function AIAssistant() {
               id: "initial-greeting",
               project_id: currentProject.id,
               role: "Assistant",
-              content: `Greetings! I am your AI Design Assistant for **${currentProject.name}**. I've reviewed your current Living GDD. We have initial foundations, but can expand your core loop, factions, or art direction. What would you like to brainstorm today?`,
+              content: `Ave! I am your design assistant for **${currentProject.name}**. I have read the Living GDD, the art style guide and the asset registry. Tell me about the game you want to make, or pick a question below, and I will help you shape it.`,
               created_at: new Date().toISOString(),
             },
           ]);
@@ -169,6 +178,14 @@ export function AIAssistant() {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
   }, [messages, isSending]);
+
+  // Grow the prompt box with its content (up to a limit)
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [inputMessage]);
 
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend || inputMessage).trim();
@@ -296,108 +313,79 @@ export function AIAssistant() {
     }
   };
 
-  const gddTabs = [
-    { id: "overview", label: "Overview" },
-    { id: "core", label: "Core Loop" },
-    { id: "world", label: "World" },
-    { id: "characters", label: "Characters" },
-    { id: "systems", label: "Systems" },
-    { id: "art", label: "Art Direction" },
-  ];
+  const sections = [...(gdd?.sections ?? [])].sort((a, b) => a.order - b.order);
+  const gaps = critiqueGaps.length > 0
+    ? critiqueGaps.map((gap) => ({
+        id: gap.id,
+        title: gap.title,
+        prompt: "Help me address this design gap: " + gap.title + ". " + gap.description,
+      }))
+    : sections.filter((section) => section.content.trim().length < 40).map((section) => ({
+        id: section.id,
+        title: section.title,
+        prompt: "Help me design the " + section.title + " section of the GDD.",
+      }));
+  const memoryPct = aiMemory && aiMemory.total_limit > 0 ? Math.min(100, (aiMemory.total_used / aiMemory.total_limit) * 100) : null;
 
   return (
-    <div className="flex h-full overflow-hidden bg-obsidian text-marble">
-      {/* Left Panel - AI Chat */}
-      <div className="flex flex-col w-[60%] border-r border-bronze/20">
-        <header className="p-6 border-b border-bronze/20 flex items-center justify-between bg-obsidian-lighter">
-          <div>
-            <h1 className="text-xl font-display font-bold text-gold flex items-center gap-2">
-              <Sparkles className="h-5 w-5" />
-              AI DESIGN ASSISTANT
-            </h1>
-            <p className="text-sm text-marble-dim">{llmLabel || "Local LLM"}</p>
+    <div className="flex h-full gap-5 overflow-hidden p-5">
+      {/* Left: the conversation */}
+      <section className="panel flex min-w-0 flex-[3] flex-col overflow-hidden">
+        <header className="flex items-center gap-4 border-b border-gold/15 px-6 py-4">
+          <Medallion tone="crimson"><Sparkles /></Medallion>
+          <div className="min-w-0 flex-1">
+            <h1 className="engraved text-base text-marble">AI Design Assistant</h1>
+            <p className="text-sm text-marble-dim">Your creative partner: interviews, critiques and proposes GDD updates.</p>
           </div>
-          <div className="flex items-center gap-3">
-            {/* AI Memory Widget (Section 45) */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setShowMemoryBreakdown(!showMemoryBreakdown)}
-                className="flex items-center gap-2 px-3 py-1.5 border border-bronze/30 rounded-md bg-obsidian-light text-xs font-mono hover:border-gold/50 transition-colors"
-              >
-                <Database className="h-3.5 w-3.5 text-gold" />
-                <span>
-                  AI Memory: {kTokens(aiMemory?.total_used)} / {kTokens(aiMemory?.total_limit)}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 text-marble-dim" />
-              </button>
-
-              {/* Memory Breakdown Popover */}
-              {showMemoryBreakdown && (
-                <div className="absolute right-0 top-full mt-2 w-72 p-4 bg-obsidian border border-gold/40 rounded-lg shadow-xl z-50 text-xs font-mono space-y-2">
-                  <div className="flex justify-between font-bold text-gold border-b border-bronze/20 pb-1">
-                    <span>Context Budget</span>
-                    <span>{aiMemory ? `${aiMemory.total_limit.toLocaleString()} max` : "—"}</span>
-                  </div>
-                  <div className="space-y-1.5 text-marble-dim">
-                    <div className="flex justify-between">
-                      <span>Project / GDD:</span>
-                      <span className="text-marble">{kTokens(aiMemory?.project_tokens)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Code &amp; Scripts:</span>
-                      <span className="text-marble">{kTokens(aiMemory?.code_tokens)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Conversation:</span>
-                      <span className="text-marble">{kTokens(aiMemory?.conversation_tokens)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Retrieved Context:</span>
-                      <span className="text-marble">{kTokens(aiMemory?.retrieved_tokens)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Errors &amp; Tools:</span>
-                      <span className="text-marble">{kTokens(aiMemory?.errors_tokens)}</span>
-                    </div>
-                    <div className="flex justify-between border-t border-bronze/20 pt-1 text-gold">
-                      <span>Output Reserve:</span>
-                      <span>{kTokens(aiMemory?.output_reserve)}</span>
-                    </div>
-                  </div>
+          <div className="hidden flex-col items-end gap-1.5 lg:flex">
+            <div className="flex items-center gap-2 rounded-sm border border-bronze/30 bg-obsidian/60 px-2.5 py-1 text-xs text-marble">
+              <Cpu className="h-3.5 w-3.5 text-gold" />
+              {modelLabel || "Model not configured"}
+              {gpuState && <Badge variant={gpuState === "LlmActive" ? "online" : "draft"}>{gpuState}</Badge>}
+            </div>
+            <details className="relative w-56">
+              <summary className="flex cursor-pointer items-center gap-2 text-[10px] text-marble-dim hover:text-gold-light">
+                <span className="engraved text-[8.5px]">Memory</span>
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-obsidian">
+                  <div className="h-full rounded-full bg-gradient-to-r from-gold-dim to-gold-light" style={{ width: (memoryPct ?? 0) + "%" }} />
                 </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2 px-3 py-1.5 border border-bronze/30 rounded-md bg-obsidian-light text-xs font-mono">
-              <span className="text-gold font-medium">{llmLabel.split(" · ")[0] || "LLM"}</span>
-              <Badge variant="online">{gpuState.toUpperCase()}</Badge>
-            </div>
+                <span className="font-mono">{kTokens(aiMemory?.total_used)} / {kTokens(aiMemory?.total_limit)}</span>
+                <ChevronDown className="h-3 w-3" />
+              </summary>
+              <dl className="panel absolute right-0 z-30 mt-2 w-64 space-y-1.5 rounded-sm p-3 text-xs">
+                {([
+                  ["Project / GDD", aiMemory?.project_tokens],
+                  ["Code & scripts", aiMemory?.code_tokens],
+                  ["Conversation", aiMemory?.conversation_tokens],
+                  ["Retrieved context", aiMemory?.retrieved_tokens],
+                  ["Errors & tools", aiMemory?.errors_tokens],
+                  ["Output reserve", aiMemory?.output_reserve],
+                ] as const).map(([label, amount]) => (
+                  <div key={label} className="flex justify-between gap-2">
+                    <dt className="text-marble-dim">{label}</dt>
+                    <dd className="font-mono text-gold-light">{kTokens(amount)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
           </div>
         </header>
 
-        {/* Chat History List */}
-        <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div ref={chatScrollRef} className="flex-1 space-y-6 overflow-y-auto px-6 py-6">
           {messages.map((msg, idx) => {
             const isAi = msg.role.toLowerCase() === "assistant";
             const { proposals, toolRuns } = messageExtras(msg.metadata);
-
+            const isStreamingThis = isSending && idx === messages.length - 1 && isAi;
             return (
-              <div
-                key={msg.id || idx}
-                className={`flex gap-4 ${isAi ? "" : "flex-row-reverse"}`}
-              >
-                <div
-                  className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                    isAi
-                      ? "bg-gold/20 text-gold"
-                      : "bg-obsidian-lighter border border-bronze/30 text-stone"
-                  }`}
-                >
-                  {isAi ? <Sparkles className="h-4 w-4" /> : <User className="h-4 w-4" />}
-                </div>
-
-                <div className={`space-y-3 max-w-[85%] ${isAi ? "" : "flex flex-col items-end"}`}>
+              <div key={msg.id || idx} className={cn("flex gap-3 animate-fade-up", !isAi && "flex-row-reverse")}>
+                {isAi ? (
+                  <Medallion size="sm" tone="crimson"><Sparkles /></Medallion>
+                ) : (
+                  <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-midnight/60 bg-midnight/20 text-[#c3cdf7]">
+                    <User className="h-4 w-4" />
+                  </div>
+                )}
+                <div className={cn("min-w-0 max-w-[85%] space-y-3", !isAi && "flex flex-col items-end")}>
                   {isAi && toolRuns.length > 0 && (
                     <ul className="space-y-1" aria-label="Actions taken">
                       {toolRuns.map((run, rIdx) => (
@@ -417,58 +405,55 @@ export function AIAssistant() {
                     const { thinking, isThinkingOpen, cleanContent } = parseMessageContent(msg.content);
                     return (
                       <>
-                        {thinking && (
-                          <ThinkingCard thinking={thinking} isStreaming={isThinkingOpen} />
-                        )}
+                        {thinking && <ThinkingCard thinking={thinking} isStreaming={isThinkingOpen} />}
                         {(cleanContent || !thinking) && (
-                          <div
-                            className="p-4 rounded-lg text-sm leading-relaxed whitespace-pre-line border bg-obsidian-light rounded-tl-none border-bronze/10 text-marble"
-                          >
-                            {cleanContent || (isSending ? "..." : "")}
+                          <div className="rounded-md rounded-tl-none border border-gold/15 bg-obsidian-raised/70 px-4 py-3 text-sm leading-relaxed text-marble/95 shadow-[inset_0_1px_0_rgba(241,217,138,0.05)]">
+                            {cleanContent ? (
+                              <Markdown text={cleanContent} />
+                            ) : (
+                              <span className="flex items-center gap-2 text-marble-dim">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-gold" /> Composing…
+                              </span>
+                            )}
+                            {isStreamingThis && cleanContent && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-gold/70 align-middle" />}
                           </div>
                         )}
                       </>
                     );
                   })() : (
-                    <div
-                      className="p-4 rounded-lg text-sm leading-relaxed whitespace-pre-line border bg-obsidian-lighter rounded-tr-none border-bronze/20 text-marble"
-                    >
+                    <div className="whitespace-pre-line rounded-md rounded-tr-none border border-crimson-light/25 bg-gradient-to-b from-crimson/25 to-burgundy/20 px-4 py-3 text-sm leading-relaxed text-marble">
                       {msg.content}
                     </div>
                   )}
 
-                  {/* Proposal Action Cards */}
                   {proposals.map((prop, pIdx) => {
                     const propKey = `${msg.id}-${pIdx}`;
                     const isApplied = appliedProposals[propKey];
-
                     return (
-                      <div
-                        key={pIdx}
-                        className="w-full bg-obsidian p-3.5 rounded border border-gold/40 text-xs font-mono space-y-2 shadow-sm"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-gold font-semibold uppercase tracking-wider">
-                            Proposed GDD Update: {prop.section_title}
-                          </span>
+                      <div key={pIdx} className="panel corners w-full space-y-2 p-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <ScrollText className="h-4 w-4 shrink-0 text-gold" />
+                            <span className="engraved truncate text-[11px] text-gold-light">GDD update · {prop.section_title}</span>
+                          </div>
                           <Button
                             size="sm"
                             variant={isApplied ? "ghost" : "primary"}
                             disabled={isApplied}
                             onClick={() => handleApplyProposal(prop, propKey)}
-                            className="h-6 text-[11px] px-2"
+                            className="h-7 px-3 text-[11px]"
                           >
                             {isApplied ? (
                               <>
-                                <CheckCircle className="h-3 w-3 mr-1 text-laurel" />
-                                Applied
+                                <CheckCircle className="h-3.5 w-3.5 text-laurel" /> Applied
                               </>
                             ) : (
-                              "Apply to GDD"
+                              <>Apply to GDD <ArrowRight className="h-3.5 w-3.5" /></>
                             )}
                           </Button>
                         </div>
-                        <p className="text-stone text-[11px]">{prop.content}</p>
+                        {prop.reason && <p className="text-[11px] italic text-marble-dim">{prop.reason}</p>}
+                        <Markdown text={prop.content} className="text-xs leading-relaxed text-marble/85" />
                       </div>
                     );
                   })}
@@ -476,38 +461,25 @@ export function AIAssistant() {
               </div>
             );
           })}
-
-          {isSending && (
-            <div className="flex gap-4">
-              <div className="h-8 w-8 rounded-full bg-gold/20 flex items-center justify-center shrink-0">
-                <Sparkles className="h-4 w-4 text-gold animate-spin" />
-              </div>
-              <div className="bg-obsidian-light p-3.5 rounded-lg rounded-tl-none border border-bronze/10 text-xs text-marble-dim flex items-center gap-2">
-                <RefreshCw className="h-3 w-3 animate-spin text-gold" />
-                <span>Designing systems &amp; structuring GDD response...</span>
-              </div>
-            </div>
-          )}
         </div>
 
-        {/* Input Bar */}
-        <div className="p-6 border-t border-bronze/20 bg-obsidian-lighter">
-          <div className="flex flex-wrap gap-2 mb-4">
-            <span className="text-xs text-marble-dim mr-1 self-center">Suggestions:</span>
+        <div className="space-y-3 border-t border-gold/15 bg-obsidian/40 px-6 py-4">
+          <div className="flex flex-wrap gap-2">
             {[
-              "What are the main factions?",
-              "Suggest progression ideas",
-              "Define weapon combat weights",
-              "Help define art style",
+              "What makes this game unique?",
+              "Suggest a progression system",
+              "Who are the main factions?",
+              "Critique my core loop",
             ].map((sug) => (
-              <Chip
+              <button
                 key={sug}
-                type="ui"
+                type="button"
+                disabled={isSending}
                 onClick={() => handleSendMessage(sug)}
-                className="cursor-pointer hover:bg-bronze/30 transition-colors"
+                className="rounded-full border border-bronze/30 bg-obsidian/60 px-3 py-1 text-xs text-marble/85 transition-colors hover:border-gold/50 hover:text-gold-light disabled:opacity-40"
               >
                 {sug}
-              </Chip>
+              </button>
             ))}
           </div>
           <form
@@ -515,178 +487,149 @@ export function AIAssistant() {
               e.preventDefault();
               handleSendMessage();
             }}
-            className="relative"
+            className="flex items-end gap-2"
           >
-            <Input
-              placeholder="Ask anything about your game design (e.g. classless skills, combat poise)..."
+            <textarea
+              ref={inputRef}
+              rows={1}
+              placeholder="Ask anything about your game design…  (Enter to send, Shift+Enter for a new line)"
               value={inputMessage}
               onChange={(e) => setInputMessage(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSendMessage();
+                }
+              }}
               disabled={isSending}
-              className="pr-12 bg-obsidian border-bronze/30 focus-visible:ring-gold"
+              className="field min-h-11 flex-1 resize-none py-2.5 leading-relaxed"
             />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={isSending || !inputMessage.trim()}
-              className="absolute right-1 top-1 h-8 w-8 p-0"
-            >
-              <Send className="h-4 w-4" />
+            <Button type="submit" disabled={isSending || !inputMessage.trim()} className="h-11 w-11 shrink-0 px-0" aria-label="Send">
+              {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             </Button>
           </form>
         </div>
-      </div>
+      </section>
 
-      {/* Right Panel - Living GDD Preview */}
-      <div className="flex flex-col w-[40%] bg-obsidian-light/30">
-        <header className="p-6 border-b border-bronze/20 flex items-center justify-between bg-obsidian-lighter">
-          <h2 className="text-lg font-display font-bold text-marble">LIVING GDD</h2>
-          <div className="flex gap-2">
-            <Button variant="ghost" size="sm" className="h-8">
-              <History className="h-4 w-4 mr-2" />
-              History
-            </Button>
-            <Button variant="secondary" size="sm" className="h-8">
-              <Download className="h-4 w-4 mr-2" />
-              Export
+      {/* Right: the Living GDD at a glance */}
+      <aside className="hidden min-w-0 flex-[2] flex-col gap-5 overflow-y-auto lg:flex">
+        <section className="panel corners space-y-4 p-5">
+          <div className="flex items-start gap-4">
+            <Medallion><ScrollText /></Medallion>
+            <div className="min-w-0 flex-1">
+              <h2 className="engraved text-sm text-marble">Living GDD</h2>
+              <p className="text-xs text-marble-dim">Updated as you and the assistant agree on changes.</p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => navigate("/game-design")}>
+              Open <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           </div>
-        </header>
-
-        <div className="px-6 pt-4 border-b border-bronze/20">
-          <Tabs tabs={gddTabs} activeTab={activeTab} onTabChange={setActiveTab} />
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          <Card className="bg-obsidian border-bronze/30">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-xl text-gold">
-                {gdd?.title || currentProject?.name || "Game Design Document"}
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <p className="text-sm text-marble-dim">
-                {gdd?.description ||
-                  currentProject?.description ||
-                  "Living GDD for the current project. Updated continuously via AI interview sessions."}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {gdd?.genre && <Badge variant="draft">{gdd.genre}</Badge>}
-                {gdd?.style && <Badge variant="draft">{gdd.style}</Badge>}
-                <Badge variant="processing">{currentProject?.engine || "Godot"}</Badge>
-                <Badge variant="online">{currentProject?.stage || "Prototype"}</Badge>
+          <div className="rule-gold" />
+          <div>
+            <h3 className="font-display text-2xl font-bold text-marble-metal">{gdd?.title || currentProject?.name || "Untitled game"}</h3>
+            {gdd?.tagline && <p className="mt-1 italic text-marble/85">{gdd.tagline}</p>}
+          </div>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
+            {[
+              ["Genre", gdd?.genre],
+              ["Style", gdd?.style],
+              ["Engine", currentProject?.engine],
+              ["Stage", currentProject?.stage],
+            ].map(([k, v]) => (
+              <div key={k} className="contents">
+                <dt className="engraved pt-0.5 text-[9px] text-stone">{k}</dt>
+                <dd className="text-marble">{v || <span className="text-marble-dim">Not set</span>}</dd>
               </div>
-            </CardContent>
-          </Card>
+            ))}
+          </dl>
+        </section>
 
-          <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-marble-dim uppercase tracking-wider">
-              Document Sections ({gdd?.sections?.length || 0})
-            </h3>
-
-            {gdd?.sections && gdd.sections.length > 0 ? (
-              gdd.sections.map((sec) => (
-                <Card
+        <section className="panel space-y-3 p-5">
+          <SectionHeading title={`Sections (${sections.length})`} />
+          {sections.length === 0 ? (
+            <p className="py-4 text-center text-sm text-marble-dim">No sections yet: ask the assistant to propose some.</p>
+          ) : (
+            <div className="grid gap-2.5 xl:grid-cols-2">
+              {sections.map((sec) => (
+                <button
                   key={sec.id}
-                  className="hover:border-gold/40 cursor-pointer transition-colors bg-obsidian-lighter"
+                  onClick={() => navigate("/game-design")}
+                  className="group space-y-1.5 rounded-sm border border-gold/12 bg-obsidian/50 p-3 text-left transition-colors hover:border-gold/45"
                 >
-                  <CardContent className="p-4 space-y-2">
-                    <div className="flex justify-between items-start">
-                      <h4 className="font-display font-semibold text-marble flex items-center gap-2">
-                        <FileText className="h-4 w-4 text-gold" />
-                        {sec.title}
-                      </h4>
-                      <Badge variant={sec.status === "Approved" ? "online" : "draft"}>
-                        {sec.status}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-marble-dim line-clamp-3 leading-relaxed">
-                      {sec.content}
-                    </p>
-                  </CardContent>
-                </Card>
-              ))
-            ) : (
-              <div className="text-center p-6 border border-bronze/20 rounded bg-obsidian text-stone text-xs">
-                No sections yet. Ask the AI assistant to brainstorm and propose sections!
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Project memory: decisions the assistant keeps in mind */}
-        <div className="p-6 border-t border-bronze/20 bg-obsidian-lighter space-y-5 max-h-[45%] overflow-y-auto">
-          <section className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Bookmark className="h-4 w-4 text-gold" />
-              <h3 className="text-sm font-semibold text-gold">Decisions</h3>
-              <span className="ml-auto text-[11px] text-marble-dim">{decisions.length} remembered</span>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-display text-sm font-semibold text-marble group-hover:text-gold-light">{sec.title}</span>
+                    <Badge variant={sec.status === "Approved" ? "approved" : sec.status === "Review" ? "review" : sec.status === "InProgress" ? "processing" : "draft"}>
+                      {sec.status === "InProgress" ? "In progress" : sec.status}
+                    </Badge>
+                  </div>
+                  <p className="line-clamp-2 text-xs leading-relaxed text-marble-dim">{sec.content || "Not designed yet."}</p>
+                </button>
+              ))}
             </div>
-            {decisions.length === 0 ? (
-              <p className="text-xs text-marble-dim">
-                None yet. When you settle a design question, the assistant records it here and keeps it in mind in every conversation.
-              </p>
-            ) : (
-              <ul className="space-y-1.5">
-                {[...decisions].reverse().map((d) => (
-                  <li key={d.id} className="group bg-obsidian p-2.5 rounded border border-bronze/10 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-semibold text-marble">{d.title}</span>
-                      <button
-                        type="button"
-                        title="Forget this decision"
-                        aria-label={`Forget decision ${d.title}`}
-                        onClick={() =>
-                          api.memory
-                            .deleteDecision(d.id)
-                            .then(() => setDecisions((prev) => prev.filter((x) => x.id !== d.id)))
-                            .catch(console.error)
-                        }
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-marble-dim hover:text-crimson"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <p className="text-marble-dim mt-0.5">{d.rationale}</p>
-                    {d.alternatives.length > 0 && (
-                      <p className="text-stone mt-0.5">Rejected: {d.alternatives.join(", ")}</p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+          )}
+        </section>
 
-          <section className="space-y-2">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-gold" />
-              <h3 className="text-sm font-semibold text-gold">Design Gaps</h3>
-              <span className="ml-auto text-[11px] text-marble-dim">from the last critique</span>
-            </div>
-            {gaps.length === 0 ? (
-              <p className="text-xs text-marble-dim">
-                No critique yet. Run one on the Game Design page to list what the design still lacks.
-              </p>
-            ) : (
-              gaps.map((gap) => (
-                <div
-                  key={gap.id}
-                  className="flex items-center justify-between gap-2 bg-obsidian p-3 rounded border border-bronze/10"
-                >
-                  <span className="text-xs text-marble">{gap.title}</span>
+        <section className="panel space-y-3 p-5">
+          <SectionHeading title="Decisions" icon={<Bookmark className="h-4 w-4 text-gold" />} />
+          {decisions.length === 0 ? (
+            <p className="text-sm text-marble-dim">The assistant records project decisions here and uses them in later conversations.</p>
+          ) : (
+            <ul className="space-y-2">
+              {[...decisions].reverse().map((decision) => (
+                <li key={decision.id} className="rounded-sm border border-bronze/20 bg-obsidian/50 px-3 py-2 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-medium text-marble">{decision.title}</span>
+                    <button
+                      type="button"
+                      aria-label={"Forget decision " + decision.title}
+                      title="Forget this decision"
+                      className="text-marble-dim hover:text-crimson-light"
+                      onClick={() => api.memory.deleteDecision(decision.id)
+                        .then(() => setDecisions((previous) => previous.filter((item) => item.id !== decision.id)))
+                        .catch(console.error)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <p className="mt-1 text-marble-dim">{decision.rationale}</p>
+                  {decision.alternatives.length > 0 && (
+                    <p className="mt-1 text-stone">Alternatives considered: {decision.alternatives.join(", ")}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="panel space-y-3 border-crimson-light/20 p-5">
+          <SectionHeading
+            title="Design gaps"
+            icon={<AlertTriangle className="h-4 w-4 text-crimson-light" />}
+            action={<Badge variant={gaps.length ? "failed" : "approved"}>{gaps.length}</Badge>}
+          />
+          {gaps.length === 0 ? (
+            <p className="text-sm text-marble-dim">No gaps listed. Run a critique on the Game Design page for a review.</p>
+          ) : (
+            <ul className="space-y-2">
+              {gaps.map((gap) => (
+                <li key={gap.id} className="flex items-center gap-3 rounded-sm border border-bronze/20 bg-obsidian/50 px-3 py-2">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-crimson-light" />
+                  <span className="min-w-0 flex-1 text-xs text-marble">{gap.title}</span>
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => handleSendMessage(`Let's work on this gap: ${gap.title}. ${gap.description}`)}
-                    className="h-6 text-xs text-gold px-2 shrink-0"
+                    disabled={isSending}
+                    onClick={() => handleSendMessage(gap.prompt)}
+                    className="h-7 shrink-0 px-2 text-xs text-gold hover:text-gold-light"
                   >
-                    Ask AI <ArrowRight className="h-3 w-3 ml-1" />
+                    Ask AI <ArrowRight className="h-3 w-3" />
                   </Button>
-                </div>
-              ))
-            )}
-          </section>
-        </div>
-      </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </aside>
     </div>
   );
 }
