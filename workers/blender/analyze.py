@@ -214,6 +214,7 @@ def material_info(objects):
     materials = {m for o in objects for m in (slot.material for slot in o.material_slots) if m}
     images = {}
     maps = {key: False for key in PBR_INPUTS}
+    maps["ambient_occlusion"] = False
 
     def fed_by_texture(socket, seen=None):
         seen = seen or set()
@@ -240,6 +241,10 @@ def material_info(objects):
                     socket = node.inputs.get(name)
                     if socket is not None and fed_by_texture(socket):
                         maps[key] = True
+            elif node.type == "GROUP" and node.node_tree and node.node_tree.name == "glTF Material Output":
+                occlusion = node.inputs.get("Occlusion")
+                if occlusion is not None and fed_by_texture(occlusion):
+                    maps["ambient_occlusion"] = True
     sizes = [max(s) for s in images.values() if max(s) > 0]
     return {
         "material_count": len(materials),

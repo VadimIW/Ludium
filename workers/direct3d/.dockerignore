@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!sdpa_attention.py
+!app/
+!app/**

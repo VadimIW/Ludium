@@ -22,6 +22,13 @@ use std::sync::Arc;
 use tokio::process::Command;
 use uuid::Uuid;
 
+#[path = "doctor_optimization.rs"]
+mod optimization;
+pub use optimization::{MeshOptimization, MeshOptimizationResult, optimize_mesh};
+#[path = "doctor_lod_export.rs"]
+mod lod_export;
+pub use lod_export::ExportedLod;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportAssetResult {
     pub asset_id: Uuid,
@@ -35,6 +42,10 @@ pub struct ExportAssetResult {
     pub destination_dir: String,
     pub exported_files: Vec<String>,
     pub metadata_created: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_lods: Vec<ExportedLod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_textures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -190,6 +201,7 @@ async fn run_blender_script(
     }
 
     let out = Command::new(blender_bin)
+        .kill_on_drop(true)
         .arg("--background")
         .arg("--python")
         .arg(&script)
@@ -999,6 +1011,17 @@ pub async fn export_asset(
     format: Option<String>,
     destination_dir: Option<PathBuf>,
 ) -> Result<ExportAssetResult> {
+    export_asset_files(state, asset_id, target_engine, format, destination_dir, false).await
+}
+
+pub async fn export_asset_files(
+    state: &AppState,
+    asset_id: Uuid,
+    target_engine: Option<GameEngine>,
+    format: Option<String>,
+    destination_dir: Option<PathBuf>,
+    include_lods: bool,
+) -> Result<ExportAssetResult> {
     let mut asset = AssetRepository::get(state.storage.as_ref(), asset_id)
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", asset_id)))?;
@@ -1016,68 +1039,36 @@ pub async fn export_asset(
             GameEngine::Custom => "glb".to_string(),
         })
         .to_lowercase();
+    if !matches!(out_format.as_str(), "glb" | "gltf" | "fbx" | "obj") {
+        return Err(LudiumError::ValidationError(format!("Unsupported export format '{out_format}'")));
+    }
 
-    let source_path = resolve_asset_path(state, asset_id, None).await;
-    require_model_file(asset_id, &source_path)?;
-
-    let dest_dir = destination_dir
-        .or_else(|| project.assets_path.clone())
-        .or_else(|| project.project_path.as_ref().map(|p| p.join("assets")))
-        .ok_or_else(|| {
-            LudiumError::ValidationError(format!(
-                "Project '{}' has no game project or assets path; set one before exporting",
-                project.name
-            ))
-        })?;
-
-    tokio::fs::create_dir_all(&dest_dir)
-        .await
-        .map_err(|e| LudiumError::Io(format!("Failed to create export dir: {}", e)))?;
+    let resolve_destination = || {
+        destination_dir
+            .or_else(|| project.assets_path.clone())
+            .or_else(|| project.project_path.as_ref().map(|p| p.join("assets")))
+            .ok_or_else(|| {
+                LudiumError::ValidationError(format!(
+                    "Project '{}' has no game project or assets path; set one before exporting",
+                    project.name
+                ))
+            })
+    };
 
     let sanitized_name =
         asset.name.replace([' ', '/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if include_lods {
+        let dest_dir = resolve_destination()?;
+        return lod_export::export_lods(state, &asset, engine, &out_format, &dest_dir, &sanitized_name).await;
+    }
+
+    let source_path = resolve_asset_path(state, asset_id, None).await;
+    require_model_file(asset_id, &source_path)?;
+    let dest_dir = resolve_destination()?;
+    tokio::fs::create_dir_all(&dest_dir).await?;
     let target_file_name = format!("{}.{}", sanitized_name, out_format);
     let target_file_path = dest_dir.join(&target_file_name);
-
-    let source_ext = source_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    if source_ext == out_format {
-        let is_same = match (source_path.canonicalize(), target_file_path.canonicalize()) {
-            (Ok(p1), Ok(p2)) => p1 == p2,
-            _ => false,
-        };
-        if !is_same {
-            tokio::fs::copy(&source_path, &target_file_path).await?;
-        }
-    } else {
-        let blender_bin = find_blender_binary_with_state(state).await.ok_or_else(|| {
-            LudiumError::ValidationError(format!(
-                "Converting .{source_ext} to .{out_format} requires Blender. {BLENDER_REQUIRED_HINT}"
-            ))
-        })?;
-        run_blender_script(
-            &blender_bin,
-            "export.py",
-            "EXPORT",
-            &[
-                "--input".as_ref(),
-                source_path.as_os_str(),
-                "--output".as_ref(),
-                target_file_path.as_os_str(),
-            ],
-        )
-        .await?;
-        if !target_file_path.is_file() {
-            return Err(LudiumError::Provider(format!(
-                "Blender export reported success but wrote no file at {}",
-                target_file_path.display()
-            )));
-        }
-    }
+    export_model_file(state, &source_path, &target_file_path).await?;
 
     // Engine-specific metadata. Godot generates its own .import files on first scan.
     let metadata_path = match engine {
@@ -1149,7 +1140,39 @@ ModelImporter:
         destination_dir: dest_dir.to_string_lossy().into_owned(),
         exported_files: vec![target_file_name],
         metadata_created,
+        exported_lods: vec![],
+        exported_textures: vec![],
     })
+}
+
+async fn export_model_file(state: &AppState, source: &Path, target: &Path) -> Result<()> {
+    let source_ext = extension_of(source);
+    let out_format = extension_of(target);
+    if source_ext == out_format {
+        let is_same = match (source.canonicalize(), target.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !is_same {
+            tokio::fs::copy(source, target).await?;
+        }
+    } else {
+        let blender = find_blender_binary_with_state(state).await.ok_or_else(|| {
+            LudiumError::ValidationError(format!(
+                "Converting .{source_ext} to .{out_format} requires Blender. {BLENDER_REQUIRED_HINT}"
+            ))
+        })?;
+        run_blender_script(
+            &blender, "export.py", "EXPORT",
+            &["--input".as_ref(), source.as_os_str(), "--output".as_ref(), target.as_os_str()],
+        ).await?;
+        if !target.is_file() {
+            return Err(LudiumError::Provider(format!(
+                "Blender export reported success but wrote no file at {}", target.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Decimates the asset's current version (or `file_path`) via ratio or target face count
@@ -1307,7 +1330,7 @@ pub async fn generate_lods(
                 .project_dir(asset.project_id)
                 .join("processed")
                 .join(asset_id.to_string())
-                .join(format!("v{}_lods", version.version_number))
+                .join(format!("v{}_lods_{}", version.version_number, Uuid::new_v4().simple()))
         }
         None => source
             .path
@@ -1358,6 +1381,10 @@ pub async fn generate_lods(
             .strip_prefix("LOD")
             .and_then(|n| n.parse::<u32>().ok())
             .ok_or_else(|| LudiumError::Parse(format!("lod.py returned an unknown level '{lod}'")))?;
+        require_model_file(asset_id, Path::new(&file_path))?;
+        if level as usize != lods.len() || faces == 0 {
+            return Err(LudiumError::Provider(format!("Blender produced an invalid LOD level {lod}")));
+        }
         lods.push(LodItem {
             lod,
             ratio,
@@ -1370,8 +1397,8 @@ pub async fn generate_lods(
         });
     }
 
-    if lods.is_empty() {
-        return Err(LudiumError::Provider("Blender produced no LOD levels".into()));
+    if lods.len() != ratios.len() {
+        return Err(LudiumError::Provider("Blender produced an incomplete LOD set".into()));
     }
 
     if let Some(version) = &source.version {
@@ -1809,7 +1836,7 @@ f -3 -2 -1
         // Register a real GLB file as the asset's current version
         let model_path = work_dir.join("gladius.glb");
         std::fs::write(&model_path, b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00").unwrap();
-        asset_service::add_asset_version(
+        let version = asset_service::add_asset_version(
             &state,
             asset.id,
             VersionSource::Generated,
@@ -1819,6 +1846,38 @@ f -3 -2 -1
         )
         .await
         .unwrap();
+
+        let lod_export = || export_asset_files(
+            &state, asset.id, Some(GameEngine::Godot), None, Some(dest_dir.clone()), true,
+        );
+        assert!(lod_export().await.is_err());
+        assert!(!dest_dir.exists());
+        let lods = [0, 1].map(|level| AssetLod {
+            id: Uuid::new_v4(),
+            version_id: version.id,
+            level,
+            file_path: model_path.to_string_lossy().into_owned(),
+            ratio: 1.0 / (level + 1) as f32,
+            face_count: 12 / (level + 1) as u64,
+            vertex_count: 8,
+            created_at: Utc::now(),
+        });
+        LodRepository::replace_lods(state.storage.as_ref(), version.id, &lods).await.unwrap();
+        let bundle = lod_export().await.unwrap();
+        assert_eq!(bundle.exported_files, ["Gladius_Sword_LOD0.glb", "Gladius_Sword_LOD1.glb"]);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(bundle.metadata_path.unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(manifest["version_id"], version.id.to_string());
+        assert_eq!(manifest["lods"][1]["face_count"], 6);
+        assert_eq!(std::fs::read(bundle.target_path).unwrap(), std::fs::read(&model_path).unwrap());
+
+        let other_version = asset_service::add_asset_version(
+            &state, asset.id, VersionSource::Optimized,
+            model_path.to_string_lossy().into_owned(), "glb".into(), None,
+        ).await.unwrap();
+        assert_ne!(other_version.id, version.id);
+        assert!(lod_export().await.is_err(), "never export a previous version's levels");
 
         // Project has no assets path and no destination was given
         assert!(
@@ -2170,9 +2229,35 @@ f -3 -2 -1
         assert_eq!(repaired.normals.status, HealthStatus::Fixed, "{}", repaired.normals.details);
         let repaired = repair_asset(&state, asset.id, Some(dir.join("scaled.glb"))).await.unwrap();
         assert_eq!(repaired.transform.status, HealthStatus::Fixed, "{}", repaired.transform.details);
+        assert_eq!(inspect("parented.glb").await.transform.status, HealthStatus::Warning);
+        let repaired = repair_asset(&state, asset.id, Some(dir.join("parented.glb"))).await.unwrap();
+        assert_eq!(repaired.transform.status, HealthStatus::Fixed, "{}", repaired.transform.details);
         let repaired = repair_asset(&state, asset.id, Some(dir.join("duplicates.obj"))).await.unwrap();
         assert_eq!(repaired.uv.status, HealthStatus::Fixed, "{}", repaired.uv.details);
         assert!(repaired.overall_score > dupes.overall_score);
+
+        assert_eq!(inspect("seamed.glb").await.metrics["closed"], true);
+        let decimated = decimate_asset(&state, asset.id, Some(0.5), None, Some(dir.join("seamed.glb")))
+            .await
+            .unwrap();
+        assert!(decimated.output_faces < decimated.input_faces);
+        let reduced = inspect_asset(&state, asset.id, Some(decimated.output_path.into())).await.unwrap();
+        assert_eq!(reduced.metrics["closed"], true, "{}", reduced.geometry.details);
+        assert_eq!(reduced.metrics["has_uv"], true);
+
+        let input = dir.join("textured.glb");
+        let output = dir.join("textured.fbx");
+        run_blender_script(
+            &blender, "export.py", "EXPORT",
+            &["--input".as_ref(), input.as_os_str(), "--output".as_ref(), output.as_os_str()],
+        ).await.unwrap();
+        // Keep the FBX in a separate directory so reimport cannot find the source PNG on disk.
+        let fbx_dir = dir.join("fbx-only");
+        std::fs::create_dir(&fbx_dir).unwrap();
+        let fbx = fbx_dir.join("textured.fbx");
+        std::fs::rename(output, &fbx).unwrap();
+        let inspected = inspect_asset(&state, asset.id, Some(fbx)).await.unwrap();
+        assert_eq!(inspected.metrics["max_texture_resolution"], 512, "{}", inspected.materials.details);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

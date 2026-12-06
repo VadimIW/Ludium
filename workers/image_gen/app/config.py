@@ -2,18 +2,26 @@ import os
 import re
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_FLUX_MODEL = "black-forest-labs/FLUX.2-klein-4B"
+_FLUX_REVISION = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
 
 
 class Config:
-    # Stable Diffusion XL base 1.0 (CreativeML Open RAIL++-M: commercial use allowed).
-    # Any diffusers text-to-image checkpoint works (AutoPipelineForText2Image).
-    IMAGE_MODEL_ID = os.environ.get("IMAGE_MODEL_ID", "stabilityai/stable-diffusion-xl-base-1.0")
+    IMAGE_MODEL_ID = os.environ.get("IMAGE_MODEL_ID", _FLUX_MODEL)
+    IMAGE_WORKER_MODE = os.environ.get(
+        "IMAGE_WORKER_MODE", "flux2_klein" if IMAGE_MODEL_ID == _FLUX_MODEL else "standard",
+    )
+    CRM_ENABLED = IMAGE_WORKER_MODE == "crm"
+    FLUX2_KLEIN_ENABLED = IMAGE_WORKER_MODE == "flux2_klein"
+    CRM_SOURCE = os.environ.get("CRM_SOURCE", "/opt/crm")
     # A 40-character commit pins the weights exactly. A branch name ("main") is resolved to its
     # commit on the first download; that commit is cached and reported in /status, so every
     # generated reference records the exact weights it came from.
-    IMAGE_MODEL_REVISION = os.environ.get("IMAGE_MODEL_REVISION", "main")
+    IMAGE_MODEL_REVISION = os.environ.get(
+        "IMAGE_MODEL_REVISION", _FLUX_REVISION if IMAGE_MODEL_ID == _FLUX_MODEL else "main",
+    )
     # Weight variant to download ("fp16" halves the download and VRAM; "" = default weights)
-    IMAGE_MODEL_VARIANT = os.environ.get("IMAGE_MODEL_VARIANT", "fp16")
+    IMAGE_MODEL_VARIANT = os.environ.get("IMAGE_MODEL_VARIANT", "" if FLUX2_KLEIN_ENABLED else "fp16")
     MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", "/models")
     HF_HOME = os.environ.get("HF_HOME", "/models/huggingface")
     OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/outputs")

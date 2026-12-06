@@ -31,10 +31,10 @@ export class ErrorBoundary extends Component<Props, State> {
       }
 
       return (
-        <div className="flex flex-col items-center justify-center min-h-[400px] p-8 bg-obsidian text-marble rounded-xl border border-crimson/30 m-4">
-          <div className="p-4 rounded-full bg-crimson/20 text-crimson mb-4">
+        <div className="m-4 flex min-h-[400px] flex-col items-center justify-center rounded-lg border border-crimson-light/25 bg-obsidian-light p-8 text-marble">
+          <div className="mb-4 rounded-lg bg-crimson/15 p-3 text-crimson-light">
             <svg
-              className="w-10 h-10"
+              className="h-8 w-8"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -47,18 +47,19 @@ export class ErrorBoundary extends Component<Props, State> {
               />
             </svg>
           </div>
-          <h2 className="text-xl font-display font-bold text-gold mb-2">
+          <h2 className="mb-2 text-base font-semibold text-marble">
             Something went wrong
           </h2>
-          <p className="text-sm text-marble-dim max-w-md text-center mb-6 font-mono text-xs">
+          <p className="mb-6 max-w-md text-center font-mono text-xs text-marble-dim">
             {this.state.error?.message || 'An unexpected rendering error occurred.'}
           </p>
           <button
+            type="button"
             onClick={() => {
               this.setState({ hasError: false, error: null });
               window.location.reload();
             }}
-            className="px-4 py-2 bg-gold text-obsidian rounded font-semibold text-sm hover:bg-gold-light transition-colors"
+            className="rounded-md bg-gold px-4 py-2 text-sm font-medium text-obsidian transition-colors hover:bg-gold-light"
           >
             Reload Studio
           </button>

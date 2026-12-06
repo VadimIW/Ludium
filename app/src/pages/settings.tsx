@@ -4,7 +4,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Tabs } from '@/components/ui/tabs';
-import { PageHero } from '@/components/roman/ornaments';
+import { PageHeader } from '@/components/roman/ornaments';
+import { WorkerEndpointSettings } from '@/components/WorkerEndpointSettings';
 import { useProjectStore } from '@/stores/project';
 import { useGenerationStore } from '@/stores/generation';
 import {
@@ -30,19 +31,46 @@ import {
 const SETTINGS_TABS = [
   { id: 'project', label: 'Project' },
   { id: 'llm', label: 'AI & LLM' },
-  { id: 'generation', label: '3D Workers' },
+  { id: 'generation', label: 'Generation Workers' },
   { id: 'blender', label: 'Blender & Doctor' },
 ];
 
+const GEOMETRY_ENDPOINT = 'http://127.0.0.1:8001';
+const IMAGE_ENDPOINT = 'http://127.0.0.1:8005';
+
+function defaultLlmEndpoint(provider: string) {
+  if (provider === 'llamacpp') return 'http://127.0.0.1:8080/v1';
+  if (provider === 'openai') return 'https://api.openai.com/v1';
+  return 'http://127.0.0.1:11434';
+}
+
+function savedWorkerAddresses(serialized: string | undefined, current: string) {
+  let addresses: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(serialized ?? '[]');
+    if (Array.isArray(parsed)) addresses = parsed.filter((url): url is string => typeof url === 'string');
+  } catch {
+    // Older settings or a malformed history still have the active address.
+  }
+  return [...new Set([current, ...addresses].map((url) => url.trim().replace(/\/+$/, '')).filter(Boolean))];
+}
+
+type ModelCatalog = {
+  provider: string;
+  endpoint: string;
+  apiKey: string;
+  models?: string[];
+  error?: string;
+};
+
 export default function Settings() {
   const { currentProject, updateProject } = useProjectStore();
-  const { trellisHealth, checkWorkers } = useGenerationStore();
+  const checkWorkers = useGenerationStore((state) => state.checkWorkers);
 
   const [activeTab, setActiveTab] = useState('project');
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Project Settings State
   const [projectName, setProjectName] = useState('');
   const [projectDesc, setProjectDesc] = useState('');
   const [engine, setEngine] = useState<GameEngine>('Godot');
@@ -50,39 +78,31 @@ export default function Settings() {
   const [projectPath, setProjectPath] = useState('');
   const [assetsPath, setAssetsPath] = useState('');
 
-  // LLM Settings State
   const [llmProvider, setLlmProvider] = useState(() => localStorage.getItem('ludium_llm_provider') || 'ollama');
-  const [llmEndpoint, setLlmEndpoint] = useState(() => localStorage.getItem('ludium_llm_endpoint') || 'http://localhost:11434');
+  const [llmEndpoint, setLlmEndpoint] = useState(() => localStorage.getItem('ludium_llm_endpoint') ?? '');
   const [llmModel, setLlmModel] = useState(() => localStorage.getItem('ludium_llm_model') || 'qwen3.5:9b');
   const [llmApiKey, setLlmApiKey] = useState(() => localStorage.getItem('ludium_llm_key') || '');
+  const [catalog, setCatalog] = useState<ModelCatalog>();
   const [llmThink, setLlmThink] = useState('false');
-  // The assistant may call Ludium tools unless this is "false"
   const [assistantTools, setAssistantTools] = useState(true);
   const [llmContextSize, setLlmContextSize] = useState('');
   const [aiProfile, setAiProfile] = useState<'Balanced' | 'Lite' | 'Quality'>('Balanced');
 
-  // Diagnostics & GPU State
   const [healthReport, setHealthReport] = useState<RuntimeHealthReport | null>(null);
   const [isRunningDiagnostic, setIsRunningDiagnostic] = useState(false);
   const [gpuStatus, setGpuStatus] = useState<GpuStatusResponse | null>(null);
   const [swapMessage, setSwapMessage] = useState<string | null>(null);
 
-  // 3D Worker Settings State
-  const [trellisUrl, setTrellisUrl] = useState(() => localStorage.getItem('ludium_trellis_url') || 'http://localhost:8001');
-  const [imageGenUrl, setImageGenUrl] = useState(() => localStorage.getItem('ludium_image_gen_url') || 'http://127.0.0.1:8003');
-  const [imageGenOnline, setImageGenOnline] = useState<boolean | null>(null);
-  const checkImageWorker = () =>
-    api.ai
-      .checkWorkerHealth('image_gen')
-      .then(() => setImageGenOnline(true))
-      .catch(() => setImageGenOnline(false));
+  const [geometryUrl, setGeometryUrl] = useState(() => localStorage.getItem('ludium_geometry_url') ?? GEOMETRY_ENDPOINT);
+  const [imageGenUrl, setImageGenUrl] = useState(() => localStorage.getItem('ludium_image_gen_url') ?? IMAGE_ENDPOINT);
+  const [multiViewUrl, setMultiViewUrl] = useState('');
+  const [geometryAddresses, setGeometryAddresses] = useState<string[]>([]);
+  const [imageAddresses, setImageAddresses] = useState<string[]>([]);
   const [vramLimit, setVramLimit] = useState(() => localStorage.getItem('ludium_vram_limit') || '16');
 
-  // Blender / Doctor Settings State
   const [blenderPath, setBlenderPath] = useState(
     () => localStorage.getItem('ludium_blender_path') || 'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe'
   );
-  // The backend repairs generated models unless auto_repair is "false"
   const [autoRepair, setAutoRepair] = useState(
     () => localStorage.getItem('ludium_auto_repair') !== 'false'
   );
@@ -100,11 +120,8 @@ export default function Settings() {
   }, [currentProject]);
 
   useEffect(() => {
-    checkWorkers();
-    checkImageWorker();
     api.runtime.getGpuStatus().then(setGpuStatus).catch(console.error);
 
-    // Load persisted settings from SQLite settings repository
     api.settings.getAll().then((saved) => {
       if (saved.blender_path) setBlenderPath(saved.blender_path);
       if (saved.vram_limit_mb) setVramLimit(saved.vram_limit_mb);
@@ -113,14 +130,34 @@ export default function Settings() {
       if (saved.llm_context_size) setLlmContextSize(saved.llm_context_size);
       if (saved.llm_provider) setLlmProvider(saved.llm_provider);
       if (saved.llm_model) setLlmModel(saved.llm_model);
-      if (saved.llm_base_url) setLlmEndpoint(saved.llm_base_url);
+      if (saved.llm_base_url !== undefined) setLlmEndpoint(saved.llm_base_url);
       if (saved.llm_api_key) setLlmApiKey(saved.llm_api_key);
-      if (saved.trellis_url) setTrellisUrl(saved.trellis_url);
-      if (saved.image_gen_url) setImageGenUrl(saved.image_gen_url);
+      if (saved.geometry_url !== undefined) setGeometryUrl(saved.geometry_url);
+      if (saved.image_gen_url !== undefined) setImageGenUrl(saved.image_gen_url);
+      if (saved.multi_view_url !== undefined) setMultiViewUrl(saved.multi_view_url);
+      setGeometryAddresses(savedWorkerAddresses(saved.geometry_addresses, saved.geometry_url || GEOMETRY_ENDPOINT));
+      setImageAddresses(savedWorkerAddresses(saved.image_gen_addresses, saved.image_gen_url || IMAGE_ENDPOINT));
       if (saved.auto_repair) setAutoRepair(saved.auto_repair !== 'false');
       if (saved.lod_ratios) setLodRatios(saved.lod_ratios);
     }).catch(console.warn);
-  }, [checkWorkers]);
+  }, []);
+
+  const modelEndpoint = llmEndpoint.trim() || defaultLlmEndpoint(llmProvider);
+  const catalogKey = llmProvider === 'ollama' ? '' : llmApiKey.trim();
+  const currentCatalog = catalog?.provider === llmProvider && catalog.endpoint === modelEndpoint
+    && catalog.apiKey === catalogKey ? catalog : undefined;
+  const fetchingModels = !!currentCatalog && !currentCatalog.models && !currentCatalog.error;
+
+  const handleFetchModels = async () => {
+    const request = { provider: llmProvider, endpoint: modelEndpoint, apiKey: catalogKey };
+    setCatalog(request);
+    try {
+      const models = await api.settings.listLlmModels(request.provider, request.endpoint, request.apiKey || undefined);
+      setCatalog((previous) => previous === request ? { ...request, models } : previous);
+    } catch (error) {
+      setCatalog((previous) => previous === request ? { ...request, error: String(error) } : previous);
+    }
+  };
 
   const handleRunDiagnostic = async () => {
     setIsRunningDiagnostic(true);
@@ -136,7 +173,7 @@ export default function Settings() {
     }
   };
 
-  const handleSwapModel = async (target: 'llm' | 'trellis') => {
+  const handleSwapModel = async (target: 'llm' | 'geometry') => {
     try {
       setSwapMessage(`Swapping model to ${target.toUpperCase()}...`);
       const res = await api.runtime.swapModel(target);
@@ -178,7 +215,8 @@ export default function Settings() {
         });
       }
 
-      // Persist to SQLite app_settings bridge
+      const nextGeometryAddresses = savedWorkerAddresses(JSON.stringify(geometryAddresses), geometryUrl || GEOMETRY_ENDPOINT);
+      const nextImageAddresses = savedWorkerAddresses(JSON.stringify(imageAddresses), imageGenUrl || IMAGE_ENDPOINT);
       await api.settings.saveAll({
         blender_path: blenderPath,
         vram_limit_mb: vramLimit,
@@ -189,24 +227,29 @@ export default function Settings() {
         llm_model: llmModel,
         llm_base_url: llmEndpoint,
         llm_api_key: llmApiKey,
-        trellis_url: trellisUrl,
-        image_gen_url: imageGenUrl,
+        geometry_url: geometryUrl.trim(),
+        image_gen_url: imageGenUrl.trim(),
+        multi_view_url: multiViewUrl.trim(),
+        geometry_addresses: JSON.stringify(nextGeometryAddresses),
+        image_gen_addresses: JSON.stringify(nextImageAddresses),
         default_export_engine: engine,
         auto_repair: String(autoRepair),
         lod_ratios: lodRatios,
       });
 
-      // Also persist to localStorage for browser fallback
       localStorage.setItem('ludium_llm_provider', llmProvider);
       localStorage.setItem('ludium_llm_endpoint', llmEndpoint);
       localStorage.setItem('ludium_llm_model', llmModel);
       localStorage.setItem('ludium_llm_key', llmApiKey);
-      localStorage.setItem('ludium_trellis_url', trellisUrl);
+      localStorage.setItem('ludium_geometry_url', geometryUrl);
       localStorage.setItem('ludium_image_gen_url', imageGenUrl);
       localStorage.setItem('ludium_vram_limit', vramLimit);
       localStorage.setItem('ludium_blender_path', blenderPath);
       localStorage.setItem('ludium_auto_repair', String(autoRepair));
 
+      setGeometryAddresses(nextGeometryAddresses);
+      setImageAddresses(nextImageAddresses);
+      void checkWorkers();
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err: any) {
@@ -217,44 +260,43 @@ export default function Settings() {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto">
-     <div className="mx-auto max-w-[1200px] space-y-6 p-6">
-      <PageHero
-        eyebrow="Settings"
-        title="The tabularium"
-        subtitle="Project identity, the language model that drives the assistant, the 3D workers and Blender for the Asset Doctor."
-        actions={
-          <>
-            <Button variant="primary" onClick={handleSave} disabled={isSaving}>
-              <Save className="h-4 w-4" />
-              {isSaving ? 'Saving…' : 'Save changes'}
-            </Button>
-            {saveSuccess && (
-              <span className="flex items-center gap-1.5 text-sm font-medium text-laurel animate-fade-up">
-                <CheckCircle2 className="h-4 w-4" />
-                Settings saved
-              </span>
-            )}
-          </>
-        }
-      />
+    <div className="flex flex-1 flex-col overflow-y-auto">
+      <div className="sticky top-0 z-10 bg-obsidian/95 backdrop-blur-sm">
+        <PageHeader
+          title="Settings"
+          subtitle="Project configuration, LLM provider, 3D workers, and Blender Asset Doctor."
+          actions={
+            <>
+              {saveSuccess && (
+                <span className="flex items-center gap-1.5 text-xs font-medium text-laurel">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Saved
+                </span>
+              )}
+              <Button variant="primary" size="sm" onClick={handleSave} disabled={isSaving}>
+                <Save className="h-3.5 w-3.5" />
+                {isSaving ? 'Saving…' : 'Save changes'}
+              </Button>
+            </>
+          }
+          className="border-b-0"
+        />
+        <Tabs tabs={SETTINGS_TABS} activeTab={activeTab} onTabChange={setActiveTab} className="px-6" />
+      </div>
 
-      {/* Tabs */}
-      <Tabs tabs={SETTINGS_TABS} activeTab={activeTab} onTabChange={setActiveTab} />
-
-      {/* Tab: Project Settings */}
-      {activeTab === 'project' && (
-        <div className="space-y-6 max-w-4xl">
+      <div className="mx-auto w-full max-w-4xl space-y-6 p-6">
+        {/* Tab: Project Settings */}
+        {activeTab === 'project' && (
           <Card>
-            <CardHeader>
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Folder className="h-5 w-5" />
-                Project Identity &amp; Target Engine
+            <CardHeader className="border-b border-white/[0.06] pb-3.5">
+              <CardTitle className="flex items-center gap-2">
+                <Folder className="h-4 w-4 text-gold" />
+                Project identity &amp; target engine
               </CardTitle>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-2">
-                <label className="engraved text-[10px] text-marble-dim">Project Title</label>
+            <CardContent className="space-y-4 pt-5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-marble-dim">Project title</label>
                 <Input
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
@@ -262,24 +304,24 @@ export default function Settings() {
                 />
               </div>
 
-              <div className="space-y-2">
-                <label className="engraved text-[10px] text-marble-dim">Project Description &amp; Lore Hook</label>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-marble-dim">Description</label>
                 <textarea
                   value={projectDesc}
                   onChange={(e) => setProjectDesc(e.target.value)}
                   rows={3}
-                  placeholder="Briefly describe the game universe..."
+                  placeholder="Briefly describe the game universe…"
                   className="field resize-none leading-relaxed"
                 />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">Target Engine</label>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-marble-dim">Target engine</label>
                   <select
                     value={engine}
                     onChange={(e) => setEngine(e.target.value as GameEngine)}
-                    className="w-full bg-obsidian border border-bronze/30 rounded-md p-2.5 text-sm focus:outline-none focus:border-gold text-marble"
+                    className="field h-9"
                   >
                     <option value="Godot">Godot 4.x (glTF / GLB native)</option>
                     <option value="Unreal">Unreal Engine 5 (Nanite / FBX)</option>
@@ -288,12 +330,12 @@ export default function Settings() {
                   </select>
                 </div>
 
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">Project Stage</label>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-marble-dim">Project stage</label>
                   <select
                     value={stage}
                     onChange={(e) => setStage(e.target.value as ProjectStage)}
-                    className="w-full bg-obsidian border border-bronze/30 rounded-md p-2.5 text-sm focus:outline-none focus:border-gold text-marble"
+                    className="field h-9"
                   >
                     <option value="Prototype">Prototype (Rapid Mockups)</option>
                     <option value="MVP">MVP (Core Loop &amp; Key Assets)</option>
@@ -303,9 +345,9 @@ export default function Settings() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">Engine Project Path</label>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-marble-dim">Engine project path</label>
                   <Input
                     value={projectPath}
                     onChange={(e) => setProjectPath(e.target.value)}
@@ -314,8 +356,8 @@ export default function Settings() {
                   />
                 </div>
 
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">Export Assets Path</label>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-marble-dim">Export assets path</label>
                   <Input
                     value={assetsPath}
                     onChange={(e) => setAssetsPath(e.target.value)}
@@ -326,427 +368,377 @@ export default function Settings() {
               </div>
             </CardContent>
           </Card>
-        </div>
-      )}
+        )}
 
-      {/* Tab: LLM Settings & Hardware */}
-      {activeTab === 'llm' && (
-        <div className="space-y-6 max-w-4xl">
-          {/* AI Profiles */}
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Zap className="h-5 w-5" />
-                AI Runtime Profiles (GPU Memory Management)
-              </CardTitle>
-              <Badge variant="online">{aiProfile.toUpperCase()} ACTIVE</Badge>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <button
-                  type="button"
-                  onClick={() => handleApplyProfile('Balanced')}
-                  className={`p-4 rounded-lg border text-left transition-colors ${
-                    aiProfile === 'Balanced'
-                      ? 'border-gold bg-gold/10'
-                      : 'border-bronze/20 bg-obsidian hover:border-gold/40'
-                  }`}
-                >
-                  <div className="font-semibold text-sm text-gold">Balanced (RTX 4080)</div>
-                  <div className="text-xs text-marble-dim mt-1">Qwen3.5-9B Q4_K_M</div>
-                  <div className="text-[11px] text-stone mt-2 font-mono">
-                    262 144 ctx · Q8 KV · 1 LLM gen · exclusive GPU swap
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleApplyProfile('Lite')}
-                  className={`p-4 rounded-lg border text-left transition-colors ${
-                    aiProfile === 'Lite'
-                      ? 'border-gold bg-gold/10'
-                      : 'border-bronze/20 bg-obsidian hover:border-gold/40'
-                  }`}
-                >
-                  <div className="font-semibold text-sm text-marble">Lite Profile</div>
-                  <div className="text-xs text-marble-dim mt-1">Qwen2.5-3B Q4</div>
-                  <div className="text-[11px] text-stone mt-2 font-mono">
-                    32k ctx · Q4 KV · 8 GB VRAM budget
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleApplyProfile('Quality')}
-                  className={`p-4 rounded-lg border text-left transition-colors ${
-                    aiProfile === 'Quality'
-                      ? 'border-gold bg-gold/10'
-                      : 'border-bronze/20 bg-obsidian hover:border-gold/40'
-                  }`}
-                >
-                  <div className="font-semibold text-sm text-marble">Quality Profile</div>
-                  <div className="text-xs text-marble-dim mt-1">Qwen2.5-32B Q4_K_M</div>
-                  <div className="text-[11px] text-stone mt-2 font-mono">
-                    262k ctx · Q8 KV · 24GB+ VRAM required
-                  </div>
-                </button>
-              </div>
-
-              {/* VRAM State & Model Swapping */}
-              <div className="p-4 rounded bg-obsidian border border-bronze/20 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <div className="text-xs font-semibold text-marble uppercase">
-                    Current GPU Scheduler State: <span className="text-gold font-mono">{gpuStatus?.state || 'Idle'}</span>
-                  </div>
-                  <div className="text-xs text-marble-dim mt-1">
-                    Free VRAM: {gpuStatus?.metrics.free_mb || 0} MB / {gpuStatus?.metrics.total_mb || 16384} MB
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => handleSwapModel('llm')}
-                  >
-                    <Bot className="h-3.5 w-3.5 mr-1" />
-                    Load LLM (Qwen)
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => handleSwapModel('trellis')}
-                  >
-                    <ArrowLeftRight className="h-3.5 w-3.5 mr-1" />
-                    Swap to TRELLIS 3D
-                  </Button>
-                </div>
-              </div>
-              {swapMessage && (
-                <p className="text-xs text-gold font-mono animate-pulse">{swapMessage}</p>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* 8-Step Runtime Health Check */}
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Activity className="h-5 w-5" />
-                Runtime Health Diagnostic (8-Step Pre-Flight)
-              </CardTitle>
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={handleRunDiagnostic}
-                disabled={isRunningDiagnostic}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 mr-1 ${isRunningDiagnostic ? 'animate-spin' : ''}`} />
-                {isRunningDiagnostic ? 'Running Diagnostic...' : 'Run 8-Step Diagnostic'}
-              </Button>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {healthReport ? (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between pb-2 border-b border-bronze/20">
-                    <span className="text-sm font-semibold text-marble">
-                      System Status: {healthReport.overall_healthy ? (
-                        <span className="text-laurel">All Systems Ready</span>
-                      ) : (
-                        <span className="text-ember">Warnings Detected</span>
-                      )}
-                    </span>
-                    <span className="text-xs text-marble-dim font-mono">
-                      GPU: {healthReport.hardware.gpu_name} ({healthReport.hardware.total_vram_mb} MB)
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono">
-                    {healthReport.steps.map((s, idx) => (
-                      <div
-                        key={idx}
-                        className={`p-2 rounded border flex items-center justify-between ${
-                          s.is_healthy
-                            ? 'border-laurel/30 bg-laurel/5 text-marble'
-                            : 'border-ember/30 bg-ember/5 text-marble-dim'
-                        }`}
-                      >
-                        <div>
-                          <div className="font-semibold text-marble">{s.step_name}</div>
-                          <div className="text-[11px] text-stone">{s.details}</div>
-                        </div>
-                        <Badge variant={s.is_healthy ? 'online' : 'draft'}>
-                          {s.is_healthy ? 'PASS' : 'WARN'}
-                        </Badge>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <p className="text-xs text-marble-dim">
-                  Click 'Run 8-Step Diagnostic' to verify NVIDIA GPU, Docker passthrough, Ollama 262k context, TRELLIS supervisor, and inference pipeline.
-                </p>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Provider Details */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Bot className="h-5 w-5" />
-                Ollama Endpoint &amp; Model Configuration
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">LLM Provider</label>
-                  <select
-                    value={llmProvider}
-                    onChange={(e) => setLlmProvider(e.target.value)}
-                    className="w-full bg-obsidian border border-bronze/30 rounded-md p-2.5 text-sm focus:outline-none focus:border-gold text-marble"
-                  >
-                    <option value="ollama">OllamaProvider (Local Docker Container)</option>
-                    <option value="llamacpp">LlamaCppProvider (Local API)</option>
-                    <option value="openai">CloudProvider (OpenAI Compatible)</option>
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">Model Name</label>
-                  <Input
-                    value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
-                    placeholder="qwen3.5:9b"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <label className="engraved text-[10px] text-marble-dim">Ollama Endpoint URL</label>
-                <Input
-                  value={llmEndpoint}
-                  onChange={(e) => setLlmEndpoint(e.target.value)}
-                  placeholder="http://localhost:11434"
-                  className="font-mono text-xs"
-                />
-                <p className="text-[11px] text-marble-dim">
-                  {llmProvider === 'ollama'
-                    ? 'Ludium talks to Ollama over HTTP and unloads the model from VRAM before each 3D generation. For the 262k context, run Ollama with OLLAMA_KV_CACHE_TYPE=q8_0 and OLLAMA_FLASH_ATTENTION=1.'
-                    : 'OpenAI-compatible endpoint, e.g. http://127.0.0.1:8080/v1 for a llama.cpp server.'}
-                </p>
-              </div>
-
-              <div className="flex items-start gap-3">
-                <input
-                  type="checkbox"
-                  id="assistant-tools"
-                  checked={assistantTools}
-                  onChange={(e) => setAssistantTools(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
-                />
-                <label htmlFor="assistant-tools" className="text-sm text-marble">
-                  Let the AI assistant act in the project: list and create assets, write specs, start reference and 3D
-                  generation when you ask, inspect models and record decisions. Needs a model with tool calling
-                  (e.g. Qwen 3.5); turn off for models without it.
-                </label>
-              </div>
-
-              {llmProvider === 'ollama' && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <label className="engraved text-[10px] text-marble-dim">Reasoning (thinking)</label>
+        {/* Tab: LLM Settings & Hardware */}
+        {activeTab === 'llm' && (
+          <div className="space-y-5">
+            <Card>
+              <CardHeader className="border-b border-white/[0.06] pb-3.5">
+                <CardTitle className="flex items-center gap-2">
+                  <Bot className="h-4 w-4 text-gold" />
+                  Language model connection
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4 pt-5">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-marble-dim">LLM provider</label>
                     <select
-                      value={llmThink}
-                      onChange={(e) => setLlmThink(e.target.value)}
-                      className="w-full bg-obsidian border border-bronze/30 rounded-md p-2.5 text-sm focus:outline-none focus:border-gold text-marble"
+                      value={llmProvider}
+                      onChange={(e) => {
+                        if (llmEndpoint.trim() === defaultLlmEndpoint(llmProvider)
+                          || (llmProvider === 'ollama' && llmEndpoint.trim() === 'http://localhost:11434')) {
+                          setLlmEndpoint('');
+                        }
+                        setLlmProvider(e.target.value);
+                      }}
+                      className="field h-9"
                     >
-                      <option value="false">Off: fast answers (recommended)</option>
-                      <option value="true">On: slower, the model reasons first</option>
+                      <option value="ollama">Ollama</option>
+                      <option value="llamacpp">llama.cpp</option>
+                      <option value="openai">OpenAI-compatible</option>
                     </select>
                   </div>
-                  <div className="space-y-2">
-                    <label className="engraved text-[10px] text-marble-dim">Context size (tokens)</label>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="llm-model" className="text-xs font-medium text-marble-dim">Model name</label>
                     <Input
-                      type="number"
-                      value={llmContextSize}
-                      onChange={(e) => setLlmContextSize(e.target.value)}
-                      placeholder="262144 (AI profile default)"
-                      className="font-mono text-xs"
+                      id="llm-model"
+                      value={llmModel}
+                      onChange={(e) => setLlmModel(e.target.value)}
+                      placeholder="qwen3.5:9b"
                     />
                   </div>
                 </div>
-              )}
 
-              {llmProvider !== 'ollama' && (
-                <div className="space-y-2">
-                  <label className="engraved text-[10px] text-marble-dim">API Key (if required)</label>
+                <div className="space-y-1.5">
+                  <label htmlFor="llm-endpoint" className="text-xs font-medium text-marble-dim">Endpoint URL</label>
                   <Input
-                    type="password"
-                    value={llmApiKey}
-                    onChange={(e) => setLlmApiKey(e.target.value)}
-                    placeholder="Enter API key for cloud provider"
+                    id="llm-endpoint"
+                    value={llmEndpoint}
+                    onChange={(e) => setLlmEndpoint(e.target.value)}
+                    placeholder={defaultLlmEndpoint(llmProvider)}
                     className="font-mono text-xs"
                   />
+                  <p className="text-[11px] text-stone">
+                    {llmProvider === 'ollama'
+                      ? 'Host address and published port of your Ollama server.'
+                      : 'API base URL of your server, including its API prefix if required.'}
+                  </p>
                 </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
-      )}
 
-      {/* Tab: 3D Workers (TRELLIS) */}
-      {activeTab === 'generation' && (
-        <div className="space-y-6 max-w-4xl">
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-2">
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Server className="h-5 w-5" />
-                Microsoft TRELLIS Worker (Official Image-Conditioned Pipeline)
-              </CardTitle>
-              <Button variant="secondary" size="sm" onClick={() => checkWorkers()}>
-                <RefreshCw className="h-3.5 w-3.5 mr-1" />
-                Test TRELLIS Status
-              </Button>
-            </CardHeader>
-            <CardContent className="space-y-4 pt-2">
-              <div className="p-4 rounded-lg bg-obsidian border border-bronze/20 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-marble text-sm">TRELLIS Supervisor Endpoint</span>
-                  <Badge variant={trellisHealth ? 'online' : 'failed'}>
-                    {trellisHealth ? 'SUPERVISOR ONLINE' : 'OFFLINE'}
-                  </Badge>
-                </div>
-                <Input
-                  value={trellisUrl}
-                  onChange={(e) => setTrellisUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8001"
-                  className="bg-obsidian-lighter border-bronze/30 text-xs font-mono"
-                />
-                <div className="text-xs text-marble-dim space-y-1">
-                  <p>• <strong>Source Distribution:</strong> `microsoft/TRELLIS` (pinned commit SHA)</p>
-                  <p>• <strong>Model Weights:</strong> `microsoft/TRELLIS-image-large` (~1.2B params, persistent volume `/models`)</p>
-                  <p>• <strong>Lazy Loading:</strong> Model weights loaded on-demand only during generation</p>
-                  <p>• <strong>Isolated Process:</strong> Generation runs in isolated subprocess and exits immediately to release CUDA context</p>
-                  <p>• <strong>Network:</strong> Bound locally to `127.0.0.1:8001` (never exposed public)</p>
-                </div>
-              </div>
+                {llmProvider !== 'ollama' && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="llm-api-key" className="text-xs font-medium text-marble-dim">API key (if required)</label>
+                    <Input
+                      id="llm-api-key"
+                      type="password"
+                      value={llmApiKey}
+                      onChange={(e) => setLlmApiKey(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                )}
 
-              <div className="p-4 rounded-lg bg-obsidian border border-bronze/20 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-marble text-sm">Reference Image Worker Endpoint</span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={checkImageWorker}
-                      className="text-[11px] text-gold hover:underline"
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="secondary" size="sm" onClick={handleFetchModels} disabled={fetchingModels}>
+                    <RefreshCw className={`h-3.5 w-3.5 ${fetchingModels ? 'animate-spin' : ''}`} />
+                    {fetchingModels ? 'Fetching…' : 'Fetch models'}
+                  </Button>
+                  {!!currentCatalog?.models?.length && (
+                    <select
+                      aria-label="Available models"
+                      className="field h-8 min-w-0 flex-1 py-0 font-mono text-xs"
+                      value={currentCatalog.models.includes(llmModel) ? llmModel : ''}
+                      onChange={(e) => setLlmModel(e.target.value)}
                     >
-                      Test
+                      <option value="" disabled>Choose an available model</option>
+                      {currentCatalog.models.map((model) => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  )}
+                </div>
+                {currentCatalog?.models?.length === 0 && (
+                  <p role="status" className="text-xs text-marble-dim">The server reported no models.</p>
+                )}
+                {currentCatalog?.error && (
+                  <p role="alert" className="break-words text-xs text-crimson-light">{currentCatalog.error}</p>
+                )}
+
+                <div className="flex items-start gap-2.5 pt-1">
+                  <input
+                    type="checkbox"
+                    id="assistant-tools"
+                    checked={assistantTools}
+                    onChange={(e) => setAssistantTools(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded accent-gold"
+                  />
+                  <label htmlFor="assistant-tools" className="text-xs leading-relaxed text-marble-dim">
+                    <span className="font-medium text-marble">Allow assistant tool calling</span> — create/list assets,
+                    write specs, start reference/3D jobs, inspect models, and record decisions. Disable for models without tool support.
+                  </label>
+                </div>
+
+                {llmProvider === 'ollama' && (
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-marble-dim">Reasoning (thinking)</label>
+                      <select
+                        value={llmThink}
+                        onChange={(e) => setLlmThink(e.target.value)}
+                        className="field h-9"
+                      >
+                        <option value="false">Off — fast answers (recommended)</option>
+                        <option value="true">On — slower, reasons before replying</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-marble-dim">Context size (tokens)</label>
+                      <Input
+                        type="number"
+                        value={llmContextSize}
+                        onChange={(e) => setLlmContextSize(e.target.value)}
+                        placeholder="262144 (AI profile default)"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            {/* AI Profiles & GPU */}
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between border-b border-white/[0.06] pb-3.5">
+                <CardTitle className="flex items-center gap-2">
+                  <Zap className="h-4 w-4 text-gold" />
+                  Runtime profiles &amp; GPU memory
+                </CardTitle>
+                <Badge variant="online">{aiProfile}</Badge>
+              </CardHeader>
+              <CardContent className="space-y-4 pt-5">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {[
+                    { id: 'Balanced' as const, name: 'Balanced (RTX 4080)', model: 'Qwen3.5-9B Q4_K_M', spec: '262k ctx · Q8 KV · 16 GB' },
+                    { id: 'Lite' as const, name: 'Lite', model: 'Qwen2.5-3B Q4', spec: '32k ctx · Q4 KV · 8 GB' },
+                    { id: 'Quality' as const, name: 'Quality', model: 'Qwen2.5-32B Q4_K_M', spec: '262k ctx · Q8 KV · 24 GB+' },
+                  ].map((prof) => (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      onClick={() => handleApplyProfile(prof.id)}
+                      className={`rounded-md border p-3.5 text-left transition-colors ${
+                        aiProfile === prof.id
+                          ? 'border-gold/60 bg-gold/10'
+                          : 'border-white/[0.08] bg-obsidian hover:border-white/20'
+                      }`}
+                    >
+                      <div className={`text-sm font-medium ${aiProfile === prof.id ? 'text-gold-light' : 'text-marble'}`}>
+                        {prof.name}
+                      </div>
+                      <div className="mt-0.5 text-xs text-marble-dim">{prof.model}</div>
+                      <div className="mt-2 font-mono text-[11px] text-stone">{prof.spec}</div>
                     </button>
-                    <Badge variant={imageGenOnline ? 'online' : 'failed'}>
-                      {imageGenOnline === null ? 'CHECKING' : imageGenOnline ? 'ONLINE' : 'OFFLINE'}
-                    </Badge>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-white/[0.07] bg-obsidian p-3.5">
+                  <div>
+                    <div className="text-xs font-medium text-marble">
+                      GPU scheduler: <span className="font-mono text-gold-light">{gpuStatus?.state || 'Idle'}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-stone">
+                      Free VRAM: {gpuStatus?.metrics.free_mb || 0} / {gpuStatus?.metrics.total_mb || 16384} MB
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="secondary" onClick={() => handleSwapModel('llm')}>
+                      <Bot className="h-3.5 w-3.5" />
+                      Load LLM
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleSwapModel('geometry')}>
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                      Swap to Geometry worker
+                    </Button>
                   </div>
                 </div>
-                <Input
-                  value={imageGenUrl}
-                  onChange={(e) => setImageGenUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8003"
-                  className="bg-obsidian-lighter border-bronze/30 text-xs font-mono"
-                />
-                <div className="text-xs text-marble-dim space-y-1">
-                  <p>• <strong>Model:</strong> Stable Diffusion XL base 1.0 by default (`IMAGE_MODEL_ID`); the exact commit is recorded with every reference</p>
-                  <p>• <strong>Use:</strong> candidate references from the asset spec and Art Style Guide; approve one, then generate 3D</p>
-                  <p>• <strong>GPU:</strong> loaded per job in its own process, never at the same time as the LLM or TRELLIS</p>
-                  <p>• <strong>Optional:</strong> without it, upload your own reference images</p>
-                </div>
-              </div>
+                {swapMessage && <p className="font-mono text-xs text-gold-light">{swapMessage}</p>}
+              </CardContent>
+            </Card>
 
-              <div className="space-y-2 pt-2">
-                <label className="engraved text-[10px] text-marble-dim">Maximum GPU VRAM Allocation (GB)</label>
-                <div className="flex items-center gap-4">
+            {/* Runtime Health Check */}
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between border-b border-white/[0.06] pb-3.5">
+                <CardTitle className="flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-gold" />
+                  Runtime health diagnostic
+                </CardTitle>
+                <Button size="sm" variant="secondary" onClick={handleRunDiagnostic} disabled={isRunningDiagnostic}>
+                  <RefreshCw className={`h-3.5 w-3.5 ${isRunningDiagnostic ? 'animate-spin' : ''}`} />
+                  {isRunningDiagnostic ? 'Running…' : 'Run 8-step check'}
+                </Button>
+              </CardHeader>
+              <CardContent className="pt-4">
+                {healthReport ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5 text-xs">
+                      <span className="font-medium text-marble">
+                        Status:{' '}
+                        {healthReport.overall_healthy ? (
+                          <span className="text-laurel">All systems ready</span>
+                        ) : (
+                          <span className="text-amber">Warnings detected</span>
+                        )}
+                      </span>
+                      <span className="font-mono text-stone">
+                        {healthReport.hardware.gpu_name} ({healthReport.hardware.total_vram_mb} MB)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 font-mono text-xs md:grid-cols-2">
+                      {healthReport.steps.map((s, idx) => (
+                        <div
+                          key={idx}
+                          className={`flex items-center justify-between gap-2 rounded-md border p-2.5 ${
+                            s.is_healthy
+                              ? 'border-laurel/25 bg-laurel/5'
+                              : 'border-amber/25 bg-amber/5'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-marble">{s.step_name}</div>
+                            <div className="truncate text-[11px] text-stone">{s.details}</div>
+                          </div>
+                          <Badge variant={s.is_healthy ? 'online' : 'draft'}>
+                            {s.is_healthy ? 'Pass' : 'Warn'}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-stone">
+                    Run diagnostics to check configured AI services and GPU visibility.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          </div>
+        )}
+
+        {/* Tab: Generation Workers */}
+        {activeTab === 'generation' && (
+          <Card>
+            <CardHeader className="border-b border-white/[0.06] pb-3.5">
+              <CardTitle className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-gold" />
+                Generation worker connections
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4 pt-5">
+              <p className="text-xs text-marble-dim">
+                Enter the HTTP address of a compatible worker. Saved addresses apply to new generation jobs.
+              </p>
+              <WorkerEndpointSettings
+                worker="geometry"
+                label="3D geometry worker"
+                endpoint={geometryUrl}
+                defaultEndpoint={GEOMETRY_ENDPOINT}
+                savedEndpoints={geometryAddresses}
+                onChange={setGeometryUrl}
+              />
+              <WorkerEndpointSettings
+                worker="image_gen"
+                label="Reference image worker"
+                endpoint={imageGenUrl}
+                defaultEndpoint={IMAGE_ENDPOINT}
+                savedEndpoints={imageAddresses}
+                onChange={setImageGenUrl}
+              />
+              <WorkerEndpointSettings
+                worker="multi_view"
+                label="Six-view image worker override"
+                endpoint={multiViewUrl}
+                defaultEndpoint={imageGenUrl.trim() || IMAGE_ENDPOINT}
+                savedEndpoints={[]}
+                onChange={setMultiViewUrl}
+              />
+              <div className="space-y-1.5 pt-1">
+                <label className="text-xs font-medium text-marble-dim">Maximum GPU VRAM allocation (GB)</label>
+                <div className="flex items-center gap-3">
                   <Input
                     type="number"
                     value={vramLimit}
                     onChange={(e) => setVramLimit(e.target.value)}
                     min={8}
                     max={64}
-                    className="w-32 bg-obsidian border-bronze/30 text-marble"
+                    className="w-28 font-mono"
                   />
-                  <span className="text-xs text-marble-dim">
-                    Total GPU memory used for VRAM admission checks (RTX 4080: 16).
+                  <span className="text-xs text-stone">
+                    Used for VRAM admission checks (e.g. RTX 4080: 16).
                   </span>
                 </div>
               </div>
             </CardContent>
           </Card>
-        </div>
-      )}
+        )}
 
-      {/* Tab: Blender & Mesh Doctor */}
-      {activeTab === 'blender' && (
-        <div className="space-y-6 max-w-4xl">
+        {/* Tab: Blender & Mesh Doctor */}
+        {activeTab === 'blender' && (
           <Card>
-            <CardHeader>
-              <CardTitle className="engraved flex items-center gap-2 text-[13px] text-marble [&>svg]:text-gold">
-                <Wrench className="h-5 w-5" />
-                Asset Doctor &amp; Blender Headless Pipeline
+            <CardHeader className="border-b border-white/[0.06] pb-3.5">
+              <CardTitle className="flex items-center gap-2">
+                <Wrench className="h-4 w-4 text-gold" />
+                Asset Doctor &amp; Blender headless pipeline
               </CardTitle>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-2">
-                <label className="engraved text-[10px] text-marble-dim">Blender Executable Path</label>
+            <CardContent className="space-y-4 pt-5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-marble-dim">Blender executable path</label>
                 <Input
                   value={blenderPath}
                   onChange={(e) => setBlenderPath(e.target.value)}
                   placeholder="C:\Program Files\Blender Foundation\Blender 4.2\blender.exe"
                   className="font-mono text-xs"
                 />
-                <p className="text-[11px] text-marble-dim">
-                  Invoked headlessly (`blender --background --python`) for mesh inspection, LOD decimation, and texture baking.
+                <p className="text-[11px] text-stone">
+                  Invoked headlessly (`blender --background --python`) for mesh inspection, decimation, and LODs.
                 </p>
               </div>
 
-              <div className="space-y-3 pt-2">
-                <p className="text-sm text-marble-dim">
-                  Every generated model is inspected by the Asset Doctor; the score is recorded in its provenance.
+              <div className="flex items-start gap-2.5 pt-1">
+                <input
+                  type="checkbox"
+                  id="auto-repair"
+                  checked={autoRepair}
+                  onChange={(e) => setAutoRepair(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded accent-gold"
+                />
+                <label htmlFor="auto-repair" className="text-xs leading-relaxed text-marble-dim">
+                  <span className="font-medium text-marble">Auto-repair generated models</span> — merge duplicate
+                  vertices, dissolve degenerate faces, and recalculate normals as a new version while keeping the raw output one version back.
+                </label>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="lod-ratios" className="text-xs font-medium text-marble-dim">
+                  LOD ratios (LOD0, LOD1, …)
+                </label>
+                <Input
+                  id="lod-ratios"
+                  value={lodRatios}
+                  onChange={(e) => setLodRatios(e.target.value)}
+                  placeholder="1, 0.5, 0.25, 0.1"
+                  className="max-w-xs font-mono text-xs"
+                />
+                <p className="text-[11px] text-stone">
+                  Share of faces kept per level, starting at 1 and decreasing.
                 </p>
-
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    id="auto-repair"
-                    checked={autoRepair}
-                    onChange={(e) => setAutoRepair(e.target.checked)}
-                    className="h-4 w-4 rounded bg-obsidian border-bronze/40 text-gold focus:ring-gold"
-                  />
-                  <label htmlFor="auto-repair" className="text-sm text-marble">
-                    Auto-repair generated models (merge duplicate vertices, dissolve degenerate faces, recalculate normals).
-                    The repaired mesh is saved as a new version; the raw output stays one version back.
-                  </label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="lod-ratios" className="text-xs font-semibold text-marble-dim uppercase">
-                    LOD ratios (LOD0, LOD1, …)
-                  </label>
-                  <Input
-                    id="lod-ratios"
-                    value={lodRatios}
-                    onChange={(e) => setLodRatios(e.target.value)}
-                    placeholder="1, 0.5, 0.25, 0.1"
-                    className="bg-obsidian-lighter border-bronze/30 text-xs font-mono max-w-xs"
-                  />
-                  <p className="text-xs text-marble-dim">
-                    Share of faces kept per level; starts at 1 and decreases. Used by Generate LODs.
-                  </p>
-                </div>
               </div>
             </CardContent>
           </Card>
-        </div>
-      )}
-     </div>
+        )}
+      </div>
     </div>
   );
 }

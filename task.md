@@ -1,5 +1,7 @@
 # Ludium Implementation Status
 
+Current geometry runtime: FLUX concept approval → VecShape → Direct3D-V3 at 512 → Mesh Doctor → GLB export. See [the geometry worker documentation](README.md#vecshape-and-direct3d-v3-geometry) for setup. The dated milestones below record earlier implementations.
+
 ## Completed Epics & Features
 
 - [x] **Epic 0: Project Setup & Monorepo Structure**
@@ -108,14 +110,15 @@
 - [x] **Spec revisions and stored health reports** (2026-11-05): `asset_spec_revisions`, real `asset_spec_version` in provenance; inspections of a version are stored (`health_reports`) and shown on selection.
 - [x] **Assistant tool calling and project memory** (2026-11-05): Ollama and OpenAI-compatible tool calls; `assistant_tools.rs` (list/create assets, write specs, start reference / 3D generation, inspect, jobs, record decisions), up to 5 tool rounds per turn, tools run between LLM rounds (no GPU-lease deadlock). `project_decisions` and `tool_executions` tables; decisions are part of every prompt. MCP `memory.record_decision` / `memory.list_decisions`. UI: tool runs in the chat, Decisions panel, real design gaps, `assistant_tools` toggle.
 - [x] **Asset Doctor** (2026-11-05): `analyze.py` measures holes (boundary loops), non-manifold edges, true duplicates vs seam splits, degenerate / loose geometry, self-intersections, normals (missing, inconsistent winding, inverted), transforms and pivot, UV islands / overlap / out-of-range / texel density, textures and PBR maps. `doctor_checks.rs` turns them into six checks (geometry, normals, transform, UV, materials, polycount against the spec) and a weighted score; unmeasured checks are `NotChecked`. `repair.py` also applies transforms, centers the pivot at the bottom, removes loose parts, unwraps missing UVs and rebuilds shading while keeping the file's hard edges. Verified with Blender 4.0.2 (`workers/blender/tests/make_fixtures.py`).
+- [x] **Static mesh optimization** (2026-12-06). Doctor and MCP create versioned QuadriFlow retopology with an editable quad `.blend`, bake five PBR maps from a source version through Cycles CPU, and downscale material textures. LODs from the current version export together as GLB or FBX with `lods.json`. FBX bundles include the embedded glTF texture images and channel mappings for material setup.
 - [x] **MCP Streamable HTTP** (2026-11-05): `ludium-mcp --http [127.0.0.1:8765]`, POST `/mcp`, loopback only, Origin check, protocol version negotiation.
 - [x] **UI polish** (2026-11-05): "Ask AI" panel on every page (shares the conversation and tools), stored LODs selectable in the viewer, statuses aligned with the backend (Home counters counted statuses the backend never sends), invented figures removed (health score 92, AI memory 184k, model labels, design gaps).
 
 ## Still open
-- Variations of an existing asset (`create_asset_variation` returns an error), remesh / retopology, baking, texture resize.
+- Variations of an existing asset (`create_asset_variation` returns an error).
 - Rigging and animation data model (PRD §26-27); model benchmarks (PRD §20, LLM requirements §49).
 - Project Memory beyond decisions and tool runs: scenes, scripts, code retrieval and dependency graph (LLM requirements §23-25, §44); hardware detection and Lite / Quality profiles.
-- Export of LODs and an Approved check before export; engine metadata files are minimal.
+- Approved check before export and automatic setup of LOD switching in game engines.
 - DINOv2 revision used by TRELLIS is not pinned.
 
 ## Verification

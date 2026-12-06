@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img">
+<title>Ludium</title>
+<rect x="0.5" y="0.5" width="127" height="127" rx="29" fill="#0B0B0F" stroke="#39303A"/>
+<g transform="translate(7.5 6) scale(0.86)">
+<path d="M24 29 46 17 64 27V64L101 84V102L79 114 24 84Z" fill="#D5A952"/>
+<path d="M24 29 46 17 64 27 42 39Z" fill="#F3D889"/>
+<path d="M42 39 64 27V64L42 76Z" fill="#A87432"/>
+<path d="M42 76 64 64 101 84 79 96Z" fill="#F3D889"/>
+<path d="M79 96 101 84V102L79 114Z" fill="#79501F"/>
+<path d="M70 39 89 29 108 39V59L89 69 70 59Z" fill="#D5A952"/>
+<path d="M70 39 89 29 108 39 89 49Z" fill="#F3D889"/>
+<path d="M89 49 108 39V59L89 69Z" fill="#A87432"/>
+</g>
+</svg>

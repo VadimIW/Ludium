@@ -1,8 +1,8 @@
 """
 Reference image generation supervisor.
 
-Same process model as the TRELLIS worker: the API process never imports torch or touches
-CUDA. Each job runs in a freshly spawned process that loads the diffusion pipeline, renders
+The API process never imports torch or touches CUDA. Each job runs in a freshly spawned
+process that loads the diffusion pipeline, renders
 every requested image, saves PNGs and exits, so the CUDA context and all VRAM are released
 when the job finishes (or is cancelled / killed).
 """
@@ -17,6 +17,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from .config import config
+from .views import CANONICAL_VIEWS, flux_view_anchor, flux_view_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +41,31 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
             raise RuntimeError("CUDA is not available inside the image worker container")
 
         progress(0.02, "loading_model")
-        from diffusers import AutoPipelineForText2Image
+        source_image = params.get("source_image")
+        views = params.get("views", CANONICAL_VIEWS)
+        if source_image is not None and config.CRM_ENABLED:
+            from .crm import generate_views
+            generate_views(model_dir, source_image, params["seeds"][0], output_paths, progress, views)
+            result_queue.put({"type": "result", "success": True, "output_paths": output_paths})
+            return
 
-        load_kwargs = {"torch_dtype": torch.float16, "use_safetensors": True}
-        if params["variant"]:
-            load_kwargs["variant"] = params["variant"]
-        pipe = AutoPipelineForText2Image.from_pretrained(model_dir, **load_kwargs)
-        pipe.to("cuda")
+        if config.FLUX2_KLEIN_ENABLED:
+            from diffusers import Flux2KleinPipeline
+
+            pipe = Flux2KleinPipeline.from_pretrained(model_dir, torch_dtype=torch.bfloat16, use_safetensors=True)
+            # Keep each component on CUDA only during its part of the pipeline.
+            pipe.enable_model_cpu_offload()
+            conditioning = {"image": flux_view_anchor(source_image)} if source_image is not None else {}
+        else:
+            from diffusers import AutoPipelineForText2Image
+
+            load_kwargs = {"torch_dtype": torch.float16, "use_safetensors": True}
+            if params["variant"]:
+                load_kwargs["variant"] = params["variant"]
+            pipe = AutoPipelineForText2Image.from_pretrained(model_dir, **load_kwargs)
+            pipe.to("cuda")
+            conditioning = {"negative_prompt": params["negative_prompt"] or None}
+
         pipe.set_progress_bar_config(disable=True)
         # Decoding a 1024px latent is the VRAM peak; tiling keeps it well below the UNet's
         if hasattr(pipe, "enable_vae_tiling"):
@@ -56,6 +75,7 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
         steps = params["num_steps"]
         for index, path in enumerate(output_paths):
             base = 0.1 + 0.9 * index / count
+            prompt = flux_view_prompt(views[index]) if source_image is not None else params["prompt"]
 
             def on_step_end(_pipe, step, _timestep, callback_kwargs, base=base):
                 progress(base + 0.9 * (step + 1) / (steps * count), f"image_{index + 1}_of_{count}")
@@ -64,14 +84,14 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
             generator = torch.Generator(device="cuda").manual_seed(params["seeds"][index])
             with torch.inference_mode():
                 image = pipe(
-                    prompt=params["prompt"],
-                    negative_prompt=params["negative_prompt"] or None,
+                    prompt=prompt,
                     width=params["width"],
                     height=params["height"],
                     num_inference_steps=steps,
                     guidance_scale=params["guidance_scale"],
                     generator=generator,
                     callback_on_step_end=on_step_end,
+                    **conditioning,
                 ).images[0]
             image.save(path, format="PNG")
             if not os.path.isfile(path) or os.path.getsize(path) == 0:
@@ -110,8 +130,13 @@ def _query_nvidia_smi() -> Dict:
         return empty
 
 
-def _allow_patterns(variant: str) -> List[str]:
-    """Configs, tokenizers and one set of weights (a full SDXL repo holds several)."""
+def _allow_patterns(variant: str, *, flux2_klein: bool = False) -> List[str]:
+    """Fetch one Diffusers layout, excluding duplicate single-file weights."""
+    if flux2_klein:
+        return [
+            "model_index.json", "scheduler/*", "text_encoder/*.json", "text_encoder/*.safetensors",
+            "tokenizer/*", "transformer/*.json", "transformer/*.safetensors", "vae/*.json", "vae/*.safetensors",
+        ]
     weights = [f"*.{variant}.safetensors"] if variant else ["*.safetensors"]
     return ["*.json", "*.txt", "tokenizer*/*"] + weights
 
@@ -166,10 +191,13 @@ class ImageGenerator:
                 repo_id=config.IMAGE_MODEL_ID,
                 revision=commit,
                 local_dir=model_dir,
-                allow_patterns=_allow_patterns(config.IMAGE_MODEL_VARIANT),
+                allow_patterns=["pixel-diffusion.pth"] if config.CRM_ENABLED else _allow_patterns(
+                    config.IMAGE_MODEL_VARIANT, flux2_klein=config.FLUX2_KLEIN_ENABLED,
+                ),
             )
-            if not os.path.isfile(os.path.join(model_dir, "model_index.json")):
-                raise RuntimeError(f"Downloaded snapshot has no model_index.json: {model_dir}")
+            required_file = "pixel-diffusion.pth" if config.CRM_ENABLED else "model_index.json"
+            if not os.path.isfile(os.path.join(model_dir, required_file)):
+                raise RuntimeError(f"Downloaded snapshot has no {required_file}: {model_dir}")
             with open(os.path.join(model_dir, _DOWNLOAD_MARKER), "w") as f:
                 f.write(commit)
             if not config.revision_is_pinned:

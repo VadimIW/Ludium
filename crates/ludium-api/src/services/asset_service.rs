@@ -4,6 +4,7 @@ use ludium_core::{
     domain::{
         asset::{Asset, AssetCategory, AssetSource, AssetStatus, AssetType},
         asset_version::{AssetVersion, Provenance, VersionSource},
+        health::AssetHealthReport,
         job::Job,
     },
     error::{LudiumError, Result},
@@ -184,37 +185,16 @@ pub async fn add_asset_version(
     file_format: String,
     provenance_data: Option<Provenance>,
 ) -> Result<AssetVersion> {
-    let next_version_num =
-        AssetVersionRepository::get_latest_for_asset(state.storage.as_ref(), asset_id)
-            .await?
-            .map_or(1, |latest| latest.version_number + 1);
-    let version_id = Uuid::new_v4();
-
     let version = AssetVersion {
-        id: version_id,
+        id: Uuid::new_v4(),
         asset_id,
-        version_number: next_version_num,
+        version_number: 0,
         source,
         file_path,
         file_format,
         created_at: Utc::now(),
     };
-    AssetVersionRepository::create_version(state.storage.as_ref(), &version).await?;
-
-    if let Some(mut prov) = provenance_data {
-        prov.id = Uuid::new_v4();
-        prov.version_id = version_id;
-        prov.created_at = Utc::now();
-        ProvenanceRepository::save(state.storage.as_ref(), &prov).await?;
-    }
-
-    if let Ok(Some(mut asset)) = AssetRepository::get(state.storage.as_ref(), asset_id).await {
-        asset.current_version_id = Some(version_id);
-        asset.updated_at = Utc::now();
-        let _ = AssetRepository::save(state.storage.as_ref(), &asset).await;
-    }
-
-    Ok(version)
+    state.storage.append_asset_version(version, provenance_data, None, None).await
 }
 
 /// Records `output` (made from `parent` by a processing step such as repair or decimation) as
@@ -230,6 +210,30 @@ pub async fn record_processing_step(
     step: String,
     details: serde_json::Value,
 ) -> Result<AssetVersion> {
+    let (version, provenance) = processing_version(state, parent, output, step, details).await?;
+    state.storage.append_asset_version(version, Some(provenance), None, None).await
+}
+
+/// Stores the optimization and its inspection only if the version used as input is still current.
+pub async fn record_optimization(
+    state: &AppState,
+    parent: &AssetVersion,
+    output: &Path,
+    step: String,
+    details: serde_json::Value,
+    health: &mut AssetHealthReport,
+) -> Result<AssetVersion> {
+    let (version, provenance) = processing_version(state, parent, output, step, details).await?;
+    state.storage.append_asset_version(version, Some(provenance), Some(health), Some(parent.id)).await
+}
+
+async fn processing_version(
+    state: &AppState,
+    parent: &AssetVersion,
+    output: &Path,
+    step: String,
+    details: serde_json::Value,
+) -> Result<(AssetVersion, Provenance)> {
     let mut prov = ProvenanceRepository::get_for_version(state.storage.as_ref(), parent.id)
         .await?
         .unwrap_or_else(|| Provenance {
@@ -265,15 +269,16 @@ pub async fn record_processing_step(
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_else(|| parent.file_format.clone());
-    add_asset_version(
-        state,
-        parent.asset_id,
-        VersionSource::Optimized,
-        output.to_string_lossy().into_owned(),
-        format,
-        Some(prov),
-    )
-    .await
+    let version = AssetVersion {
+        id: Uuid::new_v4(),
+        asset_id: parent.asset_id,
+        version_number: 0,
+        source: VersionSource::Optimized,
+        file_path: output.to_string_lossy().into_owned(),
+        file_format: format,
+        created_at: Utc::now(),
+    };
+    Ok((version, prov))
 }
 
 /// Makes an earlier (or later) version the asset's current one, e.g. to restore a previous model.

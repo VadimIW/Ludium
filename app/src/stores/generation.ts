@@ -12,7 +12,7 @@ export interface GenerateAssetParams {
 
 interface GenerationState {
   jobs: Job[];
-  trellisHealth: WorkerHealth | null;
+  geometryHealth: WorkerHealth | null;
   isLoading: boolean;
   error: string | null;
 
@@ -26,13 +26,13 @@ interface GenerationState {
 
 export const useGenerationStore = create<GenerationState>((set, get) => ({
   jobs: [],
-  trellisHealth: null,
+  geometryHealth: null,
   isLoading: false,
   error: null,
 
   checkWorkers: async () => {
-    const trellisHealth = await api.ai.checkWorkerHealth('trellis').catch(() => null);
-    set({ trellisHealth });
+    const geometryHealth = await api.ai.checkWorkerHealth('geometry').catch(() => null);
+    set({ geometryHealth });
   },
 
   loadJobs: async (projectId: string) => {

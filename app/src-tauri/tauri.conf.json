@@ -8,6 +8,9 @@
     "devUrl": "http://localhost:5173",
     "frontendDist": "../dist"
   },
+  "bundle": {
+    "icon": ["icons/icon.ico", "icons/icon.png"]
+  },
   "app": {
     "windows": [
       {

@@ -1,4 +1,5 @@
 use crate::AppState;
+pub use ludium_core::domain::gdd::UpdateGddBrief;
 use ludium_core::{
     domain::gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
     error::{LudiumError, Result},
@@ -25,6 +26,17 @@ pub async fn get_design(state: &AppState, project_id: Uuid) -> Result<Option<Gam
 
 pub async fn save_design(state: &AppState, gdd: &GameDesignDocument) -> Result<()> {
     GddRepository::save(state.storage.as_ref(), gdd).await
+}
+
+pub async fn update_brief(
+    state: &AppState,
+    project_id: Uuid,
+    update: UpdateGddBrief,
+) -> Result<GameDesignDocument> {
+    GddRepository::patch_brief(state.storage.as_ref(), project_id, update).await?;
+    get_design(state, project_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("GDD for project {project_id} not found")))
 }
 
 /// Sections of a new Living GDD (PRD section 6). Only the Overview is pre-filled, with the
@@ -101,31 +113,14 @@ pub async fn update_section(
     content: Option<String>,
     status: Option<SectionStatus>,
 ) -> Result<GddSection> {
-    let mut gdd = GddRepository::get_for_project(state.storage.as_ref(), project_id)
+    GddRepository::patch_section(
+        state.storage.as_ref(), project_id, section_id, title, content, status,
+    )
+    .await?;
+    get_design(state, project_id)
         .await?
-        .ok_or_else(|| {
-            LudiumError::NotFound(format!("GDD for project {} not found", project_id))
-        })?;
-
-    let section = gdd
-        .sections
-        .iter_mut()
-        .find(|s| s.id == section_id)
-        .ok_or_else(|| LudiumError::NotFound(format!("Section {} not found in GDD", section_id)))?;
-
-    if let Some(t) = title {
-        section.title = t;
-    }
-    if let Some(c) = content {
-        section.content = c;
-    }
-    if let Some(st) = status {
-        section.status = st;
-    }
-
-    let updated_section = section.clone();
-    GddRepository::save(state.storage.as_ref(), &gdd).await?;
-    Ok(updated_section)
+        .and_then(|gdd| gdd.sections.into_iter().find(|section| section.id == section_id))
+        .ok_or_else(|| LudiumError::NotFound(format!("Section {section_id} not found in project {project_id}")))
 }
 
 pub async fn create_section(
@@ -134,25 +129,23 @@ pub async fn create_section(
     title: String,
     content: Option<String>,
 ) -> Result<GddSection> {
-    let mut gdd = GddRepository::get_for_project(state.storage.as_ref(), project_id)
+    let gdd = GddRepository::get_for_project(state.storage.as_ref(), project_id)
         .await?
         .ok_or_else(|| {
             LudiumError::NotFound(format!("GDD for project {} not found", project_id))
         })?;
 
-    let order = (gdd.sections.len() as i32) + 1;
-    let new_section = GddSection {
+    let mut new_section = GddSection {
         id: Uuid::new_v4(),
         gdd_id: gdd.id,
         parent_id: None,
         title,
         content: content.unwrap_or_default(),
         status: SectionStatus::Draft,
-        order,
+        order: 0,
     };
 
-    gdd.sections.push(new_section.clone());
-    GddRepository::save(state.storage.as_ref(), &gdd).await?;
+    new_section.order = GddRepository::append_section(state.storage.as_ref(), &new_section).await?;
     Ok(new_section)
 }
 

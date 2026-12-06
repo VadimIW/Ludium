@@ -12,8 +12,8 @@ function inline(text: string, keyPrefix: string): ReactNode[] {
     if (m.index > last) out.push(text.slice(last, m.index));
     const tok = m[0];
     const key = `${keyPrefix}-${i++}`;
-    if (tok.startsWith('**')) out.push(<strong key={key} className="font-semibold text-gold-light">{tok.slice(2, -2)}</strong>);
-    else if (tok.startsWith('`')) out.push(<code key={key} className="rounded bg-obsidian px-1 py-0.5 font-mono text-[0.85em] text-gold-light">{tok.slice(1, -1)}</code>);
+    if (tok.startsWith('**')) out.push(<strong key={key} className="font-semibold text-marble">{tok.slice(2, -2)}</strong>);
+    else if (tok.startsWith('`')) out.push(<code key={key} className="rounded bg-obsidian-lighter px-1.5 py-0.5 font-mono text-[0.85em] text-gold-light">{tok.slice(1, -1)}</code>);
     else out.push(<em key={key} className="italic text-marble">{tok.slice(1, -1)}</em>);
     last = m.index + tok.length;
   }
@@ -43,7 +43,7 @@ export function Markdown({ text, className }: { text: string; className?: string
       while (i < lines.length && !lines[i].trim().startsWith('```')) code.push(lines[i++]);
       i++;
       blocks.push(
-        <pre key={k++} className="overflow-x-auto rounded-sm border border-gold/15 bg-obsidian p-3 font-mono text-xs text-marble-dim">
+        <pre key={k++} className="overflow-x-auto rounded-md border border-white/[0.08] bg-obsidian p-3 font-mono text-xs text-marble-dim">
           {code.join('\n')}
         </pre>
       );
@@ -52,7 +52,7 @@ export function Markdown({ text, className }: { text: string; className?: string
     const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);
     if (heading) {
       blocks.push(
-        <p key={k++} className={cn('font-display font-semibold text-gold-light', heading[1].length <= 2 ? 'text-base' : 'text-sm')}>
+        <p key={k++} className={cn('font-semibold text-marble', heading[1].length <= 2 ? 'text-sm' : 'text-[13px]')}>
           {inline(heading[2], `h${k}`)}
         </p>
       );
@@ -75,11 +75,11 @@ export function Markdown({ text, className }: { text: string; className?: string
           {items.map((item, j) => (
             <li key={j} className="flex gap-2.5">
               {ordered ? (
-                <span className="mt-px grid h-5 w-5 shrink-0 place-items-center rounded-full border border-gold/45 font-display text-[10px] text-gold">
-                  {j + 1}
+                <span className="mt-0.5 shrink-0 font-mono text-xs text-stone">
+                  {j + 1}.
                 </span>
               ) : (
-                <span className="mt-[7px] h-1.5 w-1.5 shrink-0 rotate-45 bg-gold/80" />
+                <span className="mt-[8px] h-1 w-1 shrink-0 rounded-full bg-stone" />
               )}
               <span>{inline(item, `l${k}-${j}`)}</span>
             </li>

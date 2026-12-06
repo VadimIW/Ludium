@@ -18,8 +18,8 @@ Ludium/
 │   ├── src/               # React frontend (TypeScript)
 │   └── src-tauri/         # Tauri Rust backend
 ├── workers/               # Python AI workers (run in Docker)
-│   ├── trellis/           # TRELLIS-image-large 3D generation
-│   ├── image_gen/         # Reference images for image-to-3D (Stable Diffusion XL)
+│   ├── direct3d/          # VecShape coarse mesh + Direct3D-V3 geometry refinement
+│   ├── image_gen/         # Reference images for image-to-3D (FLUX.2 Klein 4B and CRM views)
 │   ├── stable_fast_3d/    # Stable Fast 3D generation (optional)
 │   └── blender/           # Headless Blender mesh scripts (Asset Doctor)
 ├── docker/                # Docker Compose & configs
@@ -70,6 +70,95 @@ just test-workers   # Python worker supervisors, no GPU needed
 ```
 
 A [`justfile`](justfile) wraps the common commands (`just --list`).
+
+## Connect existing model services
+
+In **Settings → AI & LLM**, choose Ollama or an OpenAI-compatible provider and enter the
+address reachable from Ludium. **Fetch models** reads the server's catalog. Select a model
+from the list or enter its ID manually, then save.
+
+In **Settings → Generation Workers**, enter the published HTTP address for your reference
+image or 3D geometry worker. **Check model** shows its configured checkpoint and revision.
+Saved addresses can be selected again. New jobs use the saved address, and queued jobs keep
+their selected worker.
+
+The default Docker runtime starts FLUX.2 Klein 4B for concept images on
+`http://127.0.0.1:8005`. In **Settings → Generation Workers**, set **Reference image worker**
+to that address and save.
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+```
+
+The worker caches the pinned BF16 Diffusers weights on first use and moves each
+pipeline component onto the GPU for its own step. The distilled checkpoint uses four
+steps by default and takes composition constraints from the main prompt.
+
+### VecShape and Direct3D-V3 geometry
+
+Ludium's 3D worker takes one approved RGB reference. VecShape builds a coarse mesh at 512,
+then Direct3D-V3 refines that mesh from the same view at 512. The tested starting settings
+are 4,096 VecShape latents, 50 sampling steps and CFG 5. Direct3D-V3 uses 15 steps, CFG 4,
+and a 75,000-token cap. Its raw geometry is saved to GLB with generator and revision
+provenance, then passed to the Asset Doctor. The worker emits a high-density preview mesh
+with an initial target of 100,000 triangles; **Mesh Doctor → Retopology** sets the
+game-ready budget. Change the raw target with `DIRECT3D_TARGET_FACES`.
+
+Start the local image and geometry workers with Docker:
+
+```bash
+docker compose -f docker/docker-compose.yml up -d direct3d flux2_klein
+```
+
+Model weights are cached in persistent Docker volumes. The geometry cache takes about 26 GiB
+and includes the pinned VecShape, Direct3D-V3, DINOv2 and DINOv3 checkpoints. The worker
+verifies each weight file by SHA-256 and caches the DINOv3 license beside its weights.
+The stages use the GPU one at a time. The tested 512 pipeline fits an RTX 4080 with 16 GiB of VRAM.
+Direct3D-V3 512 exports mesh geometry. Texture and material preparation is a separate step.
+
+To download and verify the geometry weights before starting your first asset:
+
+```bash
+curl -X POST http://127.0.0.1:8001/model/load
+```
+
+### Six-view concept references
+
+FLUX.2 Klein edits the same concept image separately for the front, back, left, right,
+top and bottom views. The worker produces six 768 px images in one job. Each edit uses
+a camera-direction prompt and the original concept as an image reference. Ludium labels
+and approves the views as a set. Direct3D-V3 currently uses the approved front view as its
+image condition and generates the coarse mesh from it with VecShape.
+
+Leave **Six-view image worker override** blank to use the **Reference image worker**.
+Enter a separate address to use another compatible view worker. For example, the optional
+[CRM worker](https://github.com/thu-ml/CRM/tree/4964e36a593070a3045eb0f300935a771ff5c172)
+is available at `http://127.0.0.1:8004` after starting its profile.
+
+```bash
+docker compose -f docker/docker-compose.yml --profile multiview up -d crm_views
+```
+
+In **Asset Studio**, choose **6 views** on a concept reference, then **Use front for 3D**
+on the completed set. From MCP, use
+`asset.generate_views`, `jobs.get`, `asset.approve_views` and `asset.generate`.
+
+## Work on a Ludium project from Codex
+
+The trusted repository config registers a local `ludium` MCP server over stdio. The server
+uses the same project storage as the desktop app. Codex loads the project configuration
+when it starts a chat for this workspace. Reload its MCP configuration after adding the
+server to an already open client.
+
+Ask Codex to find or create a project, write the design brief and sections, update the art
+guide, or apply an asset plan. It can save authored asset specs directly, attach local
+reference images, record decisions, and start and inspect generation jobs. A request to
+save work is recorded in Ludium when the relevant write tool succeeds.
+
+For example, ask Codex to create a project called Harbor Workshop, add a First Delivery
+section to the GDD, and plan a delivery crate with a 4,000-triangle specification. Ask it to
+read back the saved records. In an open Ludium window, use the refresh button in the project
+selector to see projects added by Codex.
 
 ## License
 

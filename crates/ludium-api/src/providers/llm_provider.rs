@@ -229,6 +229,10 @@ pub trait LLMProvider: Send + Sync {
     async fn structured_output(&self, req: &StructuredOutputRequest) -> Result<serde_json::Value>;
     async fn load_model(&self, model: &str) -> Result<()>;
     async fn unload_model(&self, model: &str) -> Result<()>;
+    /// Detects a configured model loaded on this host by a different Ludium process.
+    async fn local_model_is_resident(&self, _model: &str) -> bool {
+        false
+    }
     async fn get_status(&self) -> Result<LLMStatus>;
     async fn get_model_status(&self, model: &str) -> Result<ModelStatus>;
     async fn get_context_usage(&self) -> Result<ContextUsage>;
@@ -361,22 +365,18 @@ impl OllamaProvider {
         self.send_json(self.client.post(&url).json(body), &url).await
     }
 
-    /// Total VRAM (MB) currently held by models loaded in Ollama, from `/api/ps`.
-    async fn loaded_vram_mb(&self) -> Result<u64> {
+    async fn running_models(&self) -> Result<Vec<serde_json::Value>> {
         let url = self.endpoint("/api/ps");
-        let json = self
+        let mut response = self
             .send_json(self.client.get(&url).timeout(Duration::from_secs(3)), &url)
             .await?;
-        let bytes: u64 = json
-            .get("models")
-            .and_then(|v| v.as_array())
-            .map(|models| {
-                models
-                    .iter()
-                    .filter_map(|m| m.get("size_vram").and_then(|v| v.as_u64()))
-                    .sum()
-            })
-            .unwrap_or(0);
+        Ok(response["models"].as_array_mut().map(std::mem::take).unwrap_or_default())
+    }
+
+    /// Total VRAM (MB) currently held by models loaded in Ollama.
+    async fn loaded_vram_mb(&self) -> Result<u64> {
+        let bytes: u64 = self.running_models().await?.iter()
+            .filter_map(|model| model["size_vram"].as_u64()).sum();
         Ok(bytes / (1024 * 1024))
     }
 }
@@ -710,6 +710,23 @@ impl LLMProvider for OllamaProvider {
             *cur = None;
         }
         Ok(())
+    }
+
+    async fn local_model_is_resident(&self, model: &str) -> bool {
+        let is_local = reqwest::Url::parse(&self.config.base_url).is_ok_and(|url| {
+            let host = url.host_str().unwrap_or_default();
+            matches!(host, "localhost" | "host.docker.internal")
+                || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback() || address.is_unspecified())
+        });
+        if !is_local {
+            return false;
+        }
+        self.running_models().await.is_ok_and(|running| running.iter().any(|entry| {
+            entry["size_vram"].as_u64().unwrap_or_default() > 0
+                && entry["name"].as_str().or_else(|| entry["model"].as_str())
+                    .is_some_and(|name| name == model || name.strip_suffix(":latest") == Some(model))
+        }))
     }
 
     async fn get_status(&self) -> Result<LLMStatus> {
@@ -1361,6 +1378,14 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("404"), "{msg}");
         assert!(msg.contains("not found"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn detects_local_ollama_model_loaded_by_another_process() {
+        let url = fake_ollama(vec![
+            (200, r#"{"models":[{"name":"qwen3.5:9b","size_vram":5506859006}]}"#),
+        ]).await;
+        assert!(provider_at(url).local_model_is_resident("qwen3.5:9b").await);
     }
 
     #[tokio::test]
