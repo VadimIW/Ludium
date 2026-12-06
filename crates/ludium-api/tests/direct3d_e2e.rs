@@ -1,8 +1,8 @@
-//! End-to-end generation against a real TRELLIS worker and GPU.
+//! End-to-end generation against the VecShape and Direct3D-V3 worker.
 //!
-//! Ignored by default. Run with the worker up (`docker compose -f docker/docker-compose.yml up -d trellis`):
+//! Start the worker with `docker compose -f docker/docker-compose.yml up -d direct3d`.
 //!
-//!   LUDIUM_E2E_IMAGE=path/to/reference.png cargo test -p ludium-api --test trellis_e2e -- --ignored --nocapture
+//!   LUDIUM_E2E_IMAGE=path/to/reference.png cargo test -p ludium-api --test direct3d_e2e -- --ignored --nocapture
 
 use ludium_api::AppState;
 use ludium_api::services::{asset_service, generation_service, project_service};
@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[tokio::test]
-#[ignore = "needs a running TRELLIS worker and an NVIDIA GPU"]
-async fn generate_asset_with_real_trellis() {
+#[ignore = "needs a running Direct3D-V3 worker and an NVIDIA GPU"]
+async fn generate_asset_with_direct3d() {
     let image_path = std::env::var("LUDIUM_E2E_IMAGE").expect("set LUDIUM_E2E_IMAGE");
     let image = std::fs::read(&image_path).expect("read reference image");
 
@@ -82,7 +82,7 @@ async fn generate_asset_with_real_trellis() {
     let asset = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
     assert_eq!(asset.status, AssetStatus::Review);
     let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
-    assert_eq!(versions.len(), 1);
+    assert!(!versions.is_empty());
     let v = &versions[0];
     let glb = std::fs::read(&v.version.file_path).unwrap();
     assert_eq!(&glb[0..4], b"glTF");
@@ -93,7 +93,8 @@ async fn generate_asset_with_real_trellis() {
         prov.model, prov.model_version, prov.seed, prov.processing_pipeline
     );
     assert_eq!(prov.seed, Some(1));
-    assert_eq!(prov.model, "microsoft/TRELLIS-image-large");
+    assert_eq!(prov.model, "wushuang98/Direct3D-V3");
+    assert_eq!(prov.generation_parameters["worker_parameters"]["resolution"], 512);
 
     // GPU released for others
     assert!(state.gpu_scheduler.try_acquire().unwrap().is_some());

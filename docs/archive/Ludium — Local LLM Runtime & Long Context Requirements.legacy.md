@@ -1,5 +1,7 @@
 # Ludium — Local LLM Runtime & Long Context Requirements
 
+> **Historical runtime baseline:** this design draft describes the former TRELLIS geometry worker. The current 3D runtime is VecShape → Direct3D-V3. See [VecShape and Direct3D-V3 Runtime Requirements](<../Ludium — VecShape and Direct3D-V3 Runtime Requirements.md>) for current model pins, licenses, endpoints, and generation settings. The remaining LLM/runtime details below are retained as historical design context.
+
 ## 1. Цель
 
 Ludium должен иметь возможность полностью локально запускать LLM для:

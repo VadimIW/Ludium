@@ -24,9 +24,35 @@ pub struct AssetReference {
     /// Generator model id and exact revision (empty for uploads)
     pub model: String,
     pub model_version: String,
-    /// Job that produced it (generated references only)
+    /// Original generation job. For camera views this also identifies the set.
     pub job_id: Option<Uuid>,
+    /// Camera role in a generated multi-view set. Null for older and ordinary references.
+    #[serde(default)]
+    pub view: Option<ReferenceView>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ReferenceView {
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl ReferenceView {
+    pub const ORDER: [Self; 6] = [
+        Self::Front,
+        Self::Back,
+        Self::Left,
+        Self::Right,
+        Self::Top,
+        Self::Bottom,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]

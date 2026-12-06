@@ -2,32 +2,42 @@ import * as React from "react"
 import { cn } from "@/lib/utils"
 
 interface TabsProps extends React.HTMLAttributes<HTMLDivElement> {
-  tabs: { id: string; label: string }[];
+  tabs: { id: string; label: string; count?: number }[];
   activeTab: string;
   onTabChange: (id: string) => void;
 }
 
-/** Underlined tabs: engraved labels, crimson-to-gold bar under the active one. */
 export function Tabs({ tabs, activeTab, onTabChange, className, ...props }: TabsProps) {
   return (
-    <div role="tablist" className={cn("flex gap-1 border-b border-gold/15", className)} {...props}>
+    <div role="tablist" className={cn("flex gap-1 border-b border-white/[0.07]", className)} {...props}>
       {tabs.map((tab) => {
         const active = activeTab === tab.id;
         return (
           <button
             key={tab.id}
+            type="button"
             role="tab"
             aria-selected={active}
             onClick={() => onTabChange(tab.id)}
             className={cn(
-              "relative px-4 py-2.5 font-display text-xs font-semibold uppercase tracking-[0.16em] transition-colors",
-              active ? "text-gold-light" : "text-marble-dim hover:text-marble"
+              "relative inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium transition-colors",
+              active ? "text-marble" : "text-marble-dim hover:text-marble"
             )}
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {tab.count !== undefined && (
+              <span
+                className={cn(
+                  "rounded-full px-1.5 py-0.5 text-[10px] font-mono leading-none",
+                  active ? "bg-gold/15 text-gold-light" : "bg-white/[0.06] text-stone"
+                )}
+              >
+                {tab.count}
+              </span>
+            )}
             <span
               className={cn(
-                "absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-gradient-to-r from-crimson via-gold to-crimson transition-opacity",
+                "absolute inset-x-1 -bottom-px h-0.5 rounded-full bg-gold transition-opacity",
                 active ? "opacity-100" : "opacity-0"
               )}
             />

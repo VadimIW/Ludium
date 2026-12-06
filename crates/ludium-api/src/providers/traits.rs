@@ -27,15 +27,20 @@ pub struct WorkerJobResponse {
     /// Image worker: number of images at /jobs/{id}/result/{index} once completed
     #[serde(default)]
     pub result_count: u32,
+    /// Camera labels in result order for a multi-view job.
+    #[serde(default)]
+    pub views: Vec<ludium_core::domain::reference::ReferenceView>,
     #[serde(default)]
     pub model_name: Option<String>,
     #[serde(default)]
     pub model_revision: Option<String>,
+    #[serde(default)]
+    pub generation_parameters: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerType {
-    Trellis,
+    Geometry,
     StableFast3D,
     /// Text-to-image reference generator (workers/image_gen)
     ImageGen,

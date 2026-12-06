@@ -41,8 +41,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       const projects = await api.projects.list();
-      const currentId = await api.projects.getCurrentId();
-      let current = projects.find((p) => p.id === currentId) || projects[0] || null;
+      const currentId = await api.projects.getCurrentId() ?? get().currentProject?.id;
+      const current = projects.find((p) => p.id === currentId) || projects[0] || null;
 
       set({
         projects,

@@ -3,12 +3,11 @@ import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
 import { Input } from "@/components/ui/input";
 import { Tabs } from "@/components/ui/tabs";
-import { PageHero, EmptyState } from "@/components/roman/ornaments";
-import { AssetArt } from "@/components/roman/AssetArt";
+import { PageHeader, EmptyState } from "@/components/roman/ornaments";
+import { AssetCardPreview } from "@/components/AssetCardPreview";
 import {
   Sparkles,
   FolderPlus,
-  Filter,
   Grid,
   Columns3,
   ChevronLeft,
@@ -24,34 +23,45 @@ import {
   CheckCircle2,
   X,
   Share2,
-  Landmark,
-  Trees,
-  UserRound,
-  Amphora,
-  Swords,
-  Castle,
-  Flame,
+  Box,
 } from "lucide-react";
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useAssetStore } from "@/stores/asset";
 import { useProjectStore } from "@/stores/project";
 import { useGenerationStore } from "@/stores/generation";
 import { LazyModelViewer3D } from "@/components/LazyModelViewer3D";
+import { AssetPreviewSidebar } from "@/components/AssetPreviewSidebar";
+import { AssetPreviewViewport } from "@/components/AssetPreviewViewport";
 import { ReferencePanel } from "@/components/ReferencePanel";
+import { AssetSpecForm } from "@/components/AssetSpecForm";
 import { HealthReportCard } from "@/components/HealthReportCard";
-import { statusLabel } from "@/lib/utils";
+import { MeshOptimizationPanel } from "@/components/MeshOptimizationPanel";
+import { cn, statusLabel } from "@/lib/utils";
 import {
   api,
   type AssetHealthReport,
   type ExportAssetResult,
   type DecimateResult,
   type LodGenerationResult,
+  type MeshOptimization,
   type AssetVersionWithProvenance,
   type GameEngine,
   type AssetPlanItem,
   type AssetSpec,
+  type ManualAssetSpec,
   TERMINAL_JOB_STATUSES,
 } from "@/lib/api";
+
+const CATEGORIES = [
+  { id: "all", label: "All" },
+  { id: "environment", label: "Environment" },
+  { id: "characters", label: "Characters" },
+  { id: "props", label: "Props" },
+  { id: "weapons", label: "Weapons" },
+  { id: "architecture", label: "Architecture" },
+  { id: "buildings", label: "Buildings" },
+  { id: "vfx", label: "VFX" },
+];
 
 export function Assets() {
   const currentProject = useProjectStore((s) => s.currentProject);
@@ -72,22 +82,19 @@ export function Assets() {
   const [viewMode, setViewMode] = useState<"grid" | "kanban">("grid");
   const [draggedAssetId, setDraggedAssetId] = useState<string | null>(null);
 
-  // Raw model bytes (GLB) shown in the 3D viewer
   const [activeModel, setActiveModel] = useState<ArrayBuffer | null>(null);
 
-  // Asset Scanner
   const [isScanning, setIsScanning] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
 
-  // Export to Engine
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [exportEngine, setExportEngine] = useState<GameEngine>('Godot');
   const [exportFormat, setExportFormat] = useState('glb');
   const [exportDestDir, setExportDestDir] = useState('');
+  const [exportLods, setExportLods] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportResult, setExportResult] = useState<ExportAssetResult | null>(null);
 
-  // Decimation & LODs
   const [decimateRatio, setDecimateRatio] = useState(0.5);
   const [isDecimating, setIsDecimating] = useState(false);
   const [decimateResult, setDecimateResult] = useState<DecimateResult | null>(null);
@@ -95,14 +102,11 @@ export function Assets() {
   const [lodResult, setLodResult] = useState<LodGenerationResult | null>(null);
   const [selectedLodLevel, setSelectedLodLevel] = useState<number>(0);
 
-  // Asset Versions & Provenance
   const [versions, setVersions] = useState<AssetVersionWithProvenance[]>([]);
   const [isLoadingVersions, setIsLoadingVersions] = useState(false);
-
-  // Approved reference images of the preview asset (what image-to-3D uses)
   const [approvedReferenceCount, setApprovedReferenceCount] = useState(0);
+  const [referenceChanges, setReferenceChanges] = useState<Record<string, number>>({});
 
-  // Asset planning from the GDD (LLM)
   const [isPlanOpen, setIsPlanOpen] = useState(false);
   const [isPlanning, setIsPlanning] = useState(false);
   const [planItems, setPlanItems] = useState<AssetPlanItem[]>([]);
@@ -110,16 +114,21 @@ export function Assets() {
   const [planError, setPlanError] = useState<string | null>(null);
   const [isApplyingPlan, setIsApplyingPlan] = useState(false);
 
-  // Asset specification (source of truth for generation)
   const [spec, setSpec] = useState<AssetSpec | null>(null);
   const [specVersion, setSpecVersion] = useState(0);
   const [switchingVersionId, setSwitchingVersionId] = useState<string | null>(null);
   const [isWritingSpec, setIsWritingSpec] = useState(false);
+  const [isEditingSpec, setIsEditingSpec] = useState(false);
+  const [isSavingSpec, setIsSavingSpec] = useState(false);
+  const [specLoadedFor, setSpecLoadedFor] = useState<string | null>(null);
+  const specRequest = useRef(0);
   const [specError, setSpecError] = useState<string | null>(null);
 
   const [healthReport, setHealthReport] = useState<AssetHealthReport | null>(null);
   const [isInspecting, setIsInspecting] = useState(false);
   const [isRepairing, setIsRepairing] = useState(false);
+  const [meshOperation, setMeshOperation] = useState<MeshOptimization["operation"] | null>(null);
+  const [meshFeedback, setMeshFeedback] = useState<{ assetId: string; text: string; error?: boolean } | null>(null);
 
   const handleInspect = useCallback(async (assetId: string) => {
     setIsInspecting(true);
@@ -138,27 +147,32 @@ export function Assets() {
     try {
       const rep = await api.doctor.repairAsset(assetId);
       setHealthReport(rep);
-      // The repaired mesh is a new current version
       const data = await api.assets.getModelData({ assetId });
       setActiveModel(data);
       setVersions(await api.assets.listVersions(assetId));
+      if (currentProject?.id === useProjectStore.getState().currentProject?.id && currentProject) {
+        await loadAssets(currentProject.id);
+      }
     } catch (e) {
       console.warn("Repair warning:", e);
     } finally {
       setIsRepairing(false);
     }
-  }, []);
+  }, [currentProject, loadAssets]);
 
-  const kanbanColumns = [
-    { id: "planned", label: "Planned", statuses: ["Planned", "NeedsSpec"], targetStatus: "Planned" as const, color: "border-stone/40" },
-    { id: "spec_ready", label: "Spec Ready", statuses: ["SpecReady"], targetStatus: "SpecReady" as const, color: "border-stone" },
-    { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate"], targetStatus: "ReadyToGenerate" as const, color: "border-midnight" },
-    { id: "generating", label: "Generating", statuses: ["Generating"], targetStatus: "Generating" as const, color: "border-gold" },
-    { id: "processing", label: "Processing", statuses: ["Processing", "Generated"], targetStatus: "Processing" as const, color: "border-bronze" },
-    { id: "review", label: "In Review", statuses: ["Review"], targetStatus: "Review" as const, color: "border-crimson" },
-    { id: "approved", label: "Approved", statuses: ["Approved"], targetStatus: "Approved" as const, color: "border-laurel" },
-    { id: "exported", label: "Exported", statuses: ["Exported"], targetStatus: "Exported" as const, color: "border-gold/80" },
-  ];
+  const kanbanColumns = useMemo(
+    () => [
+      { id: "planned", label: "Planned", statuses: ["Planned", "NeedsSpec"], targetStatus: "Planned" as const, color: "border-t-stone/60" },
+      { id: "spec_ready", label: "Spec Ready", statuses: ["SpecReady"], targetStatus: "SpecReady" as const, color: "border-t-purple/60" },
+      { id: "ready_to_generate", label: "Ready to Generate", statuses: ["ReadyToGenerate"], targetStatus: "ReadyToGenerate" as const, color: "border-t-midnight/70" },
+      { id: "generating", label: "Generating", statuses: ["Generating"], targetStatus: "Generating" as const, color: "border-t-gold" },
+      { id: "processing", label: "Processing", statuses: ["Processing", "Generated"], targetStatus: "Processing" as const, color: "border-t-gold-dim" },
+      { id: "review", label: "In Review", statuses: ["Review"], targetStatus: "Review" as const, color: "border-t-amber" },
+      { id: "approved", label: "Approved", statuses: ["Approved"], targetStatus: "Approved" as const, color: "border-t-laurel" },
+      { id: "exported", label: "Exported", statuses: ["Exported"], targetStatus: "Exported" as const, color: "border-t-laurel" },
+    ],
+    []
+  );
 
   const handleMoveStage = useCallback(
     async (asset: any, forward: boolean) => {
@@ -196,21 +210,10 @@ export function Assets() {
     }
   }, [currentProject, loadAssets]);
 
-  const categories = [
-    { id: "all", label: "All assets", icon: Landmark },
-    { id: "environment", label: "Environment", icon: Trees },
-    { id: "characters", label: "Characters", icon: UserRound },
-    { id: "props", label: "Props", icon: Amphora },
-    { id: "weapons", label: "Weapons", icon: Swords },
-    { id: "architecture", label: "Architecture", icon: Columns3 },
-    { id: "buildings", label: "Buildings", icon: Castle },
-    { id: "vfx", label: "VFX", icon: Flame },
-  ];
-
   const sidebarTabs = [
     { id: "generate", label: "Generate" },
     { id: "doctor", label: "Doctor" },
-    { id: "versions", label: "Versions" },
+    { id: "versions", label: "Versions", count: versions.length },
   ];
 
   const matchesCategory = useCallback(
@@ -220,6 +223,7 @@ export function Assets() {
       a.asset_type.toLowerCase().includes(cat.slice(0, 5)),
     []
   );
+
   const filteredAssets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = assets.filter(
@@ -234,14 +238,19 @@ export function Assets() {
   }, [assets, activeCategory, searchQuery, statusFilter, sortBy, matchesCategory]);
 
   const activePreviewAsset = selectedAsset || filteredAssets[0];
+  const specReady = !!activePreviewAsset && specLoadedFor === activePreviewAsset.id;
+  const hasCurrentLods = Boolean(activePreviewAsset?.current_version_id
+    && lodResult?.asset_id === activePreviewAsset.id
+    && lodResult.version_id === activePreviewAsset.current_version_id
+    && lodResult.lods.length);
+  const doctorBusy = meshOperation !== null || isRepairing || isDecimating || isGeneratingLods || switchingVersionId !== null;
 
   useEffect(() => {
     if (activePreviewAsset) {
-      setVariationPrompt(`An ornate ${activePreviewAsset.name}, classical high-detail bronze.`);
+      setVariationPrompt(`An ornate ${activePreviewAsset.name}, high-detail game-ready prop.`);
     }
   }, [activePreviewAsset?.id, activePreviewAsset?.name]);
 
-  // Load Model 3D binary data into viewer
   useEffect(() => {
     let cancelled = false;
     if (activePreviewAsset?.id) {
@@ -256,9 +265,8 @@ export function Assets() {
       setActiveModel(null);
     }
     return () => { cancelled = true; };
-  }, [activePreviewAsset?.id]);
+  }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id]);
 
-  // Load version history whenever preview asset changes
   const loadAssetVersions = useCallback(async (assetId: string) => {
     setIsLoadingVersions(true);
     try {
@@ -275,9 +283,8 @@ export function Assets() {
     if (activePreviewAsset?.id) {
       loadAssetVersions(activePreviewAsset.id);
     }
-  }, [activePreviewAsset?.id, loadAssetVersions]);
+  }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id, loadAssetVersions]);
 
-  // Asset Scanner
   const handleScanProjectAssets = async () => {
     if (!currentProject) return;
     setIsScanning(true);
@@ -294,7 +301,18 @@ export function Assets() {
     }
   };
 
-  // Export Asset to Game Engine
+  const setEngineFormat = (engine: GameEngine) => {
+    setExportEngine(engine);
+    setExportFormat(engine === "Unity" || engine === "Unreal" ? "fbx" : "glb");
+  };
+
+  const openExport = (includeLods: boolean) => {
+    setExportLods(includeLods);
+    setExportResult(null);
+    setEngineFormat(currentProject?.engine ?? "Godot");
+    setIsExportModalOpen(true);
+  };
+
   const handleExportAsset = async () => {
     if (!activePreviewAsset) return;
     setIsExporting(true);
@@ -304,10 +322,13 @@ export function Assets() {
         activePreviewAsset.id,
         exportEngine,
         exportFormat,
-        exportDestDir ? exportDestDir : undefined
+        exportDestDir.trim() || undefined,
+        exportLods,
       );
       setExportResult(res);
-      await updateAsset(activePreviewAsset.id, { status: 'Exported' });
+      if (currentProject?.id === useProjectStore.getState().currentProject?.id && currentProject) {
+        await loadAssets(currentProject.id);
+      }
     } catch (err: any) {
       alert(`Export failed: ${err.message || err}`);
     } finally {
@@ -315,7 +336,32 @@ export function Assets() {
     }
   };
 
-  // Decimate Mesh
+  const handleMeshOptimization = async (operation: MeshOptimization) => {
+    if (!activePreviewAsset || !currentProject || doctorBusy) return;
+    const assetId = activePreviewAsset.id;
+    setMeshOperation(operation.operation);
+    setMeshFeedback(null);
+    try {
+      const result = await api.doctor.optimizeMesh(assetId, operation);
+      const text = result.changed
+        ? {
+          retopology: "Retopology saved as a new version. Bake maps to restore the surface materials.",
+          bake: "Baked maps saved as a new version.",
+          resize_textures: "Resized textures saved as a new version.",
+        }[operation.operation]
+        : "The textures already fit the size limit.";
+      setMeshFeedback({ assetId, text });
+      if (useProjectStore.getState().currentProject?.id === currentProject.id) {
+        if (useAssetStore.getState().selectedAsset?.id === assetId) setHealthReport(result.health);
+        await loadAssets(currentProject.id);
+      }
+    } catch (error) {
+      setMeshFeedback({ assetId, text: error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setMeshOperation(null);
+    }
+  };
+
   const handleDecimate = async () => {
     if (!activePreviewAsset) return;
     setIsDecimating(true);
@@ -325,6 +371,9 @@ export function Assets() {
       const data = await api.assets.getModelData({ assetId: activePreviewAsset.id });
       if (data) setActiveModel(data);
       await loadAssetVersions(activePreviewAsset.id);
+      if (currentProject?.id === useProjectStore.getState().currentProject?.id && currentProject) {
+        await loadAssets(currentProject.id);
+      }
     } catch (err: any) {
       alert(`Decimation failed: ${err.message || err}`);
     } finally {
@@ -332,7 +381,6 @@ export function Assets() {
     }
   };
 
-  // Generate LODs
   const handleGenerateLods = async () => {
     if (!activePreviewAsset) return;
     setIsGeneratingLods(true);
@@ -347,7 +395,6 @@ export function Assets() {
     }
   };
 
-  // Create Variation with Provenance
   const handleCreateVariation = async () => {
     if (!activePreviewAsset || !variationPrompt.trim()) return;
     setIsGeneratingVersion(true);
@@ -357,9 +404,9 @@ export function Assets() {
         activePreviewAsset.id,
         variationPrompt,
         variationSeed,
-        "trellis"
+        "geometry"
       );
-      setFeedbackMessage(`Variation job created: ${job.id.slice(0, 8)}... (${job.status})`);
+      setFeedbackMessage(`Variation job created: ${job.id.slice(0, 8)}… (${job.status})`);
       await loadAssetVersions(activePreviewAsset.id);
     } catch (err: any) {
       setFeedbackMessage(`Variation failed: ${err.message || err}`);
@@ -371,20 +418,19 @@ export function Assets() {
   const handleGenerateVersion = async () => {
     if (!activePreviewAsset || !currentProject) return;
     if (approvedReferenceCount === 0) {
-      setFeedbackMessage("Approve a reference image first: TRELLIS generates 3D models from images.");
+      setFeedbackMessage("Approve a reference image to generate a 3D model.");
       return;
     }
     setIsGeneratingVersion(true);
     setFeedbackMessage(null);
     try {
-      // No images: the backend uses the asset's approved references
       const job = await generateAsset({
         assetId: activePreviewAsset.id,
         projectId: currentProject.id,
         imagesBase64: [],
         seed: variationSeed,
       });
-      setFeedbackMessage(`Generation queued (job ${job.id.slice(0, 8)}…). The model appears as a new version when it finishes.`);
+      setFeedbackMessage(`Generation queued (${job.id.slice(0, 8)}…). Model appears when finished.`);
     } catch (err: any) {
       setFeedbackMessage(`Failed: ${err.message || err}`);
     } finally {
@@ -392,29 +438,35 @@ export function Assets() {
     }
   };
 
-  // Latest generation job of the asset in the preview (jobs are newest first)
   const activeAssetJob = useMemo(
     () => jobs.find((j) => j.asset_id === activePreviewAsset?.id && j.job_type === "Generate3D"),
     [jobs, activePreviewAsset?.id]
   );
   const anyJobActive = jobs.some((j) => !TERMINAL_JOB_STATUSES.includes(j.status));
+  const completedReferenceJobs = useMemo(() => {
+    const completed = new Map<string, string>();
+    for (const job of jobs) {
+      if (job.asset_id && job.job_type === "GenerateReference" && job.status === "Ready") {
+        completed.set(job.asset_id, `${completed.get(job.asset_id) ?? ""}/${job.id}`);
+      }
+    }
+    return completed;
+  }, [jobs]);
 
   useEffect(() => {
     if (currentProject) loadJobs(currentProject.id);
   }, [currentProject, loadJobs]);
 
-  // Follow running jobs; asset statuses change as the backend advances them
   useEffect(() => {
     if (!currentProject || !anyJobActive) return;
     const timer = setInterval(() => {
-      if (document.hidden) return; // minimized / hidden window: refresh once visible again
+      if (document.hidden) return;
       loadJobs(currentProject.id);
       loadAssets(currentProject.id);
     }, 3000);
     return () => clearInterval(timer);
   }, [currentProject, anyJobActive, loadJobs, loadAssets]);
 
-  // When the preview asset's generation finishes, show the new model, versions and health
   const finishedJobId =
     activeAssetJob && TERMINAL_JOB_STATUSES.includes(activeAssetJob.status) ? activeAssetJob.id : null;
   useEffect(() => {
@@ -425,7 +477,6 @@ export function Assets() {
         .then((data) => setActiveModel(data))
         .catch(() => setActiveModel(null));
       loadAssetVersions(activePreviewAsset.id);
-      // The generation run already inspected (and repaired) the model and stored the report
       api.doctor
         .getLatestReport(activePreviewAsset.id)
         .then(setHealthReport)
@@ -487,25 +538,33 @@ export function Assets() {
   };
 
   useEffect(() => {
+    const request = ++specRequest.current;
+    const assetId = activePreviewAsset?.id;
     setSpec(null);
     setSpecVersion(0);
     setSpecError(null);
+    setIsEditingSpec(false);
+    setIsSavingSpec(false);
+    setIsWritingSpec(false);
+    setSpecLoadedFor(null);
+    if (!assetId) return;
+    Promise.all([api.assets.getSpec(assetId), api.assets.listSpecRevisions(assetId)])
+      .then(([saved, revisions]) => {
+        if (specRequest.current !== request) return;
+        setSpec(saved);
+        setSpecVersion(revisions.at(-1)?.version ?? (saved ? 1 : 0));
+        setSpecLoadedFor(assetId);
+      })
+      .catch((error) => {
+        if (specRequest.current === request) setSpecError(String(error));
+      });
+    return () => { ++specRequest.current; };
+  }, [activePreviewAsset?.id]);
+
+  useEffect(() => {
     setHealthReport(null);
     if (!activePreviewAsset?.id) return;
     let cancelled = false;
-    api.assets
-      .getSpec(activePreviewAsset.id)
-      .then((s) => {
-        if (!cancelled) setSpec(s);
-      })
-      .catch(() => {});
-    api.assets
-      .listSpecRevisions(activePreviewAsset.id)
-      .then((revs) => {
-        if (!cancelled) setSpecVersion(revs.length ? revs[revs.length - 1].version : 0);
-      })
-      .catch(() => {});
-    // LODs stored for the current version
     setLodResult(null);
     setSelectedLodLevel(0);
     const versionId = activePreviewAsset.current_version_id;
@@ -527,7 +586,6 @@ export function Assets() {
         })
         .catch(() => {});
     }
-    // The last inspection of the current version, without running a new one
     api.doctor
       .getLatestReport(activePreviewAsset.id)
       .then((r) => {
@@ -541,6 +599,7 @@ export function Assets() {
 
   const handleWriteSpec = async () => {
     if (!activePreviewAsset || !currentProject) return;
+    const request = specRequest.current;
     setIsWritingSpec(true);
     setSpecError(null);
     try {
@@ -550,178 +609,236 @@ export function Assets() {
         title: activePreviewAsset.name,
         category: activePreviewAsset.category,
       });
-      setSpec(written);
-      setSpecVersion((v) => v + 1);
+      if (specRequest.current === request) {
+        setSpec(written);
+        setSpecVersion((v) => v + 1);
+      }
       await loadAssets(currentProject.id);
     } catch (err: any) {
-      setSpecError(err.message || String(err));
+      if (specRequest.current === request) setSpecError(err.message || String(err));
     } finally {
-      setIsWritingSpec(false);
+      if (specRequest.current === request) setIsWritingSpec(false);
+    }
+  };
+
+  const handleSaveSpec = async (input: ManualAssetSpec) => {
+    if (!activePreviewAsset || !currentProject) return;
+    const request = specRequest.current;
+    setIsSavingSpec(true);
+    setSpecError(null);
+    try {
+      const saved = await api.assets.saveManualSpec(activePreviewAsset.id, input);
+      if (specRequest.current === request) {
+        setSpec(saved.spec);
+        setSpecVersion(saved.version);
+        setIsEditingSpec(false);
+      }
+      await loadAssets(currentProject.id);
+    } catch (error) {
+      if (specRequest.current === request) {
+        setSpecError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (specRequest.current === request) setIsSavingSpec(false);
     }
   };
 
   return (
     <div className="flex h-full overflow-hidden text-marble">
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto">
-        <div className="space-y-4 px-6 pt-6">
-          <PageHero
-            eyebrow="Asset Studio"
-            title="Build legendary worlds"
-            subtitle="Plan assets from the design, generate them from reference images, inspect, version and ship them to your engine."
-            actions={
-              <>
-                <Button variant="primary" onClick={handleOpenPlan} disabled={!currentProject}>
-                  <Sparkles className="h-4 w-4" />
-                  Plan from GDD
-                </Button>
-                <Button variant="secondary" onClick={handleCreateAsset} disabled={!currentProject}>
-                  <FolderPlus className="h-4 w-4 text-gold" />
-                  New asset
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={handleScanProjectAssets}
-                  disabled={isScanning}
-                  title="Scan the game project for .glb, .gltf, .fbx and .obj models"
-                >
-                  <FolderSearch className={`h-4 w-4 text-gold ${isScanning ? "animate-spin" : ""}`} />
-                  {isScanning ? "Scanning…" : "Import from project"}
-                </Button>
-              </>
-            }
-          />
+      <div className="@container flex min-w-0 flex-1 flex-col overflow-hidden">
+        <PageHeader
+          title="Asset Studio"
+          meta={
+            <span className="rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-marble-dim">
+              {filteredAssets.length} / {assets.length}
+            </span>
+          }
+          actions={
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleScanProjectAssets}
+                disabled={isScanning}
+                title="Scan the game project for .glb, .gltf, .fbx and .obj models"
+              >
+                <FolderSearch className={`h-3.5 w-3.5 ${isScanning ? "animate-spin" : ""}`} />
+                {isScanning ? "Scanning…" : "Import"}
+              </Button>
+              <Button variant="secondary" size="sm" onClick={handleCreateAsset} disabled={!currentProject}>
+                <FolderPlus className="h-3.5 w-3.5" />
+                New asset
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleOpenPlan} disabled={!currentProject}>
+                <Sparkles className="h-3.5 w-3.5" />
+                Plan from GDD
+              </Button>
+            </>
+          }
+        />
 
-          <div className="flex flex-wrap gap-2">
-            {categories.map((c) => {
-              const Icon = c.icon;
+        {/* Compact unified filter bar */}
+        <div className="shrink-0 space-y-2.5 border-b border-white/[0.07] bg-obsidian px-6 py-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CATEGORIES.map((c) => {
               const active = activeCategory === c.id;
               const count = assets.filter((a) => matchesCategory(a, c.id)).length;
               return (
                 <button
                   key={c.id}
+                  type="button"
                   onClick={() => setActiveCategory(c.id)}
-                  className={`flex items-center gap-2 rounded-sm border px-3 py-2 text-xs uppercase tracking-[0.14em] font-display transition-colors ${
+                  className={cn(
+                    "rounded-md border px-2.5 py-1 text-xs transition-colors",
                     active
-                      ? "border-gold/50 bg-gradient-to-b from-crimson to-burgundy text-marble"
-                      : "border-bronze/25 bg-obsidian/50 text-marble-dim hover:border-gold/40 hover:text-marble"
-                  }`}
+                      ? "border-gold/45 bg-gold/10 font-medium text-gold-light"
+                      : "border-white/[0.08] bg-obsidian-light text-marble-dim hover:border-white/20 hover:text-marble"
+                  )}
                 >
-                  <Icon className={`h-4 w-4 ${active ? "text-gold-light" : "text-gold/70"}`} strokeWidth={1.6} />
-                  {c.label}
-                  <span className={active ? "text-gold-light" : "text-stone"}>{count}</span>
+                  {c.label} <span className="ml-0.5 font-mono text-[11px] opacity-70">{count}</span>
                 </button>
               );
             })}
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-1 flex-wrap items-center gap-2">
+              <div className="w-52">
+                <Input
+                  isSearch
+                  placeholder="Filter by name or style…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                aria-label="Filter by status"
+                className="field h-8 w-36 py-0 text-xs"
+              >
+                <option value="all">All statuses</option>
+                {["Planned", "SpecReady", "Generating", "Processing", "Review", "Approved", "Exported"].map((st) => (
+                  <option key={st} value={st}>{statusLabel(st)}</option>
+                ))}
+              </select>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as "recent" | "name")}
+                aria-label="Sort assets"
+                className="field h-8 w-36 py-0 text-xs"
+              >
+                <option value="recent">Recently updated</option>
+                <option value="name">Name A–Z</option>
+              </select>
+            </div>
+
+            <div className="flex rounded-md border border-white/10 bg-obsidian-light p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode("grid")}
+                className={cn(
+                  "rounded p-1.5 transition-colors",
+                  viewMode === "grid" ? "bg-white/[0.1] text-marble" : "text-stone hover:text-marble"
+                )}
+                title="Grid view"
+                aria-label="Grid view"
+              >
+                <Grid className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("kanban")}
+                className={cn(
+                  "rounded p-1.5 transition-colors",
+                  viewMode === "kanban" ? "bg-white/[0.1] text-marble" : "text-stone hover:text-marble"
+                )}
+                title="Pipeline board"
+                aria-label="Pipeline board"
+              >
+                <Columns3 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
           {scanMessage && (
-            <div className="flex items-center justify-between rounded-sm border border-gold/40 bg-obsidian/70 px-3 py-2 text-xs text-gold-light">
+            <div className="flex items-center justify-between rounded-md border border-gold/30 bg-gold/10 px-3 py-2 text-xs text-gold-light">
               <span>{scanMessage}</span>
-              <button onClick={() => setScanMessage(null)} className="text-marble-dim hover:text-marble">
-                <X className="w-3.5 h-3.5" />
+              <button type="button" onClick={() => setScanMessage(null)} className="text-marble-dim hover:text-marble">
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
-          <div className="flex flex-1 flex-wrap items-center gap-3">
-            <div className="w-56">
-              <Input
-                isSearch
-                placeholder="Search by name or style…"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-            <label className="flex items-center gap-2 text-xs text-marble-dim">
-              <Filter className="h-3.5 w-3.5 text-gold/70" />
-              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="field h-10 w-40 py-0">
-                <option value="all">All statuses</option>
-                {["Planned", "SpecReady", "Generating", "Processing", "Review", "Approved", "Exported"].map((st) => (
-                  <option key={st} value={st}>{st}</option>
-                ))}
-              </select>
-            </label>
-            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as "recent" | "name")} className="field h-10 w-44 py-0">
-              <option value="recent">Recently updated</option>
-              <option value="name">Name A–Z</option>
-            </select>
-          </div>
-          <div className="flex items-center gap-4">
-            <span className="engraved text-[10px] text-marble-dim">
-              {filteredAssets.length} of {assets.length} assets
-            </span>
-            <div className="flex rounded-sm border border-bronze/30 bg-obsidian/70">
-              <button
-                onClick={() => setViewMode("grid")}
-                className={`p-2 transition-colors ${viewMode === "grid" ? "bg-gold/10 text-gold" : "text-marble-dim hover:text-marble"}`}
-                title="Grid view"
-              >
-                <Grid className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => setViewMode("kanban")}
-                className={`p-2 transition-colors ${viewMode === "kanban" ? "bg-gold/10 text-gold" : "text-marble-dim hover:text-marble"}`}
-                title="Pipeline board"
-              >
-                <Columns3 className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        </div>
-
+        {/* Asset Grid or Kanban */}
         {viewMode === "grid" ? (
           <div className="flex-1 overflow-y-auto p-6">
             {filteredAssets.length === 0 ? (
               <EmptyState
+                icon={<Box className="h-5 w-5" />}
                 title={assets.length ? "No asset matches these filters" : "The registry is empty"}
-                hint={assets.length ? "Clear the search or pick another category." : "Plan assets from the GDD, add one by hand, or import the models already in your game project."}
-                action={!assets.length && currentProject ? <Button onClick={handleOpenPlan}><Sparkles className="h-4 w-4" />Plan from GDD</Button> : undefined}
+                hint={
+                  assets.length
+                    ? "Clear the search or pick another category."
+                    : "Plan assets from your GDD, create one manually, or import existing 3D files."
+                }
+                action={
+                  !assets.length && currentProject ? (
+                    <Button size="sm" onClick={handleOpenPlan}>
+                      <Sparkles className="h-3.5 w-3.5" /> Plan from GDD
+                    </Button>
+                  ) : undefined
+                }
               />
             ) : (
-            <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 2xl:grid-cols-4">
-              {filteredAssets.map((asset, i) => {
-                const isSelected = activePreviewAsset?.id === asset.id;
-                return (
-                  <button
-                    key={asset.id}
-                    type="button"
-                    onClick={() => setSelectedAsset(asset as any)}
-                    className={`group relative overflow-hidden rounded-md border bg-obsidian-light text-left transition-all animate-fade-up hover:-translate-y-0.5 ${
-                      isSelected
-                        ? "border-gold/80 shadow-[0_0_0_1px_rgba(212,175,55,0.4),0_14px_34px_-14px_rgba(212,175,55,0.45)]"
-                        : "border-gold/15 hover:border-gold/45"
-                    }`}
-                    style={{ animationDelay: `${Math.min(i, 12) * 30}ms` }}
-                  >
-                    <AssetArt category={asset.category} className="aspect-[4/3] transition-transform duration-500 group-hover:scale-[1.03]" />
-                    <div className="absolute left-2 top-2">
-                      <Badge variant={asset.status} className="bg-obsidian/80 backdrop-blur-sm">{statusLabel(asset.status)}</Badge>
-                    </div>
-                    {isSelected && (
-                      <div className="absolute right-2 top-2 grid h-6 w-6 place-items-center rounded-full border border-gold/70 bg-obsidian/80">
-                        <CheckCircle2 className="h-3.5 w-3.5 text-gold" />
+              <div className="grid grid-cols-1 gap-3.5 @min-[400px]:grid-cols-2 @min-[655px]:grid-cols-3 @min-[920px]:grid-cols-4">
+                {filteredAssets.map((asset) => {
+                  const isSelected = activePreviewAsset?.id === asset.id;
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      onClick={() => setSelectedAsset(asset as any)}
+                      className={cn(
+                        "group relative overflow-hidden rounded-lg border bg-obsidian-light text-left transition-colors",
+                        isSelected
+                          ? "border-gold/70 ring-1 ring-gold/25"
+                          : "border-white/[0.08] hover:border-white/20"
+                      )}
+                    >
+                      <AssetCardPreview
+                        asset={asset}
+                        referenceRevision={`${referenceChanges[asset.id] ?? 0}${completedReferenceJobs.get(asset.id) ?? ""}`}
+                      />
+                      <div className="absolute left-2 top-2">
+                        <Badge variant={asset.status} className="bg-obsidian/85 backdrop-blur-xs">
+                          {statusLabel(asset.status)}
+                        </Badge>
                       </div>
-                    )}
-                    <div className="space-y-1 p-3">
-                      <div className="truncate font-display text-sm font-semibold text-marble">{asset.name}</div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-marble-dim">
-                        <span className="truncate">{asset.category} · {asset.asset_type}</span>
-                        {asset.reusable && <span className="shrink-0 text-gold/80">Reusable</span>}
+                      {isSelected && (
+                        <div className="absolute right-2 top-2 grid h-5 w-5 place-items-center rounded-full bg-gold text-obsidian">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        </div>
+                      )}
+                      <div className="space-y-1 p-3">
+                        <div className="truncate text-sm font-medium text-marble">{asset.name}</div>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-stone">
+                          <span className="truncate">{asset.category} · {asset.asset_type}</span>
+                          {asset.reusable && <span className="shrink-0 text-gold-light">Reusable</span>}
+                        </div>
                       </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
         ) : (
-          /* Kanban Board View */
           <div className="flex-1 overflow-x-auto overflow-y-hidden p-6">
-            <div className="flex gap-4 h-full min-w-max pb-2">
+            <div className="flex h-full min-w-max gap-3.5 pb-2">
               {kanbanColumns.map((col, colIdx) => {
                 const colAssets = filteredAssets.filter((a) =>
                   col.statuses.some((s) => s.toLowerCase() === (a.status || "").toLowerCase())
@@ -741,22 +858,18 @@ export function Assets() {
                         setDraggedAssetId(null);
                       }
                     }}
-                    className={`panel w-72 flex flex-col border-t-2 ${col.color} p-3 h-full`}
+                    className={`panel flex h-full w-68 flex-col border-t-2 ${col.color} p-3`}
                   >
-                    {/* Column Header */}
-                    <div className="flex items-center justify-between pb-3 border-b border-bronze/15 mb-3 px-1">
-                      <span className="engraved text-[10px] text-marble">
-                        {col.label}
-                      </span>
-                      <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-obsidian-lighter text-gold border border-bronze/30">
+                    <div className="mb-3 flex items-center justify-between border-b border-white/[0.06] px-1 pb-2.5">
+                      <span className="text-xs font-medium text-marble">{col.label}</span>
+                      <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-marble-dim">
                         {colAssets.length}
                       </span>
                     </div>
 
-                    {/* Column Content */}
-                    <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                    <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5">
                       {colAssets.length === 0 ? (
-                        <div className="h-32 border border-dashed border-bronze/20 rounded flex items-center justify-center text-xs text-marble-dim/50 font-mono">
+                        <div className="flex h-24 items-center justify-center rounded-md border border-dashed border-white/[0.08] text-xs text-stone">
                           Drop assets here
                         </div>
                       ) : (
@@ -772,52 +885,54 @@ export function Assets() {
                               }}
                               onDragEnd={() => setDraggedAssetId(null)}
                               onClick={() => setSelectedAsset(asset as any)}
-                              className={`p-3 rounded bg-obsidian border transition-all cursor-grab active:cursor-grabbing hover:border-gold/60 ${
-                                isSelected ? "border-gold shadow-[0_0_8px_rgba(212,175,55,0.3)] bg-obsidian-lighter" : "border-bronze/25"
-                              }`}
+                              className={cn(
+                                "cursor-grab rounded-md border bg-obsidian p-3 transition-colors active:cursor-grabbing",
+                                isSelected ? "border-gold/70 bg-obsidian-lighter" : "border-white/[0.08] hover:border-white/20"
+                              )}
                             >
-                              <div className="flex items-start justify-between gap-2 mb-2">
-                                <h4 className="text-sm font-medium text-marble line-clamp-2">{asset.name}</h4>
-                                <span className="text-[10px] text-stone font-mono shrink-0">
+                              <div className="mb-2 flex items-start justify-between gap-2">
+                                <h4 className="line-clamp-2 text-xs font-medium text-marble">{asset.name}</h4>
+                                <span className="shrink-0 font-mono text-[10px] text-stone">
                                   #{asset.id.slice(0, 4)}
                                 </span>
                               </div>
 
-                              <div className="flex items-center justify-between mt-3 pt-2 border-t border-bronze/15">
+                              <div className="mt-2.5 flex items-center justify-between border-t border-white/[0.06] pt-2">
                                 <Chip
                                   type={
                                     asset.category === "Environment"
                                       ? "environment"
                                       : asset.category === "Characters"
-                                      ? "character"
-                                      : "ui"
+                                        ? "character"
+                                        : "ui"
                                   }
-                                  className="text-[10px] py-0"
+                                  className="text-[10px]"
                                 >
                                   {asset.category}
                                 </Chip>
-
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center gap-0.5">
                                   {colIdx > 0 && (
                                     <button
+                                      type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         handleMoveStage(asset, false);
                                       }}
                                       title="Move back"
-                                      className="p-1 rounded text-marble-dim hover:text-gold hover:bg-obsidian-light transition-colors"
+                                      className="rounded p-1 text-stone transition-colors hover:bg-white/[0.06] hover:text-marble"
                                     >
                                       <ChevronLeft className="h-3.5 w-3.5" />
                                     </button>
                                   )}
                                   {colIdx < kanbanColumns.length - 1 && (
                                     <button
+                                      type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         handleMoveStage(asset, true);
                                       }}
                                       title="Advance stage"
-                                      className="p-1 rounded text-marble-dim hover:text-gold hover:bg-obsidian-light transition-colors"
+                                      className="rounded p-1 text-stone transition-colors hover:bg-white/[0.06] hover:text-marble"
                                     >
                                       <ChevronRight className="h-3.5 w-3.5" />
                                     </button>
@@ -837,24 +952,24 @@ export function Assets() {
         )}
       </div>
 
-      {/* Asset Preview Sidebar */}
-      <div className="m-6 ml-0 flex w-[380px] shrink-0 flex-col overflow-y-auto panel">
-        <div className="relative flex aspect-square shrink-0 items-center justify-center overflow-hidden rounded-t-[13px] border-b border-gold/15 bg-obsidian">
+      {/* Right Asset Preview & Inspector */}
+      <AssetPreviewSidebar>
+        <AssetPreviewViewport>
           <LazyModelViewer3D
             modelData={activeModel}
             assetName={activePreviewAsset?.name}
-            className="w-full h-full"
+            className="h-full w-full"
             emptyMessage={
               activePreviewAsset
-                ? "No model yet: generate one from a reference image"
+                ? "No model yet — generate from a reference image below"
                 : "No asset selected"
             }
           />
-        </div>
-        
-        <div className="space-y-4 border-b border-gold/15 p-5">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="truncate font-display text-xl font-bold text-marble-metal">
+        </AssetPreviewViewport>
+
+        <div className="space-y-3 border-b border-white/[0.07] p-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="truncate text-base font-semibold text-marble">
               {activePreviewAsset?.name || "No asset selected"}
             </h2>
             {activePreviewAsset && (
@@ -864,50 +979,76 @@ export function Assets() {
           <div className="flex gap-2">
             <Button
               variant="primary"
-              onClick={() => setIsExportModalOpen(true)}
-              className="flex-1 gap-1.5"
+              size="sm"
+              onClick={() => openExport(false)}
+              disabled={!activePreviewAsset || doctorBusy}
+              className="flex-1"
             >
-              <Share2 className="w-4 h-4" />
-              Export to Engine
+              <Share2 className="h-3.5 w-3.5" />
+              Export
             </Button>
             <Button
               variant="secondary"
+              size="sm"
               onClick={() => setActiveSidebarTab("versions")}
-              className="flex-1 gap-1.5"
+              disabled={!activePreviewAsset}
+              className="flex-1"
             >
-              <GitBranch className="w-4 h-4 text-gold" />
+              <GitBranch className="h-3.5 w-3.5" />
               History ({versions.length})
             </Button>
           </div>
         </div>
 
-        <div className="border-b border-bronze/20">
-          <Tabs tabs={sidebarTabs} activeTab={activeSidebarTab} onTabChange={setActiveSidebarTab} className="px-3" />
-        </div>
+        <Tabs tabs={sidebarTabs} activeTab={activeSidebarTab} onTabChange={setActiveSidebarTab} className="px-3" />
 
-        <div className="p-6 space-y-6 flex-1">
+        <div className="flex-1 space-y-5 p-4">
           {/* TAB 1: GENERATE */}
           {activeSidebarTab === "generate" && (
             <div className="space-y-4">
-              <div className="p-3 bg-obsidian border border-bronze/30 rounded space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="engraved text-[10px] text-marble-dim">
-                    Specification{specVersion > 0 && <span className="ml-1.5 font-mono normal-case text-stone">rev {specVersion}</span>}
+              <div className="space-y-2 rounded-md border border-white/[0.07] bg-obsidian p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-marble">
+                    Specification
+                    {specReady && specVersion > 0 && (
+                      <span className="ml-1.5 font-mono text-[11px] font-normal text-stone">rev {specVersion}</span>
+                    )}
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleWriteSpec}
-                    disabled={!activePreviewAsset || isWritingSpec}
-                    className="text-[11px] text-gold hover:underline disabled:opacity-50"
-                  >
-                    {isWritingSpec ? "Writing..." : spec ? "Rewrite with AI" : "Write with AI"}
-                  </button>
+                  {specReady && !isEditingSpec && (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => { setSpecError(null); setIsEditingSpec(true); }}
+                        disabled={isWritingSpec}
+                        className="text-xs text-gold-light hover:underline disabled:opacity-50"
+                      >
+                        {spec ? "Edit manually" : "Write manually"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleWriteSpec}
+                        disabled={isWritingSpec}
+                        className="text-xs text-gold-light hover:underline disabled:opacity-50"
+                      >
+                        {isWritingSpec ? "Writing…" : spec ? "Rewrite with AI" : "Write with AI"}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {spec ? (
+                {!specReady ? (
+                  activePreviewAsset && !specError && <p className="text-xs text-stone">Loading specification…</p>
+                ) : isEditingSpec ? (
+                  <AssetSpecForm
+                    spec={spec}
+                    saving={isSavingSpec}
+                    onSave={handleSaveSpec}
+                    onCancel={() => { setSpecError(null); setIsEditingSpec(false); }}
+                  />
+                ) : spec ? (
                   <div className="space-y-1 text-xs">
-                    <p className="text-marble">{spec.description}</p>
+                    <p className="whitespace-pre-wrap leading-relaxed text-marble/90">{spec.description}</p>
                     {spec.visual.style && <p className="text-marble-dim">Style: {spec.visual.style}</p>}
-                    <p className="text-marble-dim font-mono">
+                    <p className="font-mono text-[11px] text-stone">
                       ≤ {spec.geometry.max_triangles?.toLocaleString() ?? "?"} tris · {spec.textures.resolution}px
                       {spec.dimensions &&
                         ` · ${[spec.dimensions.height_m, spec.dimensions.width_m, spec.dimensions.depth_m]
@@ -916,54 +1057,62 @@ export function Assets() {
                     </p>
                   </div>
                 ) : (
-                  <p className="text-xs text-marble-dim">No specification yet.</p>
+                  <p className="text-xs text-stone">No specification yet.</p>
                 )}
-                {specError && <p className="text-xs text-crimson-light font-mono break-words">{specError}</p>}
+                {specError && <p role="alert" className="break-words font-mono text-xs text-crimson-light">{specError}</p>}
               </div>
 
-                {activePreviewAsset && (
-                  <ReferencePanel
-                    asset={activePreviewAsset}
-                    jobs={jobs}
-                    onChanged={() => {
-                      if (!currentProject) return;
-                      loadJobs(currentProject.id);
-                      loadAssets(currentProject.id);
-                    }}
-                    onApprovedCountChange={setApprovedReferenceCount}
-                  />
-                )}
+              {activePreviewAsset && (
+                <ReferencePanel
+                  key={activePreviewAsset.id}
+                  asset={activePreviewAsset}
+                  jobs={jobs}
+                  onChanged={() => {
+                    if (!currentProject) return;
+                    const assetId = activePreviewAsset.id;
+                    setReferenceChanges((changes) => ({ ...changes, [assetId]: (changes[assetId] ?? 0) + 1 }));
+                    loadJobs(currentProject.id);
+                    loadAssets(currentProject.id);
+                  }}
+                  onApprovedCountChange={setApprovedReferenceCount}
+                />
+              )}
 
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-marble-dim">Seed:</span>
-                    <input
-                      type="number"
-                      placeholder="Random"
-                      value={variationSeed ?? ''}
-                      onChange={(e) => setVariationSeed(e.target.value ? parseInt(e.target.value) : undefined)}
-                      className="w-24 px-2 py-1 bg-obsidian border border-bronze/30 rounded text-xs text-marble font-mono"
-                    />
-                  </div>
-                </div>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-marble-dim">Seed (optional)</label>
+                <input
+                  type="number"
+                  placeholder="Random"
+                  value={variationSeed ?? ''}
+                  onChange={(e) => setVariationSeed(e.target.value ? parseInt(e.target.value) : undefined)}
+                  className="field h-8 w-28 py-0 font-mono text-xs"
+                />
+              </div>
 
               {activeAssetJob && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status) && (
-                <div className="p-3 bg-obsidian border border-gold/30 rounded space-y-2">
-                  <div className="flex justify-between text-xs font-mono">
-                    <span className="text-gold">{activeAssetJob.status}</span>
+                <div className="space-y-2 rounded-md border border-gold/30 bg-obsidian p-3">
+                  <div className="flex justify-between font-mono text-xs">
+                    <span className="text-gold-light">{activeAssetJob.status}</span>
                     <span className="text-marble-dim">{Math.round(activeAssetJob.progress * 100)}%</span>
                   </div>
-                  <div className="h-1.5 bg-obsidian-light rounded overflow-hidden">
-                    <div className="h-full bg-gold transition-all" style={{ width: `${Math.round(activeAssetJob.progress * 100)}%` }} />
+                  <div className="h-1.5 overflow-hidden rounded-full bg-obsidian-lighter">
+                    <div
+                      className="h-full bg-gold transition-all"
+                      style={{ width: `${Math.round(activeAssetJob.progress * 100)}%` }}
+                    />
                   </div>
-                  <button type="button" onClick={handleCancelGeneration} className="text-[11px] text-crimson-light hover:underline">
+                  <button
+                    type="button"
+                    onClick={handleCancelGeneration}
+                    className="text-xs text-crimson-light hover:underline"
+                  >
                     Cancel generation
                   </button>
                 </div>
               )}
 
               <Button
-                variant="secondary"
+                variant="primary"
                 onClick={handleGenerateVersion}
                 disabled={
                   isGeneratingVersion ||
@@ -971,50 +1120,47 @@ export function Assets() {
                   approvedReferenceCount === 0 ||
                   (activeAssetJob !== undefined && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status))
                 }
-                className="w-full border-gold/50 text-gold hover:bg-gold/10"
+                className="w-full"
               >
-                <Sparkles className={`h-4 w-4 mr-2 ${isGeneratingVersion ? 'animate-spin' : ''}`} />
+                <Sparkles className={`h-4 w-4 ${isGeneratingVersion ? 'animate-spin' : ''}`} />
                 {isGeneratingVersion
-                  ? 'Generating in Background...'
-                  : versions.length > 0
-                    ? '✦ Generate New 3D Version'
-                    : '✦ Generate 3D Model'}
+                  ? 'Queuing…'
+                  : versions.length > 0 ? 'Generate new 3D version' : 'Generate 3D model'}
               </Button>
               {feedbackMessage && (
-                <p className="text-xs text-gold font-mono text-center">{feedbackMessage}</p>
+                <p className="text-center font-mono text-xs text-gold-light">{feedbackMessage}</p>
               )}
             </div>
           )}
 
           {/* TAB 2: DOCTOR & LODS */}
           {activeSidebarTab === "doctor" && (
-            <div className="space-y-6">
-              {/* Asset Health Inspection */}
+            <div className="space-y-5">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="h-4 w-4 text-gold" />
-                    <h3 className="text-xs font-semibold text-marble uppercase tracking-wider">Health Doctor</h3>
+                    <h3 className="text-xs font-semibold text-marble">Health doctor</h3>
                   </div>
                   <div className="flex gap-1.5">
                     <Button
                       variant="ghost"
                       size="sm"
-                      disabled={isInspecting || !activePreviewAsset}
+                      disabled={isInspecting || doctorBusy || !activePreviewAsset}
                       onClick={() => activePreviewAsset && handleInspect(activePreviewAsset.id)}
-                      className="h-7 px-2 text-xs text-stone hover:text-gold"
+                      className="h-7 px-2 text-xs"
                     >
-                      <RefreshCw className={`h-3 w-3 mr-1 ${isInspecting ? 'animate-spin' : ''}`} />
+                      <RefreshCw className={`h-3 w-3 ${isInspecting ? 'animate-spin' : ''}`} />
                       Inspect
                     </Button>
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={isRepairing || !activePreviewAsset}
+                      disabled={isInspecting || doctorBusy || !activePreviewAsset}
                       onClick={() => activePreviewAsset && handleRepair(activePreviewAsset.id)}
-                      className="h-7 px-2 text-xs border-gold/40 text-gold hover:bg-gold/10"
+                      className="h-7 px-2.5 text-xs"
                     >
-                      <Wrench className={`h-3 w-3 mr-1 ${isRepairing ? 'animate-spin' : ''}`} />
+                      <Wrench className={`h-3 w-3 ${isRepairing ? 'animate-spin' : ''}`} />
                       Repair
                     </Button>
                   </div>
@@ -1023,17 +1169,16 @@ export function Assets() {
                 <HealthReportCard report={healthReport} />
               </div>
 
-              {/* Decimation Controls */}
-              <div className="space-y-3 pt-3 border-t border-bronze/20">
+              <div className="space-y-3 border-t border-white/[0.07] pt-4">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-semibold uppercase tracking-wider text-marble flex items-center gap-1.5">
-                    <Scissors className="w-3.5 h-3.5 text-gold" />
-                    Mesh Decimation
+                  <h4 className="flex items-center gap-1.5 text-xs font-semibold text-marble">
+                    <Scissors className="h-3.5 w-3.5 text-stone" />
+                    Mesh decimation
                   </h4>
-                  <span className="text-xs font-mono text-gold">{Math.round(decimateRatio * 100)}%</span>
+                  <span className="font-mono text-xs text-gold-light">{Math.round(decimateRatio * 100)}%</span>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <input
                     type="range"
                     min="0.1"
@@ -1043,10 +1188,10 @@ export function Assets() {
                     onChange={(e) => setDecimateRatio(parseFloat(e.target.value))}
                     className="w-full accent-gold"
                   />
-                  <div className="flex justify-between text-[10px] text-marble-dim font-mono">
-                    <span>10% (Ultra-Low)</span>
-                    <span>50% (Standard)</span>
-                    <span>90% (High-Poly)</span>
+                  <div className="flex justify-between font-mono text-[10px] text-stone">
+                    <span>10%</span>
+                    <span>50%</span>
+                    <span>90%</span>
                   </div>
                 </div>
 
@@ -1054,21 +1199,21 @@ export function Assets() {
                   variant="secondary"
                   size="sm"
                   onClick={handleDecimate}
-                  disabled={isDecimating || !activePreviewAsset}
-                  className="w-full border-bronze/40 text-marble hover:text-gold"
+                  disabled={isInspecting || doctorBusy || !activePreviewAsset}
+                  className="w-full"
                 >
-                  <Scissors className={`h-3.5 w-3.5 mr-1.5 ${isDecimating ? 'animate-spin' : ''}`} />
-                  {isDecimating ? 'Decimating Mesh...' : 'Apply Mesh Decimation'}
+                  <Scissors className={`h-3.5 w-3.5 ${isDecimating ? 'animate-spin' : ''}`} />
+                  {isDecimating ? 'Decimating…' : 'Apply mesh decimation'}
                 </Button>
 
                 {decimateResult && (
-                  <div className="p-2.5 rounded bg-obsidian border border-bronze/20 text-[11px] font-mono space-y-1">
+                  <div className="space-y-1 rounded-md border border-white/[0.07] bg-obsidian p-2.5 font-mono text-[11px]">
                     <div className="flex justify-between text-marble-dim">
-                      <span>Original Faces:</span>
+                      <span>Original faces</span>
                       <span className="text-marble">{decimateResult.original_faces ?? 0}</span>
                     </div>
-                    <div className="flex justify-between text-gold">
-                      <span>Decimated Faces:</span>
+                    <div className="flex justify-between text-gold-light">
+                      <span>Decimated faces</span>
                       <span>
                         {decimateResult.decimated_faces ?? 0}
                         {decimateResult.reduction_ratio !== undefined && !isNaN(decimateResult.reduction_ratio)
@@ -1080,34 +1225,48 @@ export function Assets() {
                 )}
               </div>
 
-              {/* LOD Generation Controls */}
-              <div className="space-y-3 pt-3 border-t border-bronze/20">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-semibold uppercase tracking-wider text-marble flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-gold" />
-                    Level of Detail (LODs)
-                  </h4>
-                </div>
+              <MeshOptimizationPanel
+                key={activePreviewAsset?.id}
+                disabled={isInspecting || doctorBusy || !activePreviewAsset?.current_version_id}
+                running={meshOperation}
+                versions={versions.filter((version) => version.asset_id === activePreviewAsset?.id)}
+                currentVersionId={activePreviewAsset?.current_version_id}
+                spec={spec}
+                onRun={handleMeshOptimization}
+              />
+              {meshFeedback && meshFeedback.assetId === activePreviewAsset?.id && (
+                <p role={meshFeedback.error ? "alert" : "status"}
+                  className={cn("break-words text-xs", meshFeedback.error ? "text-crimson-light" : "text-laurel")}>
+                  {meshFeedback.text}
+                </p>
+              )}
+
+              <div className="space-y-3 border-t border-white/[0.07] pt-4">
+                <h4 className="flex items-center gap-1.5 text-xs font-semibold text-marble">
+                  <Layers className="h-3.5 w-3.5 text-stone" />
+                  Levels of detail (LODs)
+                </h4>
 
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={handleGenerateLods}
-                  disabled={isGeneratingLods || !activePreviewAsset}
-                  className="w-full border-bronze/40 text-marble hover:text-gold"
+                  disabled={isInspecting || doctorBusy || !activePreviewAsset}
+                  className="w-full"
                 >
-                  <Layers className={`h-3.5 w-3.5 mr-1.5 ${isGeneratingLods ? 'animate-spin' : ''}`} />
-                  {isGeneratingLods ? 'Generating LODs...' : lodResult ? 'Regenerate LODs' : 'Generate LODs'}
+                  <Layers className={`h-3.5 w-3.5 ${isGeneratingLods ? 'animate-spin' : ''}`} />
+                  {isGeneratingLods ? 'Generating LODs…' : lodResult ? 'Regenerate LODs' : 'Generate LODs'}
                 </Button>
 
-                {lodResult && (
-                  <div className="space-y-1.5 pt-1">
-                    <span className="text-[10px] text-marble-dim uppercase font-semibold">Preview LOD in the viewer:</span>
+                {lodResult && hasCurrentLods && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-stone">Preview LOD in viewer:</span>
                     <div className="grid grid-cols-4 gap-1.5">
                       {lodResult.lods.map((lod) => (
                         <button
                           key={lod.level}
                           type="button"
+                          disabled={doctorBusy}
                           onClick={() => {
                             setSelectedLodLevel(lod.level);
                             if (lod.file_path) {
@@ -1116,17 +1275,23 @@ export function Assets() {
                               }).catch(console.warn);
                             }
                           }}
-                          className={`p-1.5 rounded text-center border font-mono text-[10px] transition-colors ${
+                          className={cn(
+                            "rounded-md border p-1.5 text-center font-mono text-[10px] transition-colors",
                             selectedLodLevel === lod.level
-                              ? 'border-gold bg-gold/15 text-gold font-bold'
-                              : 'border-bronze/30 bg-obsidian text-marble-dim hover:text-marble'
-                          }`}
+                              ? "border-gold/60 bg-gold/10 font-semibold text-gold-light"
+                              : "border-white/[0.08] bg-obsidian text-marble-dim hover:text-marble"
+                          )}
                         >
                           <div>LOD {lod.level}</div>
                           <div className="text-[9px] text-stone">{lod.actual_faces}f</div>
                         </button>
                       ))}
                     </div>
+                    <Button variant="secondary" size="sm" disabled={doctorBusy}
+                      onClick={() => openExport(true)} className="w-full">
+                      <Download className="h-3.5 w-3.5" />
+                      Export LOD bundle
+                    </Button>
                   </div>
                 )}
               </div>
@@ -1135,52 +1300,50 @@ export function Assets() {
 
           {/* TAB 3: VERSIONS & PROVENANCE */}
           {activeSidebarTab === "versions" && (
-            <div className="space-y-5">
-              {/* Create Variation Card */}
-              <div className="p-3.5 rounded bg-obsidian border border-gold/30 space-y-3">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-gold flex items-center gap-1.5">
-                  <GitBranch className="w-3.5 h-3.5" />
-                  Create Model Variation
+            <div className="space-y-4">
+              <div className="space-y-2.5 rounded-md border border-white/[0.07] bg-obsidian p-3.5">
+                <h4 className="flex items-center gap-1.5 text-xs font-medium text-marble">
+                  <GitBranch className="h-3.5 w-3.5 text-gold" />
+                  Create model variation
                 </h4>
                 <textarea
                   rows={2}
                   value={variationPrompt}
                   onChange={(e) => setVariationPrompt(e.target.value)}
-                  placeholder="Describe variation differences..."
-                  className="w-full px-2.5 py-1.5 bg-obsidian-light border border-bronze/30 rounded text-xs text-marble resize-none"
+                  placeholder="Describe variation differences…"
+                  className="field resize-none text-xs"
                 />
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <input
                     type="number"
                     placeholder="Seed"
                     value={variationSeed ?? ''}
                     onChange={(e) => setVariationSeed(e.target.value ? parseInt(e.target.value) : undefined)}
-                    className="w-20 px-2 py-1 bg-obsidian-light border border-bronze/30 rounded text-xs font-mono"
+                    className="field h-8 w-24 py-0 font-mono text-xs"
                   />
                   <Button
                     size="sm"
                     variant="primary"
                     onClick={handleCreateVariation}
                     disabled={isGeneratingVersion || !variationPrompt.trim()}
-                    className="h-7 text-xs px-3"
+                    className="h-8 text-xs"
                   >
-                    <Sparkles className="w-3 h-3 mr-1" />
-                    Fork Variation
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Fork variation
                   </Button>
                 </div>
               </div>
 
-              {/* Version History List */}
-              <div className="space-y-2.5">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-marble-dim">
-                  Version History &amp; Provenance ({versions.length})
+              <div className="space-y-2">
+                <h4 className="text-xs font-medium text-marble-dim">
+                  Version history ({versions.length})
                 </h4>
 
                 {isLoadingVersions ? (
-                  <div className="p-4 text-center text-xs text-marble-dim">Loading versions...</div>
+                  <p className="py-4 text-center text-xs text-stone">Loading versions…</p>
                 ) : versions.length === 0 ? (
-                  <div className="p-3 rounded bg-obsidian border border-bronze/20 text-xs text-marble-dim text-center">
-                    No prior versions tracked yet.
+                  <div className="rounded-md border border-white/[0.07] bg-obsidian p-3 text-center text-xs text-stone">
+                    No versions tracked yet.
                   </div>
                 ) : (
                   [...versions].reverse().map((ver) => {
@@ -1189,22 +1352,25 @@ export function Assets() {
                     return (
                       <div
                         key={ver.version_id}
-                        className={`p-3 rounded bg-obsidian border space-y-1.5 text-xs font-mono ${
-                          isCurrent ? "border-gold/60" : "border-bronze/20"
-                        }`}
+                        className={cn(
+                          "space-y-1.5 rounded-md border bg-obsidian p-3 font-mono text-xs",
+                          isCurrent ? "border-gold/50" : "border-white/[0.07]"
+                        )}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="flex items-center gap-2">
-                            <span className="font-bold text-gold">v{ver.version_number}</span>
+                            <span className="font-semibold text-gold-light">v{ver.version_number}</span>
                             <span className="text-[10px] text-marble-dim">{ver.source}</span>
                             {isCurrent && (
-                              <span className="text-[10px] px-1.5 rounded border border-gold/50 text-gold">current</span>
+                              <span className="rounded border border-gold/40 bg-gold/10 px-1.5 text-[10px] text-gold-light">
+                                current
+                              </span>
                             )}
                           </span>
                           {ver.health_score != null && (
                             <span
                               title="Asset Doctor score"
-                              className={`text-[10px] ${ver.health_score >= 80 ? "text-laurel" : ver.health_score >= 50 ? "text-gold" : "text-crimson"}`}
+                              className={`text-[10px] ${ver.health_score >= 80 ? "text-laurel" : ver.health_score >= 50 ? "text-gold-light" : "text-crimson-light"}`}
                             >
                               health {ver.health_score}
                             </span>
@@ -1216,7 +1382,7 @@ export function Assets() {
                           {ver.provenance && ver.provenance.asset_spec_version > 0 && ` · spec rev ${ver.provenance.asset_spec_version}`}
                         </div>
                         {steps.length > 0 && (
-                          <ol className="text-[10px] text-marble-dim list-decimal list-inside space-y-0.5">
+                          <ol className="list-inside list-decimal space-y-0.5 text-[10px] text-marble-dim">
                             {steps.map((step, i) => (
                               <li key={i} className="truncate" title={step}>{step}</li>
                             ))}
@@ -1225,7 +1391,7 @@ export function Assets() {
                         {!isCurrent && (
                           <button
                             type="button"
-                            disabled={switchingVersionId !== null}
+                            disabled={doctorBusy}
                             onClick={async () => {
                               if (!activePreviewAsset || !currentProject) return;
                               setSwitchingVersionId(ver.version_id);
@@ -1240,7 +1406,7 @@ export function Assets() {
                                 setSwitchingVersionId(null);
                               }
                             }}
-                            className="text-[11px] text-gold hover:underline disabled:opacity-50"
+                            className="font-sans text-xs text-gold-light hover:underline disabled:opacity-50"
                           >
                             {switchingVersionId === ver.version_id ? "Switching…" : "Make current"}
                           </button>
@@ -1253,36 +1419,43 @@ export function Assets() {
             </div>
           )}
         </div>
-      </div>
+      </AssetPreviewSidebar>
 
-      {/* Export to Engine Modal */}
+      {/* Plan from GDD Modal */}
       {isPlanOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
-          <div className="relative w-full max-w-2xl max-h-[85vh] flex flex-col bg-charcoal-light border border-gold/40 rounded-lg shadow-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-bronze/20 pb-3">
-              <div className="flex items-center gap-2 text-gold">
-                <Sparkles className="w-5 h-5" />
-                <h3 className="font-display font-bold text-base text-marble">Asset plan from the GDD</h3>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onMouseDown={(e) => e.target === e.currentTarget && setIsPlanOpen(false)}
+        >
+          <div className="panel relative flex max-h-[85vh] w-full max-w-2xl flex-col space-y-4 p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-gold" />
+                <h3 className="text-base font-semibold text-marble">Asset plan from GDD</h3>
               </div>
-              <button onClick={() => setIsPlanOpen(false)} className="text-marble-dim hover:text-marble">
-                <X className="w-5 h-5" />
+              <button
+                type="button"
+                onClick={() => setIsPlanOpen(false)}
+                className="rounded p-1 text-marble-dim hover:bg-white/[0.06] hover:text-marble"
+              >
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto space-y-2 text-xs">
-              {isPlanning && <p className="text-marble-dim">The AI is reading the design document...</p>}
-              {planError && <p className="text-crimson-light font-mono break-words">{planError}</p>}
+            <div className="flex-1 space-y-2 overflow-y-auto text-xs">
+              {isPlanning && <p className="text-marble-dim">Analyzing the Living GDD…</p>}
+              {planError && <p className="break-words font-mono text-crimson-light">{planError}</p>}
               {!isPlanning && !planError && planItems.length === 0 && (
-                <p className="text-marble-dim">No new assets proposed: the registry already covers the design.</p>
+                <p className="text-marble-dim">No new assets proposed — the registry already covers the design.</p>
               )}
               {planItems.map((item, i) => (
                 <label
                   key={i}
-                  className="flex items-start gap-3 p-2.5 rounded border border-bronze/20 bg-obsidian hover:border-gold/40 cursor-pointer"
+                  className="flex cursor-pointer items-start gap-3 rounded-md border border-white/[0.08] bg-obsidian p-3 transition-colors hover:border-white/20"
                 >
                   <input
                     type="checkbox"
-                    className="mt-0.5"
+                    className="mt-0.5 accent-gold"
                     checked={planSelected.has(i)}
                     onChange={() =>
                       setPlanSelected((prev) => {
@@ -1295,8 +1468,8 @@ export function Assets() {
                   />
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-marble">{item.name}</span>
-                      <span className="text-marble-dim">
+                      <span className="font-medium text-marble">{item.name}</span>
+                      <span className="text-stone">
                         {item.asset_type} · {item.category} · {item.priority}
                       </span>
                     </div>
@@ -1307,7 +1480,7 @@ export function Assets() {
               ))}
             </div>
 
-            <div className="flex justify-end gap-3 border-t border-bronze/20 pt-3">
+            <div className="flex justify-end gap-2.5 border-t border-white/[0.08] pt-3">
               <Button variant="secondary" onClick={() => setIsPlanOpen(false)}>
                 Close
               </Button>
@@ -1316,48 +1489,59 @@ export function Assets() {
                 onClick={handleApplyPlan}
                 disabled={isPlanning || isApplyingPlan || planSelected.size === 0}
               >
-                {isApplyingPlan ? "Adding..." : `Add ${planSelected.size} to registry`}
+                {isApplyingPlan ? "Adding…" : `Add ${planSelected.size} to registry`}
               </Button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Export to Engine Modal */}
       {isExportModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in">
-          <div className="relative w-full max-w-lg bg-charcoal-light border border-gold/40 rounded-lg shadow-2xl p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-bronze/20 pb-3">
-              <div className="flex items-center gap-2 text-gold">
-                <Share2 className="w-5 h-5" />
-                <h3 className="font-display font-bold text-base text-marble">
-                  Export Asset: {activePreviewAsset?.name}
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setIsExportModalOpen(false);
+              setExportResult(null);
+            }
+          }}
+        >
+          <div className="panel relative w-full max-w-lg space-y-5 p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <div className="flex items-center gap-2">
+                <Share2 className="h-4 w-4 text-gold" />
+                <h3 className="text-base font-semibold text-marble">
+                  Export asset: {activePreviewAsset?.name}
                 </h3>
               </div>
               <button
+                type="button"
                 onClick={() => {
                   setIsExportModalOpen(false);
                   setExportResult(null);
                 }}
-                className="text-marble-dim hover:text-marble"
+                className="rounded p-1 text-marble-dim hover:bg-white/[0.06] hover:text-marble"
               >
-                <X className="w-5 h-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
             <div className="space-y-4 text-xs">
               <div className="space-y-1.5">
-                <label className="font-semibold uppercase tracking-wider text-marble-dim">Target Game Engine</label>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['Godot', 'Unity', 'Unreal'] as GameEngine[]).map((eng) => (
+                <label className="font-medium text-marble-dim">Target game engine</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['Godot', 'Unity', 'Unreal', 'Custom'] as GameEngine[]).map((eng) => (
                     <button
                       key={eng}
                       type="button"
-                      onClick={() => setExportEngine(eng)}
-                      className={`py-2 px-3 rounded border text-center transition-colors font-medium ${
+                      onClick={() => setEngineFormat(eng)}
+                      className={cn(
+                        "rounded-md border px-3 py-2 text-center font-medium transition-colors",
                         exportEngine === eng
-                          ? 'border-gold bg-gold/15 text-gold font-bold'
-                          : 'border-bronze/30 bg-charcoal text-marble-dim hover:text-marble'
-                      }`}
+                          ? "border-gold/60 bg-gold/10 text-gold-light"
+                          : "border-white/10 bg-obsidian text-marble-dim hover:text-marble"
+                      )}
                     >
                       {eng}
                     </button>
@@ -1366,10 +1550,25 @@ export function Assets() {
               </div>
 
               <div className="space-y-1.5">
-                <label className="font-semibold uppercase tracking-wider text-marble-dim">Asset Format</label>
-                <div className="flex gap-3">
-                  {['glb', 'gltf'].map((fmt) => (
-                    <label key={fmt} className="flex items-center gap-2 cursor-pointer text-marble">
+                <label className="flex items-center gap-2 text-marble">
+                  <input type="checkbox" className="accent-gold" checked={exportLods}
+                    disabled={!hasCurrentLods || isExporting}
+                    onChange={(event) => {
+                      setExportLods(event.target.checked);
+                      if (event.target.checked && exportFormat !== "glb" && exportFormat !== "fbx") {
+                        setEngineFormat(exportEngine);
+                      }
+                    }} />
+                  Include current version's LODs
+                </label>
+                {!hasCurrentLods && <p className="text-[11px] text-stone">Generate this version's LODs in Doctor first.</p>}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-medium text-marble-dim">Asset format</label>
+                <div className="flex gap-4">
+                  {(exportLods ? ['glb', 'fbx'] : ['glb', 'gltf', 'fbx', 'obj']).map((fmt) => (
+                    <label key={fmt} className="flex cursor-pointer items-center gap-2 text-marble">
                       <input
                         type="radio"
                         name="exportFormat"
@@ -1377,41 +1576,46 @@ export function Assets() {
                         onChange={() => setExportFormat(fmt)}
                         className="accent-gold"
                       />
-                      <span className="uppercase font-mono">{fmt}</span>
+                      <span className="font-mono uppercase">{fmt}</span>
                     </label>
                   ))}
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <label className="font-semibold uppercase tracking-wider text-marble-dim">Destination Directory</label>
+                <label className="font-medium text-marble-dim">Destination directory</label>
                 <input
                   type="text"
-                  placeholder="Default project export folder..."
+                  placeholder="Default project export folder…"
                   value={exportDestDir}
                   onChange={(e) => setExportDestDir(e.target.value)}
-                  className="w-full px-3 py-2 bg-charcoal border border-bronze/30 rounded text-xs text-marble font-mono"
+                  className="field font-mono text-xs"
                 />
               </div>
 
               {exportResult && (
-                <div className="p-3 rounded bg-obsidian border border-laurel/40 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-laurel font-bold">
-                    <CheckCircle2 className="w-4 h-4" />
-                    Asset exported successfully for {exportResult.engine}!
+                <div className="space-y-1.5 rounded-md border border-laurel/30 bg-laurel/10 p-3">
+                  <div className="flex items-center gap-1.5 font-medium text-laurel" role="status">
+                    <CheckCircle2 className="h-4 w-4" />
+                    {exportResult.exported_lods?.length
+                      ? `Exported ${exportResult.exported_lods.length} levels for ${exportResult.engine}`
+                      : `Exported for ${exportResult.engine}`}
                   </div>
-                  <div className="text-[11px] text-marble-dim space-y-0.5">
-                    <div>Destination: <span className="text-marble font-mono">{exportResult.destination_dir || 'Default'}</span></div>
-                    <div>Files: <span className="text-stone font-mono">{exportResult.exported_files?.join(', ') || 'None'}</span></div>
+                  <div className="space-y-0.5 text-[11px] text-marble-dim">
+                    <div>Destination: <span className="font-mono text-marble">{exportResult.destination_dir || 'Default'}</span></div>
+                    <div>Files: <span className="font-mono text-marble-dim">{exportResult.exported_files?.join(', ') || 'None'}</span></div>
+                    {Boolean(exportResult.exported_textures?.length) && (
+                      <div>PBR texture files: <span className="font-mono text-marble-dim">{exportResult.exported_textures?.length}</span></div>
+                    )}
                     {exportResult.metadata_created && exportResult.metadata_created.length > 0 && (
-                      <div>Metadata generated: <span className="text-gold font-mono">{exportResult.metadata_created.join(', ')}</span></div>
+                      <div>Metadata: <span className="font-mono text-gold-light">{exportResult.metadata_created.join(', ')}</span></div>
                     )}
                   </div>
                 </div>
               )}
             </div>
 
-            <div className="flex justify-end gap-3 pt-2 border-t border-bronze/20">
+            <div className="flex justify-end gap-2.5 border-t border-white/[0.08] pt-3">
               <Button
                 variant="secondary"
                 size="sm"
@@ -1424,13 +1628,12 @@ export function Assets() {
               </Button>
               <Button
                 variant="primary"
-                size="md"
-                disabled={isExporting}
+                size="sm"
+                disabled={isExporting || doctorBusy || (exportLods && !hasCurrentLods)}
                 onClick={handleExportAsset}
-                className="gap-2"
               >
-                <Download className="w-4 h-4" />
-                {isExporting ? 'Exporting...' : 'Export Asset'}
+                <Download className="h-3.5 w-3.5" />
+                {isExporting ? 'Exporting…' : exportLods ? 'Export LOD bundle' : 'Export asset'}
               </Button>
             </div>
           </div>

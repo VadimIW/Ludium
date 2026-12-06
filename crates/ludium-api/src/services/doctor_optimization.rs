@@ -1,0 +1,227 @@
+use super::{
+    BLENDER_REQUIRED_HINT, ModelSource, analyze_model, find_blender_binary_with_state,
+    processing_output, require_model_file, run_blender_script,
+};
+use crate::{AppState, services::asset_service};
+use ludium_core::{
+    domain::{asset_version::AssetVersion, health::AssetHealthReport},
+    error::{LudiumError, Result},
+    storage::repository::{
+        AssetRepository, AssetSpecRepository, AssetVersionRepository, ProvenanceRepository,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{ffi::OsStr, path::PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum MeshOptimization {
+    Retopology {
+        target_triangles: Option<u32>,
+    },
+    Bake {
+        source_version_id: Option<Uuid>,
+        resolution: Option<u32>,
+    },
+    ResizeTextures {
+        max_size: Option<u32>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeshOptimizationResult {
+    pub operation: &'static str,
+    pub version_id: Uuid,
+    pub file_path: PathBuf,
+    pub changed: bool,
+    pub health: AssetHealthReport,
+    pub details: Value,
+}
+
+async fn load_version(state: &AppState, asset_id: Uuid, version_id: Uuid) -> Result<AssetVersion> {
+    AssetVersionRepository::get(state.storage.as_ref(), version_id)
+        .await?
+        .filter(|v| v.asset_id == asset_id)
+        .ok_or_else(|| {
+            LudiumError::NotFound(format!("Asset {asset_id} has no version {version_id}"))
+        })
+}
+
+async fn default_bake_source(state: &AppState, target: &AssetVersion) -> Result<Uuid> {
+    ProvenanceRepository::get_for_version(state.storage.as_ref(), target.id)
+        .await?
+        .and_then(|prov| {
+            let steps = prov
+                .generation_parameters
+                .get("processing_steps")?
+                .as_array()?;
+            // After a bake or resize, keep projecting from the same high-poly version.
+            for entry in steps.iter().rev() {
+                let Some(step) = entry.get("step").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = if step == "doctor.bake" {
+                    entry.pointer("/details/source_version_id")
+                } else if step == "doctor.retopology" || step.starts_with("doctor.decimate:") {
+                    entry.get("parent_version_id")
+                } else {
+                    continue;
+                };
+                if let Some(id) = id
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    return Some(id);
+                }
+            }
+            None
+        })
+        .ok_or_else(|| {
+            LudiumError::ValidationError(
+                "Choose a high-poly source version, or run retopology or decimation first".into(),
+            )
+        })
+}
+
+/// Read a registered source version, process a fresh GLB, inspect it, and register it only
+/// after both worker steps have succeeded. Source files are never written by the worker.
+pub async fn optimize_mesh(
+    state: &AppState,
+    asset_id: Uuid,
+    operation: MeshOptimization,
+) -> Result<MeshOptimizationResult> {
+    let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+    let version_id = asset.current_version_id.ok_or_else(|| {
+        LudiumError::InvalidState("Import or generate a model before optimizing it".into())
+    })?;
+    let parent = load_version(state, asset_id, version_id).await?;
+    let source = ModelSource {
+        path: PathBuf::from(&parent.file_path),
+        version: Some(parent.clone()),
+    };
+    require_model_file(asset_id, &source.path)?;
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
+
+    let (name, size, bake_source) = match operation {
+        MeshOptimization::Retopology { target_triangles } => {
+            let size = target_triangles
+                .or_else(|| spec.as_ref().and_then(|s| s.geometry.max_triangles))
+                .unwrap_or(4_000);
+            if !(32..=200_000).contains(&size) {
+                return Err(LudiumError::ValidationError(
+                    "Target triangles must be between 32 and 200000".into(),
+                ));
+            }
+            ("retopology", size, None)
+        }
+        MeshOptimization::Bake {
+            source_version_id,
+            resolution,
+        } => {
+            let size = resolution
+                .or_else(|| spec.as_ref().map(|s| s.textures.resolution))
+                .unwrap_or(1_024);
+            if !(64..=4_096).contains(&size) || !size.is_power_of_two() {
+                return Err(LudiumError::ValidationError(
+                    "Bake resolution must be a power of two from 64 to 4096".into(),
+                ));
+            }
+            let source_id = match source_version_id {
+                Some(id) => id,
+                None => default_bake_source(state, &parent).await?,
+            };
+            if source_id == parent.id {
+                return Err(LudiumError::ValidationError(
+                    "Choose a high-poly version different from the current target version".into(),
+                ));
+            }
+            let high = load_version(state, asset_id, source_id).await?;
+            require_model_file(asset_id, high.file_path.as_ref())?;
+            ("bake", size, Some(high))
+        }
+        MeshOptimization::ResizeTextures { max_size } => {
+            let size = max_size
+                .or_else(|| spec.as_ref().map(|s| s.textures.resolution))
+                .unwrap_or(512);
+            if !(4..=8_192).contains(&size) {
+                return Err(LudiumError::ValidationError(
+                    "Maximum texture size must be between 4 and 8192".into(),
+                ));
+            }
+            ("resize_textures", size, None)
+        }
+    };
+
+    let blender = find_blender_binary_with_state(state).await.ok_or_else(|| {
+        LudiumError::ValidationError(format!(
+            "Mesh optimization requires Blender. {BLENDER_REQUIRED_HINT}"
+        ))
+    })?;
+    let output = processing_output(state, asset_id, &source, name, "glb").await?;
+    let size_arg = size.to_string();
+    let mut args: Vec<&OsStr> = vec![
+        name.as_ref(),
+        "--input".as_ref(),
+        source.path.as_os_str(),
+        "--output".as_ref(),
+        output.as_os_str(),
+        "--size".as_ref(),
+        size_arg.as_ref(),
+    ];
+    if let Some(high) = &bake_source {
+        args.extend([OsStr::new("--source"), OsStr::new(&high.file_path)]);
+    }
+
+    let result: Result<MeshOptimizationResult> = async {
+        let mut details = run_blender_script(&blender, "optimize.py", "OPTIMIZE", &args).await?;
+        if let Some(high) = &bake_source {
+            details["source_version_id"] = Value::String(high.id.to_string());
+        }
+        let changed = details
+            .get("changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !changed {
+            let report = super::inspect_asset(state, asset_id, Some(source.path.clone())).await?;
+            return Ok(MeshOptimizationResult {
+                operation: name,
+                version_id: parent.id,
+                file_path: source.path.clone(),
+                changed,
+                health: report,
+                details,
+            });
+        }
+        require_model_file(asset_id, &output)?;
+        let mut report = analyze_model(state, asset_id, &output).await?;
+        let version = asset_service::record_optimization(
+            state,
+            &parent,
+            &output,
+            format!("doctor.{name}"),
+            details.clone(),
+            &mut report,
+        )
+        .await?;
+        Ok(MeshOptimizationResult {
+            operation: name,
+            version_id: version.id,
+            file_path: output.clone(),
+            changed,
+            health: report,
+            details,
+        })
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&output).await;
+        if name == "retopology" {
+            let _ = tokio::fs::remove_file(output.with_extension("blend")).await;
+        }
+    }
+    result
+}

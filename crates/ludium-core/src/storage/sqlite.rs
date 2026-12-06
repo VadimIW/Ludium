@@ -2,34 +2,33 @@ use crate::domain::{
     art_style::ArtStyleGuide,
     asset::{Asset, AssetCategory, AssetSource, AssetStatus, AssetType},
     asset_spec::{
-        AssetSpec, AssetSpecRevision, DimensionsSpec, GenerationMode, GeometrySpec,
-        GeometryTarget, TextureSpec, VisualSpec,
+        AssetSpec, AssetSpecRevision, DimensionsSpec, GenerationMode, GeometrySpec, GeometryTarget,
+        TextureSpec, VisualSpec,
     },
     asset_version::{AssetLod, AssetVersion, Provenance, VersionSource},
     conversation::{ConversationMessage, MessageRole},
-    gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus},
+    gdd::{DesignGap, GameDesignDocument, GapSeverity, GddSection, SectionStatus, UpdateGddBrief},
     health::{AssetHealthReport, HealthCheck, HealthStatus},
     job::{Job, JobStatus, JobType},
     project::{CreateProjectRequest, GameEngine, Project, ProjectStage, UpdateProjectRequest},
     project_memory::{Decision, ToolExecution},
-    reference::{AssetReference, ReferenceSource, ReferenceStatus},
+    reference::{AssetReference, ReferenceSource, ReferenceStatus, ReferenceView},
 };
 use crate::error::{LudiumError, Result};
 use crate::storage::repository::{
     ArtStyleRepository, AssetRepository, AssetSpecRepository, AssetVersionRepository,
-    ConversationRepository,
-    DesignGapRepository, GddRepository, HealthReportRepository, JobRepository, LodRepository,
-    ProjectMemoryRepository, ProjectRepository, ProvenanceRepository, ReferenceRepository,
-    SettingsRepository,
+    ConversationRepository, DesignGapRepository, GddRepository, HealthReportRepository,
+    JobRepository, LodRepository, ProjectMemoryRepository, ProjectRepository, ProvenanceRepository,
+    ReferenceRepository, SettingsRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{
-    Row, SqlitePool,
+    Row, SqliteConnection, SqlitePool,
     migrate::{Migrate, Migrator},
     sqlite::SqlitePoolOptions,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -41,6 +40,48 @@ pub struct SqliteStorage {
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const ASSET_REFERENCES_VERSION: i64 = 9;
+const INITIAL_SCHEMA_WITHOUT_GAP_DETAILS: &str = "EDC8262530BA61ACF99D8DA40E4EC3A4C1C67C74652B56E7B5F97C1A7BF3515D10332032E2458864A02564B7D6A26BD0";
+
+async fn upgrade_early_desktop_schema(connection: &mut SqliteConnection) -> Result<()> {
+    let checksum: Option<String> = sqlx::query_scalar(
+        "SELECT hex(checksum) FROM _sqlx_migrations WHERE version = 1 AND success",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    if checksum.as_deref() != Some(INITIAL_SCHEMA_WITHOUT_GAP_DETAILS) {
+        return Ok(());
+    }
+
+    // The early desktop database predates these optional design-gap fields in migration 1.
+    let gap_columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('design_gaps')")
+            .fetch_all(&mut *connection)
+            .await?;
+    for (column, alter) in [
+        (
+            "category",
+            "ALTER TABLE design_gaps ADD COLUMN category TEXT",
+        ),
+        (
+            "suggested_fix",
+            "ALTER TABLE design_gaps ADD COLUMN suggested_fix TEXT",
+        ),
+    ] {
+        if !gap_columns.iter().any(|name| name == column) {
+            sqlx::query(alter).execute(&mut *connection).await?;
+        }
+    }
+
+    let initial = MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 1)
+        .expect("initial migration");
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
+        .bind(initial.checksum.as_ref())
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
 
 async fn migrate_storage(pool: &SqlitePool) -> Result<()> {
     // The desktop app and MCP server may open the same database at startup.
@@ -49,6 +90,7 @@ async fn migrate_storage(pool: &SqlitePool) -> Result<()> {
         .ensure_migrations_table()
         .await
         .map_err(|error| LudiumError::Database(error.to_string()))?;
+    upgrade_early_desktop_schema(&mut transaction).await?;
 
     // Both branches used version 4. The reference-images migration moved to version 9
     // with identical SQL, so its original checksum identifies databases from that branch.
@@ -56,11 +98,13 @@ async fn migrate_storage(pool: &SqlitePool) -> Result<()> {
         .iter()
         .find(|migration| migration.version == ASSET_REFERENCES_VERSION)
         .expect("asset references migration");
-    sqlx::query("UPDATE _sqlx_migrations SET version = ? WHERE version = 4 AND success AND checksum = ?")
-        .bind(ASSET_REFERENCES_VERSION)
-        .bind(asset_references.checksum.as_ref())
-        .execute(&mut *transaction)
-        .await?;
+    sqlx::query(
+        "UPDATE _sqlx_migrations SET version = ? WHERE version = 4 AND success AND checksum = ?",
+    )
+    .bind(ASSET_REFERENCES_VERSION)
+    .bind(asset_references.checksum.as_ref())
+    .execute(&mut *transaction)
+    .await?;
 
     MIGRATOR
         .run(&mut *transaction)
@@ -109,11 +153,73 @@ impl SqliteStorage {
 
         migrate_storage(&pool).await?;
 
-        // Backward compatibility migrations for existing disk databases
-        let _ = sqlx::query("ALTER TABLE design_gaps ADD COLUMN category TEXT").execute(&pool).await;
-        let _ = sqlx::query("ALTER TABLE design_gaps ADD COLUMN suggested_fix TEXT").execute(&pool).await;
-
         Ok(Self { pool })
+    }
+
+    /// Commits a new version, its provenance and health together. Processing can require
+    /// the selected source to still be current after a long-running worker finishes.
+    pub async fn append_asset_version(
+        &self,
+        mut version: AssetVersion,
+        provenance: Option<Provenance>,
+        health: Option<&mut AssetHealthReport>,
+        expected_current: Option<Uuid>,
+    ) -> Result<AssetVersion> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let asset_id = version.asset_id.to_string();
+        let current = expected_current.map(|id| id.to_string());
+        let updated = sqlx::query(
+            "UPDATE assets SET current_version_id = ?, updated_at = ?
+             WHERE id = ? AND (? IS NULL OR current_version_id = ?)",
+        )
+        .bind(version.id.to_string())
+        .bind(version.created_at)
+        .bind(&asset_id)
+        .bind(&current)
+        .bind(&current)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(LudiumError::InvalidState(
+                "The asset or its current version changed while preparing the new version".into(),
+            ));
+        }
+
+        let next: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version_number), 0) + 1 FROM asset_versions WHERE asset_id = ?",
+        )
+        .bind(asset_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        version.version_number = u32::try_from(next)
+            .map_err(|_| LudiumError::Database("Asset version number is out of range".into()))?;
+        save_asset_version(&mut tx, &version).await?;
+        if let Some(mut provenance) = provenance {
+            provenance.id = Uuid::new_v4();
+            provenance.version_id = version.id;
+            provenance.created_at = version.created_at;
+            save_provenance(&mut tx, &provenance).await?;
+        }
+        if let Some(report) = health {
+            report.version_id = version.id;
+            save_health_report(&mut tx, report).await?;
+        }
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    /// An export of a previously selected version must not mark a newer version as exported.
+    pub async fn mark_version_exported(&self, asset_id: Uuid, version_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE assets SET status = ?, updated_at = ? WHERE id = ? AND current_version_id = ?",
+        )
+        .bind(AssetStatus::Exported.to_string())
+        .bind(Utc::now())
+        .bind(asset_id.to_string())
+        .bind(version_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 
@@ -284,6 +390,83 @@ fn parse_project(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
 
 #[async_trait]
 impl GddRepository for SqliteStorage {
+    async fn patch_brief(&self, project_id: Uuid, update: UpdateGddBrief) -> Result<()> {
+        let changed = sqlx::query(
+            "UPDATE gdds SET title = COALESCE(?, title),
+                tagline = CASE WHEN ? THEN ? ELSE tagline END,
+                description = CASE WHEN ? THEN ? ELSE description END,
+                genre = CASE WHEN ? THEN ? ELSE genre END,
+                style = CASE WHEN ? THEN ? ELSE style END
+             WHERE id = (SELECT id FROM gdds WHERE project_id = ? LIMIT 1)",
+        )
+        .bind(update.title)
+        .bind(update.tagline.is_some())
+        .bind(update.tagline.flatten())
+        .bind(update.description.is_some())
+        .bind(update.description.flatten())
+        .bind(update.genre.is_some())
+        .bind(update.genre.flatten())
+        .bind(update.style.is_some())
+        .bind(update.style.flatten())
+        .bind(project_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(LudiumError::NotFound(format!(
+                "GDD for project {project_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn append_section(&self, section: &GddSection) -> Result<i32> {
+        let gdd_id = section.gdd_id.to_string();
+        let order = sqlx::query_scalar(
+            "INSERT INTO gdd_sections (id, gdd_id, parent_id, title, content, status, `order`)
+             VALUES (?, ?, ?, ?, ?, ?,
+                (SELECT COALESCE(MAX(`order`), 0) + 1 FROM gdd_sections WHERE gdd_id = ?))
+             RETURNING `order`",
+        )
+        .bind(section.id.to_string())
+        .bind(&gdd_id)
+        .bind(section.parent_id.map(|id| id.to_string()))
+        .bind(&section.title)
+        .bind(&section.content)
+        .bind(section.status.to_string())
+        .bind(&gdd_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(order)
+    }
+
+    async fn patch_section(
+        &self,
+        project_id: Uuid,
+        section_id: Uuid,
+        title: Option<String>,
+        content: Option<String>,
+        status: Option<SectionStatus>,
+    ) -> Result<()> {
+        let changed = sqlx::query(
+            "UPDATE gdd_sections SET title = COALESCE(?, title), content = COALESCE(?, content),
+                status = COALESCE(?, status)
+             WHERE id = ? AND gdd_id = (SELECT id FROM gdds WHERE project_id = ? LIMIT 1)",
+        )
+        .bind(title)
+        .bind(content)
+        .bind(status.map(|value| value.to_string()))
+        .bind(section_id.to_string())
+        .bind(project_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(LudiumError::NotFound(format!(
+                "Section {section_id} not found in project {project_id}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn get_for_project(&self, project_id: Uuid) -> Result<Option<GameDesignDocument>> {
         // Find GDD for project, then get sections
         let row = sqlx::query("SELECT * FROM gdds WHERE project_id = ?")
@@ -638,7 +821,7 @@ impl AssetSpecRepository for SqliteStorage {
         let to_json =
             |v: serde_json::Result<String>| v.map_err(|e| LudiumError::Parse(e.to_string()));
         let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
 
         let previous = sqlx::query("SELECT * FROM asset_specs WHERE asset_id = ?")
             .bind(spec.asset_id.to_string())
@@ -702,6 +885,15 @@ impl AssetSpecRepository for SqliteStorage {
 
         let version = (latest + 1) as u32;
         insert_spec_revision(&mut tx, spec, version).await?;
+        sqlx::query(
+            "UPDATE assets SET status = 'SpecReady', updated_at = ?
+             WHERE id = ? AND status IN ('Planned', 'NeedsSpec')",
+        )
+        .bind(Utc::now())
+        .bind(spec.asset_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(version)
     }
@@ -718,7 +910,11 @@ impl AssetSpecRepository for SqliteStorage {
             return Ok(latest as u32);
         }
         // A spec from before revisions existed counts as revision 1
-        Ok(u32::from(AssetSpecRepository::get_for_asset(self, asset_id).await?.is_some()))
+        Ok(u32::from(
+            AssetSpecRepository::get_for_asset(self, asset_id)
+                .await?
+                .is_some(),
+        ))
     }
 
     async fn list_spec_revisions(&self, asset_id: Uuid) -> Result<Vec<AssetSpecRevision>> {
@@ -811,36 +1007,8 @@ fn parse_health_report(row: &sqlx::sqlite::SqliteRow) -> Result<AssetHealthRepor
 #[async_trait]
 impl HealthReportRepository for SqliteStorage {
     async fn save_health_report(&self, r: &AssetHealthReport) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO health_reports (id, asset_id, version_id, overall_score,
-                geometry_status, geometry_details, normals_status, normals_details,
-                uv_status, uv_details, materials_status, materials_details,
-                transform_status, transform_details, polycount_status, polycount_details,
-                metrics, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(r.id.to_string())
-        .bind(r.asset_id.to_string())
-        .bind(r.version_id.to_string())
-        .bind(r.overall_score as i64)
-        .bind(r.geometry.status.to_string())
-        .bind(&r.geometry.details)
-        .bind(r.normals.status.to_string())
-        .bind(&r.normals.details)
-        .bind(r.uv.status.to_string())
-        .bind(&r.uv.details)
-        .bind(r.materials.status.to_string())
-        .bind(&r.materials.details)
-        .bind(r.transform.status.to_string())
-        .bind(&r.transform.details)
-        .bind(r.polycount.status.to_string())
-        .bind(&r.polycount.details)
-        .bind((!r.metrics.is_null()).then(|| r.metrics.to_string()))
-        .bind(r.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| LudiumError::Database(e.to_string()))?;
-        Ok(())
+        let mut connection = self.pool.acquire().await?;
+        save_health_report(&mut connection, r).await
     }
 
     async fn latest_health_report(&self, version_id: Uuid) -> Result<Option<AssetHealthReport>> {
@@ -890,7 +1058,10 @@ fn parse_asset_spec(row: &sqlx::sqlite::SqliteRow) -> Result<AssetSpec> {
         description: row.try_get("description").map_err(db)?,
         visual: VisualSpec {
             style: row.try_get("visual_style").map_err(db)?,
-            references: json("visual_references", row.try_get("visual_references").map_err(db)?)?,
+            references: json(
+                "visual_references",
+                row.try_get("visual_references").map_err(db)?,
+            )?,
         },
         geometry: GeometrySpec {
             target: GeometryTarget::from_str(&target)
@@ -1074,10 +1245,12 @@ fn parse_asset_version(row: &sqlx::sqlite::SqliteRow) -> Result<AssetVersion> {
     let source_str: String = row.try_get("source").unwrap_or_else(|_| "Generated".into());
     let file_path: String = row.try_get("file_path").unwrap_or_default();
     let file_format: String = row.try_get("file_format").unwrap_or_else(|_| "glb".into());
-    let created_at: chrono::DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    let created_at: chrono::DateTime<Utc> =
+        row.try_get("created_at").unwrap_or_else(|_| Utc::now());
 
     Ok(AssetVersion {
-        id: Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
+        id: Uuid::parse_str(&id_str)
+            .map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
         asset_id: Uuid::parse_str(&asset_id_str)
             .map_err(|_| LudiumError::Parse("Invalid asset UUID".into()))?,
         version_number: ver_num as u32,
@@ -1101,14 +1274,17 @@ fn parse_provenance(row: &sqlx::sqlite::SqliteRow) -> Result<Provenance> {
     let seed: Option<i64> = row.try_get("seed").unwrap_or(None);
     let prompt: String = row.try_get("prompt").unwrap_or_default();
     let spec_ver: i64 = row.try_get("asset_spec_version").unwrap_or(1);
-    let ref_imgs_str: String = row.try_get("reference_images").unwrap_or_else(|_| "[]".into());
+    let ref_imgs_str: String = row
+        .try_get("reference_images")
+        .unwrap_or_else(|_| "[]".into());
     let gen_params_str: String = row
         .try_get("generation_parameters")
         .unwrap_or_else(|_| "{}".into());
     let proc_pipe_str: String = row
         .try_get("processing_pipeline")
         .unwrap_or_else(|_| "[]".into());
-    let created_at: chrono::DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    let created_at: chrono::DateTime<Utc> =
+        row.try_get("created_at").unwrap_or_else(|_| Utc::now());
 
     Ok(Provenance {
         id: Uuid::parse_str(&id_str)
@@ -1140,8 +1316,12 @@ fn parse_design_gap(row: &sqlx::sqlite::SqliteRow) -> Result<DesignGap> {
     let description: String = row.try_get("description").unwrap_or_default();
     let sev_str: String = row.try_get("severity").unwrap_or_else(|_| "Medium".into());
 
-    let category_str: Option<String> = row.try_get::<Option<String>, _>("category").unwrap_or_default();
-    let fix_str: Option<String> = row.try_get::<Option<String>, _>("suggested_fix").unwrap_or_default();
+    let category_str: Option<String> = row
+        .try_get::<Option<String>, _>("category")
+        .unwrap_or_default();
+    let fix_str: Option<String> = row
+        .try_get::<Option<String>, _>("suggested_fix")
+        .unwrap_or_default();
 
     Ok(DesignGap {
         id: Uuid::parse_str(&id_str).map_err(|_| LudiumError::Parse("Invalid gap UUID".into()))?,
@@ -1204,27 +1384,8 @@ impl AssetVersionRepository for SqliteStorage {
     }
 
     async fn create_version(&self, version: &AssetVersion) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO asset_versions (id, asset_id, version_number, source, file_path, file_format, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                version_number = excluded.version_number,
-                source = excluded.source,
-                file_path = excluded.file_path,
-                file_format = excluded.file_format",
-        )
-        .bind(version.id.to_string())
-        .bind(version.asset_id.to_string())
-        .bind(version.version_number as i64)
-        .bind(version.source.to_string())
-        .bind(&version.file_path)
-        .bind(&version.file_format)
-        .bind(version.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| LudiumError::Database(e.to_string()))?;
-
-        Ok(())
+        let mut connection = self.pool.acquire().await?;
+        save_asset_version(&mut connection, version).await
     }
 }
 
@@ -1274,7 +1435,8 @@ impl LodRepository for SqliteStorage {
                 let faces: i64 = row.try_get("face_count").map_err(db)?;
                 let verts: i64 = row.try_get("vertex_count").map_err(db)?;
                 Ok(AssetLod {
-                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid LOD UUID".into()))?,
+                    id: Uuid::parse_str(&id)
+                        .map_err(|_| LudiumError::Parse("Invalid LOD UUID".into()))?,
                     version_id: Uuid::parse_str(&version)
                         .map_err(|_| LudiumError::Parse("Invalid version UUID".into()))?,
                     level: level as u32,
@@ -1320,45 +1482,108 @@ impl ProvenanceRepository for SqliteStorage {
     }
 
     async fn save(&self, prov: &Provenance) -> Result<()> {
-        let ref_imgs_json =
-            serde_json::to_string(&prov.reference_images).unwrap_or_else(|_| "[]".into());
-        let gen_params_json =
-            serde_json::to_string(&prov.generation_parameters).unwrap_or_else(|_| "{}".into());
-        let proc_pipe_json =
-            serde_json::to_string(&prov.processing_pipeline).unwrap_or_else(|_| "[]".into());
-
-        sqlx::query(
-            "INSERT INTO provenance (id, version_id, generator, model, model_version, seed, prompt, asset_spec_version, reference_images, generation_parameters, processing_pipeline, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                generator = excluded.generator,
-                model = excluded.model,
-                model_version = excluded.model_version,
-                seed = excluded.seed,
-                prompt = excluded.prompt,
-                asset_spec_version = excluded.asset_spec_version,
-                reference_images = excluded.reference_images,
-                generation_parameters = excluded.generation_parameters,
-                processing_pipeline = excluded.processing_pipeline",
-        )
-        .bind(prov.id.to_string())
-        .bind(prov.version_id.to_string())
-        .bind(&prov.generator)
-        .bind(&prov.model)
-        .bind(&prov.model_version)
-        .bind(prov.seed)
-        .bind(&prov.prompt)
-        .bind(prov.asset_spec_version as i64)
-        .bind(ref_imgs_json)
-        .bind(gen_params_json)
-        .bind(proc_pipe_json)
-        .bind(prov.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| LudiumError::Database(e.to_string()))?;
-
-        Ok(())
+        let mut connection = self.pool.acquire().await?;
+        save_provenance(&mut connection, prov).await
     }
+}
+
+async fn save_asset_version(
+    connection: &mut SqliteConnection,
+    version: &AssetVersion,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO asset_versions (id, asset_id, version_number, source, file_path, file_format, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            version_number = excluded.version_number,
+            source = excluded.source,
+            file_path = excluded.file_path,
+            file_format = excluded.file_format",
+    )
+    .bind(version.id.to_string())
+    .bind(version.asset_id.to_string())
+    .bind(version.version_number as i64)
+    .bind(version.source.to_string())
+    .bind(&version.file_path)
+    .bind(&version.file_format)
+    .bind(version.created_at)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn save_provenance(connection: &mut SqliteConnection, prov: &Provenance) -> Result<()> {
+    let ref_imgs_json =
+        serde_json::to_string(&prov.reference_images).unwrap_or_else(|_| "[]".into());
+    let gen_params_json =
+        serde_json::to_string(&prov.generation_parameters).unwrap_or_else(|_| "{}".into());
+    let proc_pipe_json =
+        serde_json::to_string(&prov.processing_pipeline).unwrap_or_else(|_| "[]".into());
+
+    sqlx::query(
+        "INSERT INTO provenance (id, version_id, generator, model, model_version, seed, prompt, asset_spec_version, reference_images, generation_parameters, processing_pipeline, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            generator = excluded.generator,
+            model = excluded.model,
+            model_version = excluded.model_version,
+            seed = excluded.seed,
+            prompt = excluded.prompt,
+            asset_spec_version = excluded.asset_spec_version,
+            reference_images = excluded.reference_images,
+            generation_parameters = excluded.generation_parameters,
+            processing_pipeline = excluded.processing_pipeline",
+    )
+    .bind(prov.id.to_string())
+    .bind(prov.version_id.to_string())
+    .bind(&prov.generator)
+    .bind(&prov.model)
+    .bind(&prov.model_version)
+    .bind(prov.seed)
+    .bind(&prov.prompt)
+    .bind(prov.asset_spec_version as i64)
+    .bind(ref_imgs_json)
+    .bind(gen_params_json)
+    .bind(proc_pipe_json)
+    .bind(prov.created_at)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn save_health_report(
+    connection: &mut SqliteConnection,
+    r: &AssetHealthReport,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO health_reports (id, asset_id, version_id, overall_score,
+            geometry_status, geometry_details, normals_status, normals_details,
+            uv_status, uv_details, materials_status, materials_details,
+            transform_status, transform_details, polycount_status, polycount_details,
+            metrics, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(r.id.to_string())
+    .bind(r.asset_id.to_string())
+    .bind(r.version_id.to_string())
+    .bind(r.overall_score as i64)
+    .bind(r.geometry.status.to_string())
+    .bind(&r.geometry.details)
+    .bind(r.normals.status.to_string())
+    .bind(&r.normals.details)
+    .bind(r.uv.status.to_string())
+    .bind(&r.uv.details)
+    .bind(r.materials.status.to_string())
+    .bind(&r.materials.details)
+    .bind(r.transform.status.to_string())
+    .bind(&r.transform.details)
+    .bind(r.polycount.status.to_string())
+    .bind(&r.polycount.details)
+    .bind((!r.metrics.is_null()).then(|| r.metrics.to_string()))
+    .bind(r.created_at)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -1414,6 +1639,7 @@ fn parse_reference(row: &sqlx::sqlite::SqliteRow) -> Result<AssetReference> {
     let source: String = row.try_get("source").map_err(db)?;
     let status: String = row.try_get("status").map_err(db)?;
     let job_id: Option<String> = row.try_get("job_id").map_err(db)?;
+    let view: Option<String> = row.try_get("view").map_err(db)?;
     Ok(AssetReference {
         id: uuid("reference", row.try_get("id").map_err(db)?)?,
         asset_id: uuid("asset", row.try_get("asset_id").map_err(db)?)?,
@@ -1429,8 +1655,84 @@ fn parse_reference(row: &sqlx::sqlite::SqliteRow) -> Result<AssetReference> {
         model: row.try_get("model").map_err(db)?,
         model_version: row.try_get("model_version").map_err(db)?,
         job_id: job_id.map(|j| uuid("job", j)).transpose()?,
+        view: view
+            .map(|view| {
+                ReferenceView::from_str(&view)
+                    .map_err(|_| LudiumError::Parse(format!("Invalid reference view: {view}")))
+            })
+            .transpose()?,
         created_at: row.try_get("created_at").map_err(db)?,
     })
+}
+
+fn validate_reference_set(
+    references: &[AssetReference],
+    asset_id: Uuid,
+    job_id: Uuid,
+    allow_approved: bool,
+) -> Result<()> {
+    if references.len() != ReferenceView::ORDER.len() {
+        return Err(LudiumError::ValidationError(format!(
+            "A reference set must contain all {} views",
+            ReferenceView::ORDER.len()
+        )));
+    }
+
+    let project_id = references[0].project_id;
+    let mut views = HashSet::with_capacity(ReferenceView::ORDER.len());
+    for reference in references {
+        if reference.asset_id != asset_id
+            || reference.project_id != project_id
+            || reference.job_id != Some(job_id)
+        {
+            return Err(LudiumError::ValidationError(
+                "Every view in a reference set must belong to the same asset, project and job"
+                    .into(),
+            ));
+        }
+        if reference.source != ReferenceSource::Generated {
+            return Err(LudiumError::ValidationError(
+                "Only generated references can be saved as a six-view set".into(),
+            ));
+        }
+        if reference.status != ReferenceStatus::Candidate
+            && !(allow_approved && reference.status == ReferenceStatus::Approved)
+        {
+            return Err(LudiumError::ValidationError(
+                "Reference-set views must be candidates or already approved".into(),
+            ));
+        }
+        let Some(view) = reference.view else {
+            return Err(LudiumError::ValidationError(
+                "Every reference in a six-view set must name its camera view".into(),
+            ));
+        };
+        if !views.insert(view) {
+            return Err(LudiumError::ValidationError(format!(
+                "A reference set contains the view '{view}' more than once"
+            )));
+        }
+    }
+
+    if !ReferenceView::ORDER.iter().all(|view| views.contains(view)) {
+        return Err(LudiumError::ValidationError(
+            "A reference set must contain front, back, left, right, top and bottom views".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn order_reference_views(references: &mut [AssetReference]) {
+    references.sort_by_key(|reference| {
+        reference
+            .view
+            .and_then(|view| {
+                ReferenceView::ORDER
+                    .iter()
+                    .position(|ordered| *ordered == view)
+            })
+            .unwrap_or(ReferenceView::ORDER.len())
+    });
 }
 
 #[async_trait]
@@ -1457,8 +1759,8 @@ impl ReferenceRepository for SqliteStorage {
 
     async fn save_reference(&self, r: &AssetReference) -> Result<()> {
         sqlx::query(
-            "INSERT INTO asset_references (id, asset_id, project_id, file_path, source, status, prompt, negative_prompt, seed, model, model_version, job_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO asset_references (id, asset_id, project_id, file_path, source, status, prompt, negative_prompt, seed, model, model_version, job_id, view, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 file_path = excluded.file_path,
                 source = excluded.source,
@@ -1468,7 +1770,8 @@ impl ReferenceRepository for SqliteStorage {
                 seed = excluded.seed,
                 model = excluded.model,
                 model_version = excluded.model_version,
-                job_id = excluded.job_id",
+                job_id = excluded.job_id,
+                view = excluded.view",
         )
         .bind(r.id.to_string())
         .bind(r.asset_id.to_string())
@@ -1482,11 +1785,135 @@ impl ReferenceRepository for SqliteStorage {
         .bind(&r.model)
         .bind(&r.model_version)
         .bind(r.job_id.map(|j| j.to_string()))
+        .bind(r.view.map(|view| view.to_string()))
         .bind(r.created_at)
         .execute(&self.pool)
         .await
         .map_err(|e| LudiumError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    async fn save_reference_set(&self, references: &[AssetReference]) -> Result<()> {
+        let first = references.first().ok_or_else(|| {
+            LudiumError::ValidationError("A six-view reference set cannot be empty".into())
+        })?;
+        let job_id = first.job_id.ok_or_else(|| {
+            LudiumError::ValidationError("A generated six-view set must have a job id".into())
+        })?;
+        validate_reference_set(references, first.asset_id, job_id, false)?;
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for reference in references {
+            sqlx::query(
+                "INSERT INTO asset_references
+                    (id, asset_id, project_id, file_path, source, status, prompt,
+                     negative_prompt, seed, model, model_version, job_id, view, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(reference.id.to_string())
+            .bind(reference.asset_id.to_string())
+            .bind(reference.project_id.to_string())
+            .bind(&reference.file_path)
+            .bind(reference.source.to_string())
+            .bind(reference.status.to_string())
+            .bind(&reference.prompt)
+            .bind(&reference.negative_prompt)
+            .bind(reference.seed)
+            .bind(&reference.model)
+            .bind(&reference.model_version)
+            .bind(reference.job_id.map(|id| id.to_string()))
+            .bind(reference.view.map(|view| view.to_string()))
+            .bind(reference.created_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| LudiumError::Database(error.to_string()))?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn replace_reference_view(
+        &self,
+        previous_path: &str,
+        replacement: &AssetReference,
+        generation_job_id: Uuid,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE asset_references
+             SET file_path = ?, prompt = ?, negative_prompt = ?, seed = ?, model = ?, model_version = ?,
+                 status = CASE WHEN status = 'Rejected' THEN 'Candidate' ELSE status END
+             WHERE id = ? AND view IS NOT NULL AND file_path = ?
+               AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND status = 'Processing')",
+        )
+        .bind(&replacement.file_path)
+        .bind(&replacement.prompt)
+        .bind(&replacement.negative_prompt)
+        .bind(replacement.seed)
+        .bind(&replacement.model)
+        .bind(&replacement.model_version)
+        .bind(replacement.id.to_string())
+        .bind(previous_path)
+        .bind(generation_job_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    async fn approve_reference_set(
+        &self,
+        asset_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<Vec<AssetReference>> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(
+            "SELECT * FROM asset_references WHERE job_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(job_id.to_string())
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| LudiumError::Database(error.to_string()))?;
+        let mut references = rows
+            .iter()
+            .map(parse_reference)
+            .collect::<Result<Vec<_>>>()?;
+
+        // Validate the entire incoming set before changing any existing approval.
+        validate_reference_set(&references, asset_id, job_id, true)?;
+        let ids = references
+            .iter()
+            .map(|reference| reference.id.to_string())
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "UPDATE asset_references
+             SET status = ?
+             WHERE asset_id = ? AND status = ? AND id NOT IN (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(ReferenceStatus::Candidate.to_string())
+        .bind(asset_id.to_string())
+        .bind(ReferenceStatus::Approved.to_string())
+        .bind(&ids[0])
+        .bind(&ids[1])
+        .bind(&ids[2])
+        .bind(&ids[3])
+        .bind(&ids[4])
+        .bind(&ids[5])
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| LudiumError::Database(error.to_string()))?;
+        sqlx::query("UPDATE asset_references SET status = ? WHERE asset_id = ? AND job_id = ?")
+            .bind(ReferenceStatus::Approved.to_string())
+            .bind(asset_id.to_string())
+            .bind(job_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| LudiumError::Database(error.to_string()))?;
+        transaction.commit().await?;
+
+        for reference in &mut references {
+            reference.status = ReferenceStatus::Approved;
+        }
+        order_reference_views(&mut references);
+        Ok(references)
     }
 
     async fn delete_reference(&self, id: Uuid) -> Result<()> {
@@ -1535,7 +1962,8 @@ impl ProjectMemoryRepository for SqliteStorage {
                 let id: String = row.try_get("id").map_err(db)?;
                 let alternatives: String = row.try_get("alternatives").map_err(db)?;
                 Ok(Decision {
-                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid decision UUID".into()))?,
+                    id: Uuid::parse_str(&id)
+                        .map_err(|_| LudiumError::Parse("Invalid decision UUID".into()))?,
                     project_id,
                     title: row.try_get("title").map_err(db)?,
                     rationale: row.try_get("rationale").map_err(db)?,
@@ -1575,7 +2003,11 @@ impl ProjectMemoryRepository for SqliteStorage {
         Ok(())
     }
 
-    async fn list_tool_executions(&self, project_id: Uuid, limit: u32) -> Result<Vec<ToolExecution>> {
+    async fn list_tool_executions(
+        &self,
+        project_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<ToolExecution>> {
         let db = |e: sqlx::Error| LudiumError::Database(e.to_string());
         let rows = sqlx::query(
             "SELECT * FROM tool_executions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -1592,7 +2024,8 @@ impl ProjectMemoryRepository for SqliteStorage {
                 let result: Option<String> = row.try_get("result").map_err(db)?;
                 let duration: i64 = row.try_get("duration_ms").map_err(db)?;
                 Ok(ToolExecution {
-                    id: Uuid::parse_str(&id).map_err(|_| LudiumError::Parse("Invalid execution UUID".into()))?,
+                    id: Uuid::parse_str(&id)
+                        .map_err(|_| LudiumError::Parse("Invalid execution UUID".into()))?,
                     project_id,
                     tool_name: row.try_get("tool_name").map_err(db)?,
                     arguments: serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null),
@@ -1686,6 +2119,58 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn upgrades_early_desktop_database_with_existing_design_gaps() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let initial = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 1)
+            .unwrap();
+        let legacy = sqlx::migrate::Migration::new(
+            initial.version,
+            initial.description.clone(),
+            initial.migration_type,
+            initial
+                .sql
+                .replace("    category TEXT,\n    suggested_fix TEXT,\n", "")
+                .into(),
+            initial.no_tx,
+        );
+        {
+            let mut connection = pool.acquire().await.unwrap();
+            connection.ensure_migrations_table().await.unwrap();
+            connection.apply(&legacy).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects (id, name, description, stage, engine, created_at, updated_at)
+             VALUES ('project', 'Project', '', 'Prototype', 'Godot', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+             INSERT INTO gdds (id, project_id) VALUES ('gdd', 'project');
+             INSERT INTO design_gaps (id, gdd_id, title, description, severity)
+             VALUES ('gap', 'gdd', 'Original title', 'Original notes', 'High');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_storage(&pool).await.unwrap();
+        migrate_storage(&pool).await.unwrap();
+
+        let gap: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT title, description, category, suggested_fix FROM design_gaps WHERE id = 'gap'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            gap,
+            ("Original title".into(), "Original notes".into(), None, None)
+        );
+    }
+
+    #[tokio::test]
     async fn upgrades_reference_branch_database_with_both_migrations() {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -1701,8 +2186,15 @@ mod tests {
                 .unwrap()
                 .clone();
             legacy_reference.version = 4;
-            for migration in MIGRATOR.iter().filter(|migration| migration.version < ASSET_REFERENCES_VERSION) {
-                let migration = if migration.version == 4 { &legacy_reference } else { migration };
+            for migration in MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < ASSET_REFERENCES_VERSION)
+            {
+                let migration = if migration.version == 4 {
+                    &legacy_reference
+                } else {
+                    migration
+                };
                 connection.apply(migration).await.unwrap();
             }
         }
@@ -1721,10 +2213,11 @@ mod tests {
         migrate_storage(&pool).await.unwrap();
         migrate_storage(&pool).await.unwrap();
 
-        let path: String = sqlx::query_scalar("SELECT file_path FROM asset_references WHERE id = 'reference'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let path: String =
+            sqlx::query_scalar("SELECT file_path FROM asset_references WHERE id = 'reference'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(path, "barrel.png");
         let added_index: String = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_project_created'",
@@ -1738,7 +2231,6 @@ mod tests {
     #[tokio::test]
     async fn test_sqlite_storage_lifecycle() {
         let storage = SqliteStorage::new(":memory:")
-
             .await
             .expect("failed to init in-memory sqlite");
 
@@ -1855,19 +2347,29 @@ mod tests {
         let mut linked = job_list[0].clone();
         linked.worker_job_id = Some("worker-123".into());
         linked.heartbeat_at = Some(Utc::now());
-        JobRepository::save(&storage, &linked).await.expect("update job");
+        JobRepository::save(&storage, &linked)
+            .await
+            .expect("update job");
         let reloaded = JobRepository::get(&storage, job_id).await.unwrap().unwrap();
         assert_eq!(reloaded.worker_job_id.as_deref(), Some("worker-123"));
         assert_eq!(reloaded.asset_id, Some(asset_id));
 
         // Fresh heartbeat: not stale. Cutoff in the future: stale -> Failed.
-        let n = JobRepository::fail_stale_jobs(&storage, Utc::now() - chrono::Duration::minutes(5), "gone")
-            .await
-            .unwrap();
+        let n = JobRepository::fail_stale_jobs(
+            &storage,
+            Utc::now() - chrono::Duration::minutes(5),
+            "gone",
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 0);
-        let n = JobRepository::fail_stale_jobs(&storage, Utc::now() + chrono::Duration::minutes(5), "gone")
-            .await
-            .unwrap();
+        let n = JobRepository::fail_stale_jobs(
+            &storage,
+            Utc::now() + chrono::Duration::minutes(5),
+            "gone",
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 1);
         let failed = JobRepository::get(&storage, job_id).await.unwrap().unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
@@ -1900,13 +2402,38 @@ mod tests {
             preferred_generation_mode: GenerationMode::ImageTo3D,
             reference_image_ids: vec![],
         };
-        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset_id).await.unwrap(), 0);
-        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.expect("save spec"), 1);
+        assert_eq!(
+            AssetSpecRepository::current_spec_version(&storage, asset_id)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            AssetSpecRepository::save_spec(&storage, &spec)
+                .await
+                .expect("save spec"),
+            1
+        );
         spec.description = "Wooden barrel, iron bands".into();
-        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.expect("upsert spec"), 2);
-        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset_id).await.unwrap(), 2);
-        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset_id).await.unwrap();
-        assert_eq!(revisions.iter().map(|r| r.version).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            AssetSpecRepository::save_spec(&storage, &spec)
+                .await
+                .expect("upsert spec"),
+            2
+        );
+        assert_eq!(
+            AssetSpecRepository::current_spec_version(&storage, asset_id)
+                .await
+                .unwrap(),
+            2
+        );
+        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            revisions.iter().map(|r| r.version).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(revisions[0].spec.description, "Wooden barrel");
         assert_eq!(revisions[1].spec.description, "Wooden barrel, iron bands");
         let loaded = AssetSpecRepository::get_for_asset(&storage, asset_id)
@@ -2045,7 +2572,10 @@ mod tests {
         assert_eq!(fetched_gaps.len(), 1);
         assert_eq!(fetched_gaps[0].severity, GapSeverity::High);
         assert_eq!(fetched_gaps[0].category.as_deref(), Some("Combat"));
-        assert_eq!(fetched_gaps[0].suggested_fix.as_deref(), Some("Define poise formulas and stagger thresholds"));
+        assert_eq!(
+            fetched_gaps[0].suggested_fix.as_deref(),
+            Some("Define poise formulas and stagger thresholds")
+        );
 
         // Test Settings Repository
         SettingsRepository::set_setting(&storage, "blender_path", "C:\\Blender\\blender.exe")
@@ -2060,7 +2590,10 @@ mod tests {
         let all_settings = SettingsRepository::get_all_settings(&storage)
             .await
             .expect("get all settings");
-        assert_eq!(all_settings.get("blender_path").map(|s| s.as_str()), Some("C:\\Blender\\blender.exe"));
+        assert_eq!(
+            all_settings.get("blender_path").map(|s| s.as_str()),
+            Some("C:\\Blender\\blender.exe")
+        );
 
         // Batch write: inserts new keys and overwrites existing ones
         let batch: HashMap<String, String> = [
@@ -2071,7 +2604,9 @@ mod tests {
         SettingsRepository::set_settings(&storage, &batch)
             .await
             .expect("save settings batch");
-        let all_settings = SettingsRepository::get_all_settings(&storage).await.unwrap();
+        let all_settings = SettingsRepository::get_all_settings(&storage)
+            .await
+            .unwrap();
         assert_eq!(all_settings.len(), 2);
         assert_eq!(all_settings["blender_path"], "/usr/bin/blender");
         assert_eq!(all_settings["llm_model"], "qwen3.5:9b");
@@ -2121,6 +2656,7 @@ mod tests {
             model: "sdxl".into(),
             model_version: "abc".into(),
             job_id: Some(Uuid::new_v4()),
+            view: None,
             created_at: now,
         };
         storage.save_reference(&reference).await.unwrap();
@@ -2136,6 +2672,169 @@ mod tests {
         // Deleting the asset removes its references
         AssetRepository::delete(&storage, asset.id).await.unwrap();
         assert!(storage.get_reference(reference.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_six_view_reference_sets_are_atomic_and_approved_together() {
+        use crate::domain::reference::{
+            AssetReference, ReferenceSource, ReferenceStatus, ReferenceView,
+        };
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let project = storage
+            .create(CreateProjectRequest {
+                name: "Six-view references".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let asset = Asset {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            name: "Mailbox".into(),
+            asset_type: AssetType::Prop,
+            category: AssetCategory::Props,
+            status: AssetStatus::ReadyToGenerate,
+            source: AssetSource::AiPlanned,
+            reusable: false,
+            style: String::new(),
+            current_version_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        AssetRepository::save(&storage, &asset).await.unwrap();
+
+        let make_reference = |job_id, view, source, status| AssetReference {
+            id: Uuid::new_v4(),
+            asset_id: asset.id,
+            project_id: project.id,
+            file_path: format!("refs/{view:?}.png"),
+            source,
+            status,
+            prompt: "same mailbox".into(),
+            negative_prompt: String::new(),
+            seed: Some(12),
+            model: "image-model".into(),
+            model_version: "revision".into(),
+            job_id,
+            view,
+            created_at: now,
+        };
+        let make_set = |job_id| {
+            ReferenceView::ORDER
+                .into_iter()
+                .map(|view| {
+                    make_reference(
+                        Some(job_id),
+                        Some(view),
+                        ReferenceSource::Generated,
+                        ReferenceStatus::Candidate,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let failed_job = Uuid::new_v4();
+        let mut duplicate_id_set = make_set(failed_job);
+        duplicate_id_set[1].id = duplicate_id_set[0].id;
+        assert!(storage.save_reference_set(&duplicate_id_set).await.is_err());
+        assert!(
+            storage
+                .list_references_for_asset(asset.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let set_job = Uuid::new_v4();
+        let references = make_set(set_job);
+        storage.save_reference_set(&references).await.unwrap();
+        let current_set = storage.list_references_for_asset(asset.id).await.unwrap();
+        assert_eq!(current_set.len(), ReferenceView::ORDER.len());
+        assert!(
+            current_set
+                .iter()
+                .all(|r| r.status == ReferenceStatus::Candidate)
+        );
+
+        let previously_approved = make_reference(
+            None,
+            None,
+            ReferenceSource::Uploaded,
+            ReferenceStatus::Approved,
+        );
+        storage.save_reference(&previously_approved).await.unwrap();
+        let approved = storage
+            .approve_reference_set(asset.id, set_job)
+            .await
+            .unwrap();
+        assert_eq!(
+            approved
+                .iter()
+                .map(|reference| reference.view.unwrap())
+                .collect::<Vec<_>>(),
+            ReferenceView::ORDER
+        );
+        assert!(
+            approved
+                .iter()
+                .all(|r| r.status == ReferenceStatus::Approved)
+        );
+        assert_eq!(
+            storage
+                .get_reference(previously_approved.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReferenceStatus::Candidate
+        );
+
+        let invalid_job = Uuid::new_v4();
+        for view in ReferenceView::ORDER.into_iter().take(5) {
+            let reference = make_reference(
+                Some(invalid_job),
+                Some(view),
+                ReferenceSource::Generated,
+                ReferenceStatus::Candidate,
+            );
+            storage.save_reference(&reference).await.unwrap();
+        }
+        let still_approved = make_reference(
+            None,
+            None,
+            ReferenceSource::Uploaded,
+            ReferenceStatus::Approved,
+        );
+        storage.save_reference(&still_approved).await.unwrap();
+        assert!(
+            storage
+                .approve_reference_set(asset.id, invalid_job)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_reference(still_approved.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReferenceStatus::Approved
+        );
+        assert!(
+            storage
+                .list_references_for_asset(asset.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|reference| reference.job_id == Some(set_job))
+                .all(|reference| reference.status == ReferenceStatus::Approved)
+        );
     }
 
     #[tokio::test]
@@ -2181,11 +2880,26 @@ mod tests {
         .execute(&storage.pool)
         .await
         .unwrap();
-        assert_eq!(AssetSpecRepository::current_spec_version(&storage, asset.id).await.unwrap(), 1);
-        let mut spec = AssetSpecRepository::get_for_asset(&storage, asset.id).await.unwrap().unwrap();
+        assert_eq!(
+            AssetSpecRepository::current_spec_version(&storage, asset.id)
+                .await
+                .unwrap(),
+            1
+        );
+        let mut spec = AssetSpecRepository::get_for_asset(&storage, asset.id)
+            .await
+            .unwrap()
+            .unwrap();
         spec.description = "new lantern".into();
-        assert_eq!(AssetSpecRepository::save_spec(&storage, &spec).await.unwrap(), 2);
-        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset.id).await.unwrap();
+        assert_eq!(
+            AssetSpecRepository::save_spec(&storage, &spec)
+                .await
+                .unwrap(),
+            2
+        );
+        let revisions = AssetSpecRepository::list_spec_revisions(&storage, asset.id)
+            .await
+            .unwrap();
         assert_eq!(revisions[0].spec.description, "old lantern");
         assert_eq!(revisions[1].spec.description, "new lantern");
 
@@ -2199,8 +2913,13 @@ mod tests {
             file_format: "glb".into(),
             created_at: now,
         };
-        AssetVersionRepository::create_version(&storage, &version).await.unwrap();
-        let check = |status, details: &str| HealthCheck { status, details: details.into() };
+        AssetVersionRepository::create_version(&storage, &version)
+            .await
+            .unwrap();
+        let check = |status, details: &str| HealthCheck {
+            status,
+            details: details.into(),
+        };
         let mut report = AssetHealthReport {
             id: Uuid::new_v4(),
             asset_id: asset.id,
@@ -2222,14 +2941,20 @@ mod tests {
         report.created_at = now + chrono::Duration::seconds(1);
         storage.save_health_report(&report).await.unwrap();
 
-        let latest = storage.latest_health_report(version.id).await.unwrap().unwrap();
+        let latest = storage
+            .latest_health_report(version.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(latest.overall_score, 92);
         assert_eq!(latest.normals.status, HealthStatus::Fixed);
         assert_eq!(latest.polycount.status, HealthStatus::Warning);
         assert_eq!(latest.transform.status, HealthStatus::NotChecked);
         assert_eq!(latest.metrics["triangle_count"], 1200);
         let all = storage.list_health_reports(asset.id).await.unwrap();
-        assert_eq!(all.iter().map(|r| r.overall_score).collect::<Vec<_>>(), vec![92, 60]);
+        assert_eq!(
+            all.iter().map(|r| r.overall_score).collect::<Vec<_>>(),
+            vec![92, 60]
+        );
     }
 }
-

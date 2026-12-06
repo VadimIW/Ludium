@@ -1,46 +1,11 @@
 use super::traits::{GenerationProvider, WorkerHealth, WorkerJobResponse, WorkerType};
 use async_trait::async_trait;
+use ludium_core::domain::reference::ReferenceView;
 use ludium_core::error::{LudiumError, Result};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrellisGenerateTextRequest {
-    pub prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
-    #[serde(default = "default_output_format")]
-    pub output_format: String,
-    #[serde(default = "default_guidance_scale")]
-    pub guidance_scale: f32,
-    #[serde(default = "default_num_steps")]
-    pub num_steps: i32,
-}
-
-impl Default for TrellisGenerateTextRequest {
-    fn default() -> Self {
-        Self {
-            prompt: String::new(),
-            seed: None,
-            output_format: default_output_format(),
-            guidance_scale: default_guidance_scale(),
-            num_steps: default_num_steps(),
-        }
-    }
-}
-
-fn default_output_format() -> String {
-    "glb".into()
-}
-fn default_guidance_scale() -> f32 {
-    7.5
-}
-/// TRELLIS' own default sampler step count
-fn default_num_steps() -> i32 {
-    12
-}
 
 /// Request for the reference image worker (`POST /generate`)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +26,12 @@ pub struct ImageGenerateRequest {
     pub guidance_scale: Option<f32>,
 }
 
-pub const DEFAULT_IMAGE_GEN_URL: &str = "http://127.0.0.1:8003";
+pub const DEFAULT_GEOMETRY_URL: &str = "http://127.0.0.1:8001";
+pub const DEFAULT_IMAGE_GEN_URL: &str = "http://127.0.0.1:8005";
+
+fn default_geometry_url() -> String {
+    DEFAULT_GEOMETRY_URL.into()
+}
 
 fn default_image_gen_url() -> String {
     DEFAULT_IMAGE_GEN_URL.into()
@@ -69,7 +39,8 @@ fn default_image_gen_url() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerBridgeConfig {
-    pub trellis_url: String,
+    #[serde(default = "default_geometry_url")]
+    pub geometry_url: String,
     pub sf3d_url: String,
     #[serde(default = "default_image_gen_url")]
     pub image_gen_url: String,
@@ -79,7 +50,7 @@ pub struct DockerBridgeConfig {
 impl Default for DockerBridgeConfig {
     fn default() -> Self {
         Self {
-            trellis_url: "http://127.0.0.1:8001".into(),
+            geometry_url: default_geometry_url(),
             sf3d_url: "http://127.0.0.1:8002".into(),
             image_gen_url: default_image_gen_url(),
             timeout_secs: 300,
@@ -105,7 +76,7 @@ impl DockerBridge {
 
     pub fn base_url(&self, worker: WorkerType) -> &str {
         match worker {
-            WorkerType::Trellis => &self.config.trellis_url,
+            WorkerType::Geometry => &self.config.geometry_url,
             WorkerType::StableFast3D => &self.config.sf3d_url,
             WorkerType::ImageGen => &self.config.image_gen_url,
         }
@@ -244,6 +215,32 @@ impl DockerBridge {
             .map_err(|e| LudiumError::Provider(format!("Failed to parse response: {e}")))
     }
 
+    pub async fn image_generate_views(
+        &self,
+        source_image: Vec<u8>,
+        seed: Option<i64>,
+        view: Option<ReferenceView>,
+    ) -> Result<WorkerJobResponse> {
+        let url = format!("{}/generate/views", self.config.image_gen_url);
+        let mut request = self.client.post(url).header("content-type", "application/octet-stream");
+        if let Some(seed) = seed {
+            request = request.query(&[("seed", seed)]);
+        }
+        if let Some(view) = view {
+            request = request.query(&[("view", view)]);
+        }
+        let resp = request.body(source_image).send().await
+            .map_err(|error| LudiumError::Provider(format!("Could not start six-view generation: {error}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LudiumError::Provider(format!("Six-view worker returned {status}: {body}")));
+        }
+        resp.json().await.map_err(|error| {
+            LudiumError::Provider(format!("Invalid response from the six-view worker: {error}"))
+        })
+    }
+
     /// Image `index` of a completed image worker job (PNG bytes).
     pub async fn download_image_result(&self, job_id: &str, index: u32) -> Result<Vec<u8>> {
         let url = format!("{}/jobs/{job_id}/result/{index}", self.config.image_gen_url);
@@ -266,42 +263,13 @@ impl DockerBridge {
         Ok(bytes.to_vec())
     }
 
-    pub async fn trellis_generate_text_to_3d(
-        &self,
-        req: TrellisGenerateTextRequest,
-    ) -> Result<WorkerJobResponse> {
-        let url = format!("{}/generate/text-to-3d", self.config.trellis_url);
-        let resp = self
-            .client
-            .post(&url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| LudiumError::Provider(format!("Failed to start text-to-3d: {e}")))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LudiumError::Provider(format!(
-                "Worker returned {} on text-to-3d: {}",
-                status, body
-            )));
-        }
-
-        resp.json::<WorkerJobResponse>()
-            .await
-            .map_err(|e| LudiumError::Provider(format!("Failed to parse response: {e}")))
-    }
-
-    pub async fn trellis_generate_image_to_3d(
+    pub async fn geometry_generate_image_to_3d(
         &self,
         image_data: Vec<u8>,
         filename: &str,
         seed: Option<i64>,
-        guidance_scale: Option<f32>,
-        num_steps: Option<i32>,
     ) -> Result<WorkerJobResponse> {
-        let url = format!("{}/generate/image-to-3d", self.config.trellis_url);
+        let url = format!("{}/generate/image-to-3d", self.config.geometry_url);
         let part = Part::bytes(image_data)
             .file_name(filename.to_string())
             .mime_str("image/png")
@@ -310,12 +278,6 @@ impl DockerBridge {
         let mut form = Form::new().part("image", part);
         if let Some(s) = seed {
             form = form.text("seed", s.to_string());
-        }
-        if let Some(gs) = guidance_scale {
-            form = form.text("guidance_scale", gs.to_string());
-        }
-        if let Some(ns) = num_steps {
-            form = form.text("num_steps", ns.to_string());
         }
 
         let resp = self
@@ -331,56 +293,6 @@ impl DockerBridge {
             let body = resp.text().await.unwrap_or_default();
             return Err(LudiumError::Provider(format!(
                 "Worker returned {} on image-to-3d: {}",
-                status, body
-            )));
-        }
-
-        resp.json::<WorkerJobResponse>()
-            .await
-            .map_err(|e| LudiumError::Provider(format!("Failed to parse response: {e}")))
-    }
-
-    pub async fn trellis_generate_multi_image_to_3d(
-        &self,
-        images_data: Vec<(Vec<u8>, String)>,
-        seed: Option<i64>,
-        guidance_scale: Option<f32>,
-        num_steps: Option<i32>,
-    ) -> Result<WorkerJobResponse> {
-        let url = format!("{}/generate/multi-image-to-3d", self.config.trellis_url);
-        let mut form = Form::new();
-        for (bytes, filename) in images_data {
-            let part = Part::bytes(bytes)
-                .file_name(filename)
-                .mime_str("image/png")
-                .map_err(|e| LudiumError::InvalidState(e.to_string()))?;
-            form = form.part("images", part);
-        }
-        if let Some(s) = seed {
-            form = form.text("seed", s.to_string());
-        }
-        if let Some(gs) = guidance_scale {
-            form = form.text("guidance_scale", gs.to_string());
-        }
-        if let Some(ns) = num_steps {
-            form = form.text("num_steps", ns.to_string());
-        }
-
-        let resp = self
-            .client
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| {
-                LudiumError::Provider(format!("Failed to start multi-image-to-3d: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LudiumError::Provider(format!(
-                "Worker returned {} on multi-image-to-3d: {}",
                 status, body
             )));
         }
@@ -447,44 +359,44 @@ impl DockerBridge {
     }
 }
 
-pub struct TrellisProvider {
+pub struct GeometryProvider {
     bridge: DockerBridge,
 }
 
-impl TrellisProvider {
+impl GeometryProvider {
     pub fn new(bridge: DockerBridge) -> Self {
         Self { bridge }
     }
 }
 
 #[async_trait]
-impl GenerationProvider for TrellisProvider {
+impl GenerationProvider for GeometryProvider {
     fn name(&self) -> &'static str {
-        "TRELLIS"
+        "Direct3D-V3"
     }
 
     fn worker_type(&self) -> WorkerType {
-        WorkerType::Trellis
+        WorkerType::Geometry
     }
 
     async fn health(&self) -> Result<WorkerHealth> {
-        self.bridge.check_health(WorkerType::Trellis).await
+        self.bridge.check_health(WorkerType::Geometry).await
     }
 
     async fn get_job_status(&self, job_id: &str) -> Result<WorkerJobResponse> {
         self.bridge
-            .get_job_status(WorkerType::Trellis, job_id)
+            .get_job_status(WorkerType::Geometry, job_id)
             .await
     }
 
     async fn download_result(&self, job_id: &str) -> Result<Vec<u8>> {
         self.bridge
-            .download_job_result(WorkerType::Trellis, job_id)
+            .download_job_result(WorkerType::Geometry, job_id)
             .await
     }
 
     async fn cancel_job(&self, job_id: &str) -> Result<()> {
-        self.bridge.cancel_job(WorkerType::Trellis, job_id).await
+        self.bridge.cancel_job(WorkerType::Geometry, job_id).await
     }
 }
 
@@ -576,9 +488,9 @@ mod tests {
     #[test]
     fn test_docker_bridge_config_default() {
         let config = DockerBridgeConfig::default();
-        assert_eq!(config.trellis_url, "http://127.0.0.1:8001");
+        assert_eq!(config.geometry_url, "http://127.0.0.1:8001");
         assert_eq!(config.sf3d_url, "http://127.0.0.1:8002");
-        assert_eq!(config.image_gen_url, "http://127.0.0.1:8003");
+        assert_eq!(config.image_gen_url, "http://127.0.0.1:8005");
         assert_eq!(config.timeout_secs, 300);
     }
 
@@ -586,32 +498,22 @@ mod tests {
     fn test_docker_bridge_url_routing() {
         let bridge = DockerBridge::default_bridge();
         assert_eq!(
-            bridge.base_url(WorkerType::Trellis),
+            bridge.base_url(WorkerType::Geometry),
             "http://127.0.0.1:8001"
         );
         assert_eq!(
             bridge.base_url(WorkerType::StableFast3D),
             "http://127.0.0.1:8002"
         );
-        assert_eq!(bridge.base_url(WorkerType::ImageGen), "http://127.0.0.1:8003");
-    }
-
-    #[test]
-    fn test_trellis_generate_text_request_default() {
-        let req = TrellisGenerateTextRequest::default();
-        assert_eq!(req.output_format, "glb");
-        assert_eq!(req.guidance_scale, 7.5);
-        assert_eq!(req.num_steps, 12);
-        assert!(req.prompt.is_empty());
-        assert!(req.seed.is_none());
+        assert_eq!(bridge.base_url(WorkerType::ImageGen), "http://127.0.0.1:8005");
     }
 
     #[test]
     fn test_providers_initialization() {
         let bridge = DockerBridge::default_bridge();
-        let trellis = TrellisProvider::new(bridge.clone());
-        assert_eq!(trellis.name(), "TRELLIS");
-        assert_eq!(trellis.worker_type(), WorkerType::Trellis);
+        let geometry = GeometryProvider::new(bridge.clone());
+        assert_eq!(geometry.name(), "Direct3D-V3");
+        assert_eq!(geometry.worker_type(), WorkerType::Geometry);
 
         let sf3d = Sf3dProvider::new(bridge.clone());
         assert_eq!(sf3d.name(), "Stable Fast 3D");

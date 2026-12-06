@@ -235,7 +235,7 @@ impl AIRuntimeManager {
         &self,
         llm: &dyn LLMProvider,
         llm_model: &str,
-        trellis: &dyn GenerationProvider,
+        geometry: &dyn GenerationProvider,
         image_gen: &dyn GenerationProvider,
         scheduler: &GpuScheduler,
     ) -> RuntimeHealthReport {
@@ -305,36 +305,36 @@ impl AIRuntimeManager {
             },
         });
 
-        // 5. TRELLIS container reachable?
-        let trellis_health = trellis.health().await;
-        let trellis_container_ok = trellis_health.is_ok();
-        let trellis_error = trellis_health.as_ref().err().map(|e| e.to_string());
+        // 5. Direct3D-V3 container reachable?
+        let geometry_health = geometry.health().await;
+        let geometry_container_ok = geometry_health.is_ok();
+        let geometry_error = geometry_health.as_ref().err().map(|e| e.to_string());
         steps.push(HealthStepResult {
-            step_name: "5. TRELLIS Container Reachable".into(),
-            is_healthy: trellis_container_ok,
-            details: if trellis_container_ok {
+            step_name: "5. Direct3D-V3 Container Reachable".into(),
+            is_healthy: geometry_container_ok,
+            details: if geometry_container_ok {
                 "Port 8001 connected".into()
             } else {
-                trellis_error
+                geometry_error
                     .clone()
                     .unwrap_or_else(|| "Port 8001 unreachable".into())
             },
         });
 
-        // 6. TRELLIS API healthy?
-        let trellis_api_ok = trellis_health
+        // 6. Direct3D-V3 API healthy?
+        let geometry_api_ok = geometry_health
             .as_ref()
             .map(|h| h.status == "ok")
             .unwrap_or(false);
         steps.push(HealthStepResult {
-            step_name: "6. TRELLIS API Healthy".into(),
-            is_healthy: trellis_api_ok,
-            details: if trellis_api_ok {
-                "TRELLIS supervisor API healthy (lazy load confirmed)".into()
+            step_name: "6. Direct3D-V3 API Healthy".into(),
+            is_healthy: geometry_api_ok,
+            details: if geometry_api_ok {
+                "Direct3D-V3 supervisor API healthy (lazy load confirmed)".into()
             } else {
-                match &trellis_health {
-                    Ok(h) => format!("TRELLIS reported status '{}'", h.status),
-                    Err(_) => "TRELLIS API unreachable".into(),
+                match &geometry_health {
+                    Ok(h) => format!("Direct3D-V3 reported status '{}'", h.status),
+                    Err(_) => "Direct3D-V3 API unreachable".into(),
                 }
             },
         });
@@ -383,7 +383,7 @@ impl AIRuntimeManager {
                 ),
                 Err(e) => format!(
                     "{e}. Reference images can still be uploaded; start the generator with \
-                     docker compose -f docker/docker-compose.yml up -d image_gen"
+                     docker compose -f docker/docker-compose.yml up -d flux2_klein"
                 ),
             },
         });
@@ -415,7 +415,7 @@ impl AIRuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{DockerBridge, ImageGenProvider, MockLLMProvider, TrellisProvider};
+    use crate::providers::{DockerBridge, ImageGenProvider, MockLLMProvider, GeometryProvider};
 
     #[test]
     fn test_rtx_4080_balanced_profile_specs() {
@@ -432,7 +432,7 @@ mod tests {
     async fn test_runtime_health_check_runs_all_steps() {
         let manager = AIRuntimeManager::new();
         let llm = MockLLMProvider::default();
-        let trellis = TrellisProvider::new(DockerBridge::default_bridge());
+        let geometry = GeometryProvider::new(DockerBridge::default_bridge());
         let image_gen = ImageGenProvider::new(DockerBridge::default_bridge());
         let scheduler = GpuScheduler::default_scheduler();
         scheduler
@@ -446,7 +446,7 @@ mod tests {
             .await;
 
         let report = manager
-            .run_runtime_health_check(&llm, "qwen3.5:9b", &trellis, &image_gen, &scheduler)
+            .run_runtime_health_check(&llm, "qwen3.5:9b", &geometry, &image_gen, &scheduler)
             .await;
 
         assert_eq!(report.steps.len(), 9);

@@ -4,7 +4,7 @@ use crate::services::{llm_config, project_context, style_service};
 use ludium_core::{
     domain::{
         art_style::ArtStyleGuide,
-        asset::{Asset, AssetCategory, AssetStatus, AssetType},
+        asset::{Asset, AssetCategory, AssetType},
         asset_spec::{
             AssetSpec, DimensionsSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec,
             VisualSpec,
@@ -38,7 +38,7 @@ pub struct ReuseSuggestion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptTarget {
-    Trellis,
+    Geometry,
     StableFast3D,
     ReferenceImage,
     All,
@@ -46,7 +46,7 @@ pub enum PromptTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledPrompts {
-    pub trellis_prompt: String,
+    pub geometry_prompt: String,
     pub sf3d_prompt: String,
     pub reference_image_prompt: String,
     pub negative_prompt: String,
@@ -436,23 +436,35 @@ pub async fn generate_asset_spec(
 
     let style = style_service::get_style(state, project_id).await?;
 
-    let existing_asset = match asset_id {
-        Some(id) => {
-            let asset = AssetRepository::get(&*state.storage, id)
-                .await?
-                .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", id)))?;
-            if asset.project_id != project_id {
-                return Err(LudiumError::ValidationError(format!(
-                    "Asset {} does not belong to project {}",
-                    id, project_id
-                )));
-            }
-            Some(asset)
+    if let Some(id) = asset_id {
+        let asset = AssetRepository::get(&*state.storage, id)
+            .await?
+            .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", id)))?;
+        if asset.project_id != project_id {
+            return Err(LudiumError::ValidationError(format!(
+                "Asset {} does not belong to project {}",
+                id, project_id
+            )));
         }
-        None => None,
-    };
+    }
     let target_asset_id = asset_id.unwrap_or_else(Uuid::new_v4);
+    let mut spec = default_asset_spec(target_asset_id, title, category, &style, project.engine);
+    enrich_spec_with_llm(state, project_id, title, category, &mut spec).await?;
 
+    if asset_id.is_some() {
+        AssetSpecRepository::save_spec(&*state.storage, &spec).await?;
+    }
+
+    Ok(spec)
+}
+
+fn default_asset_spec(
+    asset_id: Uuid,
+    title: &str,
+    category: AssetCategory,
+    style: &ArtStyleGuide,
+    engine: ludium_core::domain::project::GameEngine,
+) -> AssetSpec {
     let (max_triangles, dims, res, preferred_mode) = match category {
         AssetCategory::Characters => (
             Some(28_000),
@@ -521,9 +533,9 @@ pub async fn generate_asset_spec(
         title, style.style_description, style.textures
     );
 
-    let mut spec = AssetSpec {
+    AssetSpec {
         id: Uuid::new_v4(),
-        asset_id: target_asset_id,
+        asset_id,
         description: format!(
             "Game-ready 3D asset '{}' in category {:?}, crafted to match {} specifications.",
             title, category, style.style_description
@@ -542,22 +554,69 @@ pub async fn generate_asset_spec(
             resolution: res,
             pbr: true,
         },
-        engine_targets: vec![project.engine],
+        engine_targets: vec![engine],
         preferred_generation_mode: preferred_mode,
         reference_image_ids: style.reference_image_ids.clone(),
-    };
-    enrich_spec_with_llm(state, project_id, title, category, &mut spec).await?;
+    }
+}
 
-    if let Some(mut asset) = existing_asset {
-        AssetSpecRepository::save_spec(&*state.storage, &spec).await?;
-        if matches!(asset.status, AssetStatus::Planned | AssetStatus::NeedsSpec) {
-            asset.status = AssetStatus::SpecReady;
-            asset.updated_at = chrono::Utc::now();
-            AssetRepository::save(&*state.storage, &asset).await?;
-        }
+#[derive(Debug, Deserialize)]
+pub struct ManualAssetSpec {
+    pub description: String,
+    pub style: String,
+    pub max_triangles: Option<u32>,
+    pub texture_resolution: Option<u32>,
+    pub dimensions: Option<DimensionsSpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SavedAssetSpec {
+    pub spec: AssetSpec,
+    pub version: u32,
+}
+
+pub async fn save_manual_asset_spec(
+    state: &AppState,
+    asset_id: Uuid,
+    input: ManualAssetSpec,
+) -> Result<SavedAssetSpec> {
+    if input.description.trim().is_empty() {
+        return Err(LudiumError::ValidationError("Enter a specification description".into()));
+    }
+    if input.max_triangles == Some(0) || input.texture_resolution == Some(0) {
+        return Err(LudiumError::ValidationError("Triangle budget and texture resolution must be positive".into()));
+    }
+    if let Some(dimensions) = &input.dimensions
+        && [dimensions.height_m, dimensions.width_m, dimensions.depth_m]
+            .into_iter().flatten().any(|value| !value.is_finite() || value <= 0.0)
+    {
+        return Err(LudiumError::ValidationError("Dimensions must be positive and finite".into()));
     }
 
-    Ok(spec)
+    let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+    let mut spec = match get_asset_spec(state, asset_id).await? {
+        Some(spec) => spec,
+        None => {
+            let project = ProjectRepository::get(state.storage.as_ref(), asset.project_id)
+                .await?
+                .ok_or_else(|| LudiumError::NotFound(format!("Project {} not found", asset.project_id)))?;
+            let style = style_service::get_style(state, asset.project_id).await?;
+            default_asset_spec(asset_id, &asset.name, asset.category, &style, project.engine)
+        }
+    };
+    spec.description = input.description.trim().to_owned();
+    spec.visual.style = input.style.trim().to_owned();
+    spec.geometry.max_triangles = input.max_triangles;
+    spec.dimensions = input.dimensions.filter(|dims| {
+        dims.height_m.is_some() || dims.width_m.is_some() || dims.depth_m.is_some()
+    });
+    if let Some(resolution) = input.texture_resolution {
+        spec.textures.resolution = resolution;
+    }
+    let version = AssetSpecRepository::save_spec(state.storage.as_ref(), &spec).await?;
+    Ok(SavedAssetSpec { spec, version })
 }
 
 /// The saved specification of an asset, if one was generated.
@@ -573,7 +632,7 @@ pub async fn get_asset_spec(state: &AppState, asset_id: Uuid) -> Result<Option<A
     AssetSpecRepository::get_for_asset(&*state.storage, asset_id).await
 }
 
-/// Compiles AssetSpec + ArtStyleGuide into targeted prompts for TRELLIS, Stable Fast 3D, and reference image generators.
+/// Compiles AssetSpec + ArtStyleGuide into targeted prompts for Direct3D-V3, Stable Fast 3D, and reference image generators.
 pub fn compile_prompt(
     spec: &AssetSpec,
     style: &ArtStyleGuide,
@@ -596,7 +655,7 @@ pub fn compile_prompt(
         format!(" Style: {style_part}.")
     };
 
-    let trellis_prompt = format!(
+    let geometry_prompt = format!(
         "3D game asset: {subject}.{style_clause} Game-ready, about {} triangles, {}px PBR textures.",
         spec.geometry.max_triangles.unwrap_or(8000),
         spec.textures.resolution
@@ -608,18 +667,18 @@ pub fn compile_prompt(
 
     // Image-to-3D works best from one clearly lit object on a plain background
     let reference_image_prompt = format!(
-        "Concept art of a single game asset: {subject}.{style_clause} Three-quarter view, centered, \
-         the whole object visible, plain white background, even soft lighting, sharp focus, no text."
+        "Studio product photo of one isolated object: {subject}.{style_clause} Single front three-quarter view, \
+         centered, entire object visible on seamless light gray, soft even lighting."
     );
 
-    let mut negative_prompt = "blurry, lowres, multiple objects, cropped, cluttered background, text, watermark, signature, extra parts, floating artifacts".to_string();
+    let mut negative_prompt = "contact sheet, concept art, model sheet, sketch, collage, storyboard, multiple views, insets, thumbnails, multiple objects, duplicates, exploded view, detached parts, text, labels, logo, watermark, blurry, cropped, scenery".to_string();
     if !style.avoid.trim().is_empty() {
         negative_prompt.push_str(", ");
         negative_prompt.push_str(style.avoid.trim());
     }
 
     CompiledPrompts {
-        trellis_prompt,
+        geometry_prompt,
         sf3d_prompt,
         reference_image_prompt,
         negative_prompt,
@@ -630,6 +689,7 @@ pub fn compile_prompt(
 mod tests {
     use super::*;
     use ludium_core::{
+        domain::asset::AssetStatus,
         domain::project::{CreateProjectRequest, GameEngine, ProjectStage},
         storage::sqlite::SqliteStorage,
     };
@@ -702,6 +762,36 @@ mod tests {
         assert_eq!(items[1].priority, "Medium");
         assert_eq!(items[1].category, AssetCategory::Props);
         assert_eq!(items[1].suggested_style, "worn oak");
+    }
+
+    #[tokio::test]
+    async fn test_manual_spec_creates_and_updates_revisions_without_llm() {
+        let (state, project_id) = llm_state(vec![]).await;
+        let asset = crate::services::asset_service::create_asset(
+            &state, project_id, "Oak Barrel".into(), AssetType::Prop, AssetCategory::Props,
+        ).await.unwrap();
+        let input = |description: &str, texture_resolution| ManualAssetSpec {
+            description: description.into(),
+            style: "Glazed ceramic".into(),
+            max_triangles: Some(2000),
+            texture_resolution,
+            dimensions: None,
+        };
+        assert!(save_manual_asset_spec(&state, asset.id, input("  ", None)).await.is_err());
+        let first = save_manual_asset_spec(&state, asset.id, input("  Oak barrel  ", Some(1024)))
+            .await.unwrap();
+        let second = save_manual_asset_spec(&state, asset.id, input("Oak barrel with iron bands", None))
+            .await.unwrap();
+
+        assert_eq!((first.version, second.version), (1, 2));
+        assert_eq!(first.spec.id, second.spec.id);
+        assert_eq!(second.spec.textures.resolution, 1024);
+        assert_eq!(second.spec.engine_targets, vec![GameEngine::Godot]);
+        let revisions = list_spec_revisions(&state, asset.id).await.unwrap();
+        assert_eq!(revisions[0].spec.description, "Oak barrel");
+        assert_eq!(revisions[1].spec.description, "Oak barrel with iron bands");
+        let saved_asset = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
+        assert_eq!(saved_asset.status, AssetStatus::SpecReady);
     }
 
     #[tokio::test]
@@ -811,7 +901,7 @@ mod tests {
             reference_image_ids: vec![],
         };
         let prompts = compile_prompt(&spec, &style, PromptTarget::All);
-        assert!(prompts.trellis_prompt.contains("Ancient Gladius"));
+        assert!(prompts.geometry_prompt.contains("Ancient Gladius"));
         assert!(prompts.reference_image_prompt.contains("Ancient Gladius"));
         assert!(prompts.negative_prompt.contains("blurry"));
 

@@ -1,70 +1,73 @@
 import type { ReactNode } from 'react';
+import { Inbox } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { RomanScene } from './RomanScene';
-import { Laurel } from './Laurel';
 
-/** Page banner: engraved eyebrow, metallic title, the Forum at sunset behind it. */
+/** Compact page header bar: title, optional context/chips, and primary actions. */
+export function PageHeader({
+  title,
+  subtitle,
+  meta,
+  actions,
+  sticky = false,
+  className,
+}: {
+  title: ReactNode;
+  subtitle?: ReactNode;
+  meta?: ReactNode;
+  actions?: ReactNode;
+  sticky?: boolean;
+  className?: string;
+}) {
+  return (
+    <header
+      className={cn(
+        'shrink-0 border-b border-white/[0.07] bg-obsidian',
+        sticky && 'sticky top-0 z-10 bg-obsidian/95 backdrop-blur-sm',
+        className
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="truncate text-lg font-semibold tracking-tight text-marble">{title}</h1>
+            {meta}
+          </div>
+          {subtitle && <p className="max-w-2xl text-xs leading-relaxed text-marble-dim">{subtitle}</p>}
+        </div>
+        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      </div>
+    </header>
+  );
+}
+
+/** Backwards-compatible alias for compact headers where pages previously used PageHero. */
 export function PageHero({
-  eyebrow,
   title,
   subtitle,
   actions,
   children,
-  size = 'md',
   className,
 }: {
-  eyebrow: string;
+  eyebrow?: string;
   title: ReactNode;
   subtitle?: ReactNode;
   actions?: ReactNode;
-  /** Extra content under the subtitle (tags, chips) */
   children?: ReactNode;
   size?: 'md' | 'lg';
   className?: string;
 }) {
   return (
-    <section
-      className={cn(
-        'panel corners @container relative overflow-hidden shrink-0 animate-fade-up',
-        size === 'lg' ? 'min-h-[260px]' : 'min-h-[176px]',
-        className
-      )}
-    >
-      <RomanScene className="absolute inset-0 h-full w-full" />
-      {/* Darken the left half so the title always reads */}
-      <div className="absolute inset-0 bg-gradient-to-r from-obsidian via-obsidian/85 to-obsidian/0 md:via-obsidian/80 md:to-transparent" />
-      <div className="absolute inset-0 bg-gradient-to-t from-obsidian/70 via-transparent to-obsidian/30" />
-      <div
-        className={cn(
-          'relative z-10 flex h-full',
-          size === 'lg'
-            ? 'min-h-[260px] flex-col justify-center gap-3 p-10'
-            : 'min-h-[176px] flex-col justify-end gap-4 px-8 py-6 @4xl:flex-row @4xl:items-end @4xl:justify-between'
-        )}
-      >
-        <div className="flex min-w-0 flex-col gap-2.5">
-          <span className="engraved text-[11px] text-gold/90">{eyebrow}</span>
-          <h1
-            className={cn(
-              'max-w-3xl font-display font-bold leading-[1.05] text-marble-metal drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]',
-              size === 'lg' ? 'text-5xl' : 'text-[34px]'
-            )}
-          >
-            {title}
-          </h1>
-          {subtitle && <p className="max-w-xl text-[15px] leading-relaxed text-marble/85">{subtitle}</p>}
-          {children}
-          {size === 'lg' && actions && <div className="mt-2 flex flex-wrap items-center gap-3">{actions}</div>}
-        </div>
-        {size === 'md' && actions && (
-          <div className="flex shrink-0 flex-wrap items-center gap-3 @4xl:justify-end">{actions}</div>
-        )}
-      </div>
-    </section>
+    <PageHeader
+      title={title}
+      subtitle={subtitle}
+      meta={children}
+      actions={actions}
+      className={cn('rounded-lg border border-white/[0.08] bg-obsidian-light', className)}
+    />
   );
 }
 
-/** Engraved section title with a fading gold rule and an optional action on the right. */
+/** Clean section heading with an optional subtitle and right-aligned action. */
 export function SectionHeading({
   title,
   subtitle,
@@ -79,21 +82,18 @@ export function SectionHeading({
   className?: string;
 }) {
   return (
-    <div className={cn('flex items-center gap-4', className)}>
-      {icon && <span className="text-gold">{icon}</span>}
-      <h2 className="engraved text-[13px] text-marble shrink-0">{title}</h2>
-      {subtitle && (
-        <span className="hidden xl:inline engraved text-[9px] tracking-[0.32em] text-stone shrink-0">
-          {subtitle}
-        </span>
-      )}
-      <div className="rule-gold flex-1" />
-      {action}
+    <div className={cn('flex items-center justify-between gap-3', className)}>
+      <div className="flex min-w-0 items-center gap-2">
+        {icon && <span className="shrink-0 text-marble-dim">{icon}</span>}
+        <h2 className="truncate text-sm font-semibold text-marble">{title}</h2>
+        {subtitle && <span className="hidden truncate text-xs text-stone xl:inline">{subtitle}</span>}
+      </div>
+      {action && <div className="shrink-0">{action}</div>}
     </div>
   );
 }
 
-/** Round gold-rimmed plate holding an icon (stats, activity, empty states). */
+/** Quiet icon container for stats, activity rows, and panel headers. */
 export function Medallion({
   children,
   size = 'md',
@@ -102,20 +102,21 @@ export function Medallion({
 }: {
   children: ReactNode;
   size?: 'sm' | 'md' | 'lg';
-  tone?: 'gold' | 'crimson' | 'laurel';
+  tone?: 'gold' | 'crimson' | 'laurel' | 'neutral';
   className?: string;
 }) {
   return (
     <div
       className={cn(
-        'relative grid shrink-0 place-items-center rounded-full border bg-[radial-gradient(circle_at_35%_30%,#2a2530,#0e0d12_70%)] shadow-[inset_0_1px_0_rgba(241,217,138,0.15),0_6px_16px_-8px_rgba(0,0,0,0.9)]',
+        'grid shrink-0 place-items-center rounded-md border',
         {
-          'h-9 w-9 [&_svg]:h-4 [&_svg]:w-4': size === 'sm',
-          'h-12 w-12 [&_svg]:h-5 [&_svg]:w-5': size === 'md',
-          'h-16 w-16 [&_svg]:h-7 [&_svg]:w-7': size === 'lg',
-          'border-gold/45 text-gold': tone === 'gold',
-          'border-crimson-light/50 text-crimson-light': tone === 'crimson',
-          'border-laurel/50 text-laurel': tone === 'laurel',
+          'h-8 w-8 [&_svg]:h-4 [&_svg]:w-4': size === 'sm',
+          'h-9 w-9 [&_svg]:h-4 [&_svg]:w-4': size === 'md',
+          'h-10 w-10 [&_svg]:h-5 [&_svg]:w-5': size === 'lg',
+          'border-gold/20 bg-gold/10 text-gold': tone === 'gold',
+          'border-crimson-light/20 bg-crimson/15 text-crimson-light': tone === 'crimson',
+          'border-laurel/25 bg-laurel/10 text-laurel': tone === 'laurel',
+          'border-white/[0.08] bg-obsidian-lighter text-marble-dim': tone === 'neutral',
         },
         className
       )}
@@ -125,37 +126,33 @@ export function Medallion({
   );
 }
 
-/** Centered empty state: laurel, a short engraved line and a hint. */
+/** Minimal centered empty state. */
 export function EmptyState({
   title,
   hint,
   action,
+  icon,
   className,
 }: {
   title: string;
   hint?: ReactNode;
   action?: ReactNode;
+  icon?: ReactNode;
   className?: string;
 }) {
   return (
-    <div className={cn('flex flex-col items-center justify-center gap-3 py-12 text-center', className)}>
-      <Laurel className="h-14 w-14 opacity-70" />
-      <p className="engraved text-xs text-marble">{title}</p>
-      {hint && <p className="max-w-sm text-sm text-marble-dim">{hint}</p>}
-      {action}
+    <div className={cn('flex flex-col items-center justify-center gap-2.5 py-12 text-center', className)}>
+      <div className="grid h-10 w-10 place-items-center rounded-lg border border-white/[0.08] bg-obsidian-lighter text-stone">
+        {icon ?? <Inbox className="h-5 w-5" />}
+      </div>
+      <p className="text-sm font-medium text-marble">{title}</p>
+      {hint && <p className="max-w-sm text-xs leading-relaxed text-marble-dim">{hint}</p>}
+      {action && <div className="pt-1">{action}</div>}
     </div>
   );
 }
 
-/** Hairline with a gold lozenge in the middle, a quiet divider. */
+/** Simple hairline divider. */
 export function OrnamentRule({ className }: { className?: string }) {
-  return (
-    <div className={cn('flex items-center gap-2', className)} aria-hidden="true">
-      <span className="h-px flex-1 bg-gradient-to-r from-transparent to-gold/40" />
-      <span className="h-1.5 w-1.5 rotate-45 border border-gold/70" />
-      <span className="h-1 w-1 rotate-45 bg-gold/80" />
-      <span className="h-1.5 w-1.5 rotate-45 border border-gold/70" />
-      <span className="h-px flex-1 bg-gradient-to-l from-transparent to-gold/40" />
-    </div>
-  );
+  return <div className={cn('h-px w-full bg-white/[0.07]', className)} aria-hidden="true" />;
 }

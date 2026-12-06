@@ -7,6 +7,7 @@ import pytest
 from app import generator as generator_module
 from app import main
 from app.config import config
+from app.crm import CANONICAL_VIEWS, ordered_cameras
 from app.generator import GenerationCancelled, ImageGenerator, _allow_patterns
 from tests import fake_workers
 
@@ -63,6 +64,11 @@ def test_download_fetches_one_weight_variant():
     assert _allow_patterns("fp16")[-1] == "*.fp16.safetensors"
     assert "*.safetensors" in _allow_patterns("")
     assert "*.json" in _allow_patterns("fp16")
+    flux_patterns = _allow_patterns("", flux2_klein=True)
+    assert "model_index.json" in flux_patterns
+    assert "text_encoder/*.safetensors" in flux_patterns
+    assert "transformer/*.safetensors" in flux_patterns
+    assert "*.safetensors" not in flux_patterns
 
 
 # ---------------- Process supervision ----------------
@@ -156,6 +162,133 @@ def test_random_seed_is_reported(client):
     job = client.post("/generate", json={"prompt": "a lantern", "num_images": 1}).json()
     assert isinstance(job["seed"], int)
     assert job["seeds"] == [job["seed"]]
+
+
+def test_flux2_klein_sampler_defaults(client, monkeypatch):
+    seen = []
+    generate = main.generator.run_isolated_generation
+
+    def capture(job_id, params, progress):
+        seen.append((params["num_steps"], params["guidance_scale"]))
+        return generate(job_id, params, progress)
+
+    monkeypatch.setattr(main.generator, "run_isolated_generation", capture)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    assert client.post("/generate", json={"prompt": "mailbox", "num_images": 1}).status_code == 200
+    assert client.post("/generate", json={
+        "prompt": "mailbox", "num_images": 1, "num_steps": 8, "guidance_scale": 0.0,
+    }).status_code == 200
+    assert seen == [(4, 1.0), (8, 0.0)]
+
+
+@pytest.mark.parametrize(
+    ("crm_enabled", "flux_enabled", "supports_views", "view_status", "image_status"),
+    [
+        (False, False, False, 501, 200),
+        (True, False, True, 200, 501),
+        (False, True, True, 200, 200),
+    ],
+)
+def test_six_view_endpoint_by_worker_mode(
+    client, monkeypatch, crm_enabled, flux_enabled, supports_views, view_status, image_status,
+):
+    monkeypatch.setattr(config, "CRM_ENABLED", crm_enabled)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", flux_enabled)
+
+    indices = [1, 2, 3, 4, 5, 0, 0]
+    assert ordered_cameras(indices, 6) == [5, 2, 0, 3, 4, 1]
+    with pytest.raises(ValueError, match="six orthographic"):
+        ordered_cameras([1, 1, 3, 4, 5, 0, 0], 6)
+    assert client.get("/status").json()["supports_views"] is supports_views
+    assert client.post("/generate/views", content=b"reference").status_code == view_status
+    assert client.post("/generate", json={"prompt": "mailbox", "num_images": 1}).status_code == image_status
+
+
+def test_flux_multiview_job_uses_one_reference_and_canonical_views(client, monkeypatch):
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    seen = []
+    generate = main.generator.run_isolated_generation
+
+    def capture(job_id, params, progress):
+        seen.append((job_id, dict(params)))
+        return generate(job_id, params, progress)
+
+    monkeypatch.setattr(main.generator, "run_isolated_generation", capture)
+    reference = b"one original reference image"
+    response = client.post("/generate/views?seed=13", content=reference)
+    assert response.status_code == 200, response.text
+
+    job = response.json()
+    result = client.get(f"/jobs/{job['job_id']}").json()
+    assert result["status"] == "completed"
+    assert result["seed"] == 13
+    assert result["seeds"] == [13] * 6
+    assert result["result_count"] == 6
+    assert result["views"] == ["front", "back", "left", "right", "top", "bottom"]
+
+    assert len(seen) == 1
+    captured_job_id, params = seen[0]
+    assert captured_job_id == job["job_id"]
+    assert params["source_image"] == reference
+    assert params["seeds"] == [13] * 6
+    assert params["width"] == params["height"] == 768
+    assert params["num_steps"] == 4
+    assert params["guidance_scale"] == 1.0
+
+
+def test_single_view_job_returns_only_the_requested_camera(client, monkeypatch):
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    seen = []
+    generate = main.generator.run_isolated_generation
+
+    def capture(job_id, params, progress):
+        seen.append(dict(params))
+        return generate(job_id, params, progress)
+
+    monkeypatch.setattr(main.generator, "run_isolated_generation", capture)
+    response = client.post("/generate/views?view=bottom&seed=29", content=b"one original reference image")
+    assert response.status_code == 200, response.text
+
+    job = response.json()
+    result = client.get(f"/jobs/{job['job_id']}").json()
+    assert result["status"] == "completed"
+    assert result["seed"] == 29
+    assert result["seeds"] == [29]
+    assert result["result_count"] == 1
+    assert result["views"] == ["bottom"]
+    assert client.get(f"/jobs/{job['job_id']}/result/0").content == b"\x89PNG29"
+    assert len(seen) == 1
+    assert seen[0]["views"] == ("bottom",)
+    assert seen[0]["seeds"] == [29]
+
+
+def test_single_view_job_uses_a_fresh_seed_by_default(client, monkeypatch):
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    response = client.post("/generate/views?view=top", content=b"one original reference image")
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["views"] == ["top"]
+    assert isinstance(job["seed"], int)
+    assert job["seeds"] == [job["seed"]]
+
+
+def test_single_view_job_rejects_unknown_camera(client, monkeypatch):
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    response = client.post("/generate/views?view=diagonal", content=b"one original reference image")
+    assert response.status_code == 422
+
+
+def test_top_and_bottom_prompts_specify_a_vertical_camera():
+    from app.views import flux_view_prompt
+
+    assert "90-degree overhead angle" in flux_view_prompt("top")
+    assert "zero tilt" in flux_view_prompt("top")
+    assert "90-degree underside angle" in flux_view_prompt("bottom")
+    assert "zero tilt" in flux_view_prompt("bottom")
 
 
 def test_invalid_requests_are_rejected(client):

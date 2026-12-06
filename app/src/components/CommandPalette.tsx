@@ -64,7 +64,7 @@ export function CommandPalette({
       { id: 'p-assets', group: 'Pages', label: 'Asset Studio', hint: 'Registry, doctor, versions', icon: icon(Box), run: go('/assets') },
       { id: 'p-gdd', group: 'Pages', label: 'Game Design', hint: 'Living GDD', icon: icon(ScrollText), run: go('/game-design') },
       { id: 'p-art', group: 'Pages', label: 'Art Direction', hint: 'Style guide', icon: icon(Palette), run: go('/art-direction') },
-      { id: 'p-gen', group: 'Pages', label: 'Generations', hint: 'TRELLIS image-to-3D', icon: icon(WandSparkles), run: go('/generations') },
+      { id: 'p-gen', group: 'Pages', label: 'Generations', hint: 'Image-to-3D generation', icon: icon(WandSparkles), run: go('/generations') },
       { id: 'p-settings', group: 'Pages', label: 'Settings', hint: 'Project, LLM, workers', icon: icon(Settings), run: go('/settings') },
       { id: 'a-new', group: 'Actions', label: 'New project…', icon: icon(Plus), run: onNewProject },
       { id: 'a-gen', group: 'Actions', label: 'Generate a 3D asset from an image', icon: icon(WandSparkles), run: go('/generations') },
@@ -114,16 +114,15 @@ export function CommandPalette({
   };
 
   let lastGroup = '';
-  // Portal: a filtered/transformed ancestor would otherwise become the containing block
   return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/70 px-4 pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/65 px-4 pt-[12vh] backdrop-blur-xs"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
         role="dialog"
         aria-label="Command palette"
-        className="panel corners w-full max-w-xl overflow-hidden animate-fade-up"
+        className="panel w-full max-w-xl overflow-hidden shadow-2xl animate-fade-up"
         onKeyDown={(e) => {
           if (e.key === 'Escape') onClose();
           else if (e.key === 'ArrowDown') {
@@ -138,41 +137,41 @@ export function CommandPalette({
           }
         }}
       >
-        <div className="flex items-center gap-3 border-b border-gold/15 px-4">
-          <Search className="h-4 w-4 text-gold" />
+        <div className="flex items-center gap-3 border-b border-white/[0.08] px-4">
+          <Search className="h-4 w-4 text-stone" />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search pages, actions, projects and assets…"
-            className="h-14 flex-1 bg-transparent text-[15px] text-marble placeholder:text-marble-dim/60 focus:outline-none"
+            className="h-12 flex-1 bg-transparent text-sm text-marble placeholder:text-stone focus:outline-none"
           />
-          <kbd className="rounded border border-bronze/40 px-1.5 py-0.5 font-mono text-[10px] text-marble-dim">Esc</kbd>
+          <kbd className="rounded border border-white/10 bg-obsidian px-1.5 py-0.5 font-mono text-[10px] text-stone">Esc</kbd>
         </div>
         <div ref={listRef} className="max-h-[50vh] overflow-y-auto p-2">
           {results.length === 0 && (
-            <p className="px-3 py-8 text-center text-sm text-marble-dim">Nothing matches “{query}”.</p>
+            <p className="px-3 py-8 text-center text-xs text-marble-dim">Nothing matches “{query}”.</p>
           )}
           {results.map((cmd, i) => {
             const header = cmd.group !== lastGroup ? cmd.group : null;
             lastGroup = cmd.group;
             return (
               <div key={cmd.id}>
-                {header && <p className="engraved px-3 pb-1 pt-3 text-[9px] text-stone">{header}</p>}
+                {header && <p className="px-3 pb-1 pt-2.5 text-[11px] font-medium text-stone">{header}</p>}
                 <button
                   type="button"
                   data-index={i}
                   onMouseMove={() => setActive(i)}
                   onClick={() => runAt(i)}
                   className={cn(
-                    'flex w-full items-center gap-3 rounded-sm px-3 py-2 text-left text-sm transition-colors',
-                    i === active ? 'bg-gradient-to-r from-crimson/60 to-burgundy/30 text-marble' : 'text-marble/85'
+                    'flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors',
+                    i === active ? 'bg-white/[0.08] text-marble' : 'text-marble-dim'
                   )}
                 >
-                  <span className={i === active ? 'text-gold-light' : 'text-gold/70'}>{cmd.icon}</span>
+                  <span className={i === active ? 'text-gold' : 'text-stone'}>{cmd.icon}</span>
                   <span className="flex-1 truncate">{cmd.label}</span>
-                  {cmd.hint && <span className="truncate text-xs text-marble-dim">{cmd.hint}</span>}
-                  {i === active && <CornerDownLeft className="h-3.5 w-3.5 text-gold/80" />}
+                  {cmd.hint && <span className="truncate text-xs text-stone">{cmd.hint}</span>}
+                  {i === active && <CornerDownLeft className="h-3.5 w-3.5 text-stone" />}
                 </button>
               </div>
             );

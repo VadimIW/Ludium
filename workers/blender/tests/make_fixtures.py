@@ -4,7 +4,7 @@ Builds small meshes with known defects for testing analyze.py / repair.py.
     blender --background --python workers/blender/tests/make_fixtures.py -- <output_dir>
 
 Writes: clean.glb, hole.glb, inverted.glb, flipped_face.glb, intersecting.glb,
-duplicates.obj, degenerate.obj, scaled.glb, textured.glb
+duplicates.obj, degenerate.obj, scaled.glb, parented.glb, seamed.glb, textured.glb
 """
 import os
 import sys
@@ -107,6 +107,20 @@ reset()
 c = cube()
 c.scale = (2, 2, 2)
 export_glb("scaled.glb")
+
+# The mesh is under a non-mesh root, as in some generated glTF models.
+reset()
+c = cube(location=(1, 0, 1))
+root = bpy.data.objects.new("Model root", None)
+bpy.context.collection.objects.link(root)
+c.parent = root
+root.location = (2, 1, 4)
+export_glb("parented.glb")
+
+# A closed surface with enough flat-shaded triangles to exercise collapse across split vertices.
+reset()
+bpy.ops.mesh.primitive_torus_add(major_segments=32, minor_segments=16)
+export_glb("seamed.glb")
 
 # Base color texture (512 px) on a UV-mapped cube
 reset()

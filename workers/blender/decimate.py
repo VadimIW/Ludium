@@ -68,6 +68,32 @@ def export_model(filepath):
     else:
         raise ValueError(f"Unsupported export file extension: {ext}")
 
+def collapse_mesh(obj, ratio):
+    import bmesh
+    import bpy
+
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
+
+    # glTF stores seam and hard-edge vertices separately. Join coincident vertices
+    # before collapse so both sides of a seam are simplified together. UVs are per corner.
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+        bm.to_mesh(obj.data)
+    finally:
+        bm.free()
+    obj.data.update()
+
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    mod = obj.modifiers.new(name="Ludium_Decimate", type='DECIMATE')
+    mod.decimate_type = 'COLLAPSE'
+    mod.ratio = ratio
+    if 'FINISHED' not in bpy.ops.object.modifier_apply(modifier=mod.name):
+        raise RuntimeError(f"Decimation failed for {obj.name}")
+
 def decimate_mesh(target_ratio=None, target_faces=None):
     import bpy
 
@@ -94,12 +120,7 @@ def decimate_mesh(target_ratio=None, target_faces=None):
                 obj_ratio = max(0.01, min(1.0, target_for_obj / float(obj_faces)))
 
         if obj_ratio < 0.999:
-            bpy.context.view_layer.objects.active = obj
-            obj.select_set(True)
-            mod = obj.modifiers.new(name="Ludium_Decimate", type='DECIMATE')
-            mod.decimate_type = 'COLLAPSE'
-            mod.ratio = obj_ratio
-            bpy.ops.object.modifier_apply(modifier=mod.name)
+            collapse_mesh(obj, obj_ratio)
 
     total_final_faces = sum(len(o.data.polygons) for o in mesh_objects)
     total_final_verts = sum(len(o.data.vertices) for o in mesh_objects)

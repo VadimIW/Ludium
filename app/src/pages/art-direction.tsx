@@ -4,10 +4,9 @@ import { api, type ArtStyleGuide } from "@/lib/api";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Chip } from "@/components/ui/chip";
 import { Button } from "@/components/ui/button";
-import { PageHero } from "@/components/roman/ornaments";
+import { PageHeader } from "@/components/roman/ornaments";
 import { Input } from "@/components/ui/input";
 import {
-  Palette,
   Save,
   Check,
   RefreshCw,
@@ -15,10 +14,7 @@ import {
   Plus,
   Trash2,
   ShieldAlert,
-  Sliders,
-  Eye,
-  Layers,
-  Box,
+  ChevronDown,
 } from "lucide-react";
 
 interface ReferenceImage {
@@ -29,7 +25,6 @@ interface ReferenceImage {
   notes: string;
 }
 
-// Moodboard images are kept for this session only (not yet saved or used by generation)
 const DEFAULT_REFERENCES: ReferenceImage[] = [];
 
 export default function ArtDirection() {
@@ -48,7 +43,6 @@ export default function ArtDirection() {
   const [newRefNotes, setNewRefNotes] = useState("");
   const [isAddingRef, setIsAddingRef] = useState(false);
 
-  // Form Fields
   const [description, setDescription] = useState("");
   const [geometry, setGeometry] = useState("");
   const [textures, setTextures] = useState("");
@@ -128,80 +122,75 @@ export default function ArtDirection() {
   );
 
   return (
-    <div className="flex h-full flex-1 flex-col overflow-y-auto">
-      <div className="mx-auto w-full max-w-7xl px-8 pt-6">
-        <PageHero
-          eyebrow="Art Direction"
-          title="The canon of style"
-          subtitle="Visual identity, geometry and texture rules that every asset spec and generation prompt inherits."
-          actions={
-            <>
-              <Button variant="primary" disabled={isSaving} onClick={handleSave}>
+    <div className="flex flex-1 flex-col overflow-y-auto">
+      <PageHeader
+        sticky
+        title="Art Direction"
+        subtitle="Visual identity, geometry, and texture rules inherited by asset specs and generation prompts."
+        meta={
+          <div className="flex flex-wrap items-center gap-1.5">
+            {currentProject && <Chip>{currentProject.engine}</Chip>}
+            {styleGuide?.updated_at && (
+              <span className="text-xs text-stone">
+                Saved {new Date(styleGuide.updated_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              </span>
+            )}
+          </div>
+        }
+        actions={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isLoading}
+              onClick={() => currentProject && loadStyle(currentProject.id)}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
+              Reload
+            </Button>
+            <Button variant="primary" size="sm" disabled={isSaving} onClick={handleSave}>
               {saveSuccess ? (
                 <>
-                  <Check className="h-4 w-4" />
+                  <Check className="h-3.5 w-3.5" />
                   Saved
                 </>
               ) : (
                 <>
-                  <Save className={`h-4 w-4 ${isSaving ? "animate-spin" : ""}`} />
+                  <Save className={`h-3.5 w-3.5 ${isSaving ? "animate-spin" : ""}`} />
                   Save style guide
                 </>
               )}
-              </Button>
-              <Button
-                variant="secondary"
-                disabled={isLoading}
-                onClick={() => currentProject && loadStyle(currentProject.id)}
-              >
-                <RefreshCw className={`h-4 w-4 text-gold ${isLoading ? "animate-spin" : ""}`} />
-                Reload
-              </Button>
-            </>
-          }
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            {currentProject && <Chip>{currentProject.engine}</Chip>}
-            {currentProject && <Chip>{currentProject.stage}</Chip>}
-            {styleGuide?.updated_at && (
-              <span className="text-xs text-marble-dim">Last saved {new Date(styleGuide.updated_at).toLocaleString()}</span>
-            )}
-          </div>
-        </PageHero>
-      </div>
+            </Button>
+          </>
+        }
+      />
 
-      {/* Main Content Grid */}
-      <div className="mx-auto w-full max-w-7xl flex-1 space-y-6 p-8 pt-6">
-        {/* Row 1: Core Style & Forbidden Traits Banner */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Main Visual Description (2 cols) */}
-          <Card className="lg:col-span-2 ">
-            <CardHeader className="pb-3 border-b border-bronze/15">
-              <div className="flex items-center gap-2">
-                <Palette className="h-5 w-5 text-gold" />
-                <CardTitle className="engraved text-[13px] text-marble">
-                  Visual Identity & Aesthetic Direction
-                </CardTitle>
-              </div>
+      <div className="mx-auto w-full max-w-6xl space-y-6 p-6">
+        {/* Core Identity & Avoid */}
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+          <Card className="lg:col-span-2">
+            <CardHeader className="border-b border-white/[0.06] pb-3">
+              <CardTitle>Visual identity &amp; aesthetic direction</CardTitle>
             </CardHeader>
-            <CardContent className="p-6 space-y-4">
+            <CardContent className="space-y-3 pt-4">
               <p className="text-xs text-marble-dim">
-                High-level description of the artistic mood, historical context, lighting tone, and palette that guides all 3D generation prompts.
+                Artistic mood, setting, lighting tone, and palette guiding all prompts.
               </p>
               <textarea
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 rows={5}
-                placeholder="Describe your game's visual identity, lighting, color tone, architectural influences..."
-                className="field resize-none leading-relaxed"
+                placeholder="Describe visual identity, lighting, color palette, architectural influences…"
+                className="field resize-y leading-relaxed"
               />
-              <div className="flex flex-wrap gap-2 pt-1">
-                <span className="text-[11px] font-mono text-marble-dim/60 mr-1 self-center">Presets:</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-[11px] text-stone">Presets:</span>
                 {["Classical Roman Imperial", "Dark Fantasy Gothic", "Brutalist Sci-Fi", "Cel-Shaded Mythic"].map((preset) => (
                   <button
                     key={preset}
+                    type="button"
                     onClick={() => setDescription((prev) => (prev ? `${prev} Accentuated with ${preset}.` : preset))}
-                    className="text-[11px] px-2.5 py-1 rounded bg-obsidian border border-bronze/25 text-marble-dim hover:text-gold hover:border-gold/50 transition-colors"
+                    className="rounded-md border border-white/[0.08] bg-obsidian px-2.5 py-1 text-[11px] text-marble-dim transition-colors hover:border-white/20 hover:text-marble"
                   >
                     + {preset}
                   </button>
@@ -210,210 +199,129 @@ export default function ArtDirection() {
             </CardContent>
           </Card>
 
-          {/* Avoid / Negative Guidance (1 col) */}
-          <Card className="bg-obsidian-light/40 border-crimson/30 shadow-lg flex flex-col">
-            <CardHeader className="pb-3 border-b border-crimson/20 bg-crimson/5">
+          <Card className="flex flex-col border-crimson-light/20">
+            <CardHeader className="border-b border-white/[0.06] pb-3">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="h-5 w-5 text-crimson-light" />
-                <CardTitle className="engraved text-[13px] text-crimson-light">
-                  Forbidden Traits ("Avoid")
-                </CardTitle>
+                <ShieldAlert className="h-4 w-4 text-crimson-light" />
+                <CardTitle className="text-crimson-light">Forbidden traits (Avoid)</CardTitle>
               </div>
             </CardHeader>
-            <CardContent className="p-6 space-y-4 flex-1 flex flex-col">
+            <CardContent className="flex flex-1 flex-col space-y-3 pt-4">
               <p className="text-xs text-marble-dim">
-                Injected into negative prompts for local AI workers to strictly suppress anachronisms, bad topology, and clashing styles.
+                Appended automatically to negative prompts to suppress clashing styles and bad topology.
               </p>
               <textarea
                 value={avoid}
                 onChange={(e) => setAvoid(e.target.value)}
                 rows={5}
-                placeholder="e.g. low-poly flat shading, modern synthetic plastics, neon glow lines, anime proportions, floating unattached vertices..."
-                className="field flex-1 resize-none leading-relaxed border-crimson-light/30 focus:border-crimson-light"
-              />
-              <div className="text-[11px] font-mono text-crimson/80 flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-crimson inline-block" />
-                Appended automatically to every negative prompt
-              </div>
-            </CardContent>
-          </Card>
-        </div>
-
-        {/* Row 2: 4 Pillars of Asset Specification */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* Geometry Rules */}
-          <Card className="bg-obsidian-light/40 border-bronze/30">
-            <CardHeader className="pb-3 border-b border-bronze/15">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Box className="h-5 w-5 text-gold" />
-                  <CardTitle className="text-sm font-bold uppercase tracking-wider text-marble">
-                    Geometry Standards & Polycounts
-                  </CardTitle>
-                </div>
-                <span className="text-[11px] font-mono text-stone">Topology</span>
-              </div>
-            </CardHeader>
-            <CardContent className="p-5 space-y-3">
-              <p className="text-xs text-marble-dim">
-                Requirements for manifoldness, edge bevels, silhouette readability, and polygon targets per category.
-              </p>
-              <textarea
-                value={geometry}
-                onChange={(e) => setGeometry(e.target.value)}
-                rows={4}
-                className="field resize-none leading-relaxed"
-              />
-            </CardContent>
-          </Card>
-
-          {/* Texture Principles */}
-          <Card className="bg-obsidian-light/40 border-bronze/30">
-            <CardHeader className="pb-3 border-b border-bronze/15">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-5 w-5 text-gold" />
-                  <CardTitle className="text-sm font-bold uppercase tracking-wider text-marble">
-                    Texture & Material Principles
-                  </CardTitle>
-                </div>
-                <span className="text-[11px] font-mono text-stone">PBR Standards</span>
-              </div>
-            </CardHeader>
-            <CardContent className="p-5 space-y-3">
-              <p className="text-xs text-marble-dim">
-                PBR map layout (Albedo, Roughness, Metallic, Normal, AO), surface weathering, edge scratches, and resolution budgets.
-              </p>
-              <textarea
-                value={textures}
-                onChange={(e) => setTextures(e.target.value)}
-                rows={4}
-                className="field resize-none leading-relaxed"
-              />
-            </CardContent>
-          </Card>
-
-          {/* Character Rules */}
-          <Card className="bg-obsidian-light/40 border-bronze/30">
-            <CardHeader className="pb-3 border-b border-bronze/15">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sliders className="h-5 w-5 text-gold" />
-                  <CardTitle className="text-sm font-bold uppercase tracking-wider text-marble">
-                    Character Silhouettes & Armor
-                  </CardTitle>
-                </div>
-                <span className="text-[11px] font-mono text-stone">Anatomy & Silhouettes</span>
-              </div>
-            </CardHeader>
-            <CardContent className="p-5 space-y-3">
-              <p className="text-xs text-marble-dim">
-                Proportions, costume hierarchy, military ranks, fabrics, crests, and footwear rules for humanoids and creatures.
-              </p>
-              <textarea
-                value={characters}
-                onChange={(e) => setCharacters(e.target.value)}
-                rows={4}
-                className="field resize-none leading-relaxed"
-              />
-            </CardContent>
-          </Card>
-
-          {/* Environment Rules */}
-          <Card className="bg-obsidian-light/40 border-bronze/30">
-            <CardHeader className="pb-3 border-b border-bronze/15">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Eye className="h-5 w-5 text-gold" />
-                  <CardTitle className="text-sm font-bold uppercase tracking-wider text-marble">
-                    Environment & Architecture Motifs
-                  </CardTitle>
-                </div>
-                <span className="text-[11px] font-mono text-stone">World Building</span>
-              </div>
-            </CardHeader>
-            <CardContent className="p-5 space-y-3">
-              <p className="text-xs text-marble-dim">
-                Architectural orders (Doric/Corinthian), masonry styles, modularity, vegetation species, and plaza compositions.
-              </p>
-              <textarea
-                value={environment}
-                onChange={(e) => setEnvironment(e.target.value)}
-                rows={4}
-                className="field resize-none leading-relaxed"
+                placeholder="e.g. flat low-poly shading, synthetic plastics, neon lines, anime proportions…"
+                className="field flex-1 resize-y leading-relaxed"
               />
             </CardContent>
           </Card>
         </div>
 
-        {/* Row 3: Reference Image Gallery */}
-        <Card className="">
-          <CardHeader className="p-6 border-b border-bronze/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <ImageIcon className="h-5 w-5 text-gold" />
-                <CardTitle className="engraved text-[13px] text-marble">
-                  Reference Visual Gallery ({filteredRefs.length})
-                </CardTitle>
-              </div>
-              <p className="text-xs text-marble-dim mt-1">
-                Session moodboard: not saved yet and not used by generation
-              </p>
-            </div>
+        {/* 4 Asset Pillars */}
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+          {[
+            {
+              title: "Geometry standards & polycounts",
+              tag: "Topology",
+              hint: "Manifoldness, bevels, silhouette readability, and triangle budgets.",
+              value: geometry,
+              onChange: setGeometry,
+            },
+            {
+              title: "Texture & material principles",
+              tag: "PBR",
+              hint: "Albedo/Roughness/Metallic/Normal layout, weathering, and resolution targets.",
+              value: textures,
+              onChange: setTextures,
+            },
+            {
+              title: "Character silhouettes & attire",
+              tag: "Characters",
+              hint: "Proportions, armor/costume hierarchy, fabrics, and focal details.",
+              value: characters,
+              onChange: setCharacters,
+            },
+            {
+              title: "Environment & architecture motifs",
+              tag: "World",
+              hint: "Architectural orders, masonry, modularity, foliage, and prop rhythm.",
+              value: environment,
+              onChange: setEnvironment,
+            },
+          ].map((pillar) => (
+            <Card key={pillar.title}>
+              <CardHeader className="flex flex-row items-center justify-between border-b border-white/[0.06] pb-3">
+                <CardTitle>{pillar.title}</CardTitle>
+                <span className="font-mono text-[11px] text-stone">{pillar.tag}</span>
+              </CardHeader>
+              <CardContent className="space-y-2.5 pt-4">
+                <p className="text-xs text-marble-dim">{pillar.hint}</p>
+                <textarea
+                  value={pillar.value}
+                  onChange={(e) => pillar.onChange(e.target.value)}
+                  rows={4}
+                  className="field resize-y leading-relaxed"
+                />
+              </CardContent>
+            </Card>
+          ))}
+        </div>
 
-            <div className="flex items-center gap-3">
-              {/* Tag Filters */}
-              <div className="flex bg-obsidian rounded border border-bronze/30 p-0.5">
+        {/* Collapsible Session Moodboard (keeps unfinished feature out of the way by default) */}
+        <details className="panel group overflow-hidden">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-3.5 text-sm font-medium text-marble transition-colors hover:bg-white/[0.02]">
+            <span className="flex items-center gap-2">
+              <ImageIcon className="h-4 w-4 text-stone" />
+              Session moodboard ({references.length})
+              <span className="text-xs font-normal text-stone">Temporary — not persisted yet</span>
+            </span>
+            <ChevronDown className="h-4 w-4 text-stone transition-transform group-open:rotate-180" />
+          </summary>
+
+          <div className="space-y-4 border-t border-white/[0.06] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-1 rounded-md border border-white/[0.08] bg-obsidian p-0.5">
                 {["All", "Characters", "Architecture", "Weapons", "Environment", "Textures"].map((tag) => (
                   <button
                     key={tag}
+                    type="button"
                     onClick={() => setActiveRefTag(tag)}
-                    className={`px-3 py-1 rounded text-xs font-semibold tracking-wider transition-colors ${
+                    className={`rounded px-2.5 py-1 text-xs transition-colors ${
                       activeRefTag === tag
-                        ? "bg-gold text-obsidian"
+                        ? "bg-white/[0.1] font-medium text-marble"
                         : "text-marble-dim hover:text-marble"
                     }`}
                   >
-                    {tag.toUpperCase()}
+                    {tag}
                   </button>
                 ))}
               </div>
-
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setIsAddingRef(!isAddingRef)}
-                className="border-gold/40 text-gold hover:bg-gold/10"
-              >
-                <Plus className="h-4 w-4 mr-1.5" />
-                Add Reference
+              <Button variant="secondary" size="sm" onClick={() => setIsAddingRef(!isAddingRef)}>
+                <Plus className="h-3.5 w-3.5" /> Add reference
               </Button>
             </div>
-          </CardHeader>
 
-          <CardContent className="p-6 space-y-6">
-            {/* Add Reference Collapsible Form */}
             {isAddingRef && (
-              <div className="p-5 bg-obsidian border border-gold/40 rounded-lg space-y-4 animate-in fade-in">
-                <h4 className="text-sm font-bold text-gold uppercase tracking-wider flex items-center gap-2">
-                  <Plus className="h-4 w-4" /> Add Reference Image
-                </h4>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="engraved text-[10px] text-marble-dim">Title</label>
+              <div className="space-y-3 rounded-md border border-white/10 bg-obsidian p-4">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-marble-dim">Title</label>
                     <Input
                       placeholder="e.g. Imperial Forum Arch"
                       value={newRefTitle}
                       onChange={(e) => setNewRefTitle(e.target.value)}
-                      className="bg-obsidian-lighter border-bronze/30"
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="engraved text-[10px] text-marble-dim">Category Tag</label>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-marble-dim">Category</label>
                     <select
                       value={newRefTag}
                       onChange={(e) => setNewRefTag(e.target.value as any)}
-                      className="field h-10"
+                      className="field h-9"
                     >
                       <option value="Characters">Characters</option>
                       <option value="Architecture">Architecture</option>
@@ -422,78 +330,69 @@ export default function ArtDirection() {
                       <option value="Textures">Textures</option>
                     </select>
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="engraved text-[10px] text-marble-dim">Image URL</label>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-marble-dim">Image URL</label>
                     <Input
                       placeholder="https://..."
                       value={newRefUrl}
                       onChange={(e) => setNewRefUrl(e.target.value)}
-                      className="bg-obsidian-lighter border-bronze/30"
                     />
                   </div>
                 </div>
-                <div className="space-y-1.5">
-                  <label className="engraved text-[10px] text-marble-dim">Key Notes for Prompts</label>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-marble-dim">Notes</label>
                   <Input
-                    placeholder="Specific design notes, materials, lighting details to extract..."
+                    placeholder="Materials, lighting, silhouette notes…"
                     value={newRefNotes}
                     onChange={(e) => setNewRefNotes(e.target.value)}
-                    className="bg-obsidian-lighter border-bronze/30"
                   />
                 </div>
-                <div className="flex justify-end gap-2 pt-2">
+                <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="sm" onClick={() => setIsAddingRef(false)}>
                     Cancel
                   </Button>
                   <Button variant="primary" size="sm" onClick={handleAddReference} disabled={!newRefTitle.trim()}>
-                    Save Reference
+                    Add
                   </Button>
                 </div>
               </div>
             )}
 
-            {/* Gallery Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
-              {filteredRefs.map((ref) => (
-                <div
-                  key={ref.id}
-                  className="group relative bg-obsidian rounded-lg border border-bronze/25 overflow-hidden hover:border-gold/60 transition-all hover:shadow-[0_4px_16px_rgba(212,175,55,0.15)] flex flex-col"
-                >
-                  <div className="aspect-[4/3] bg-obsidian-lighter relative overflow-hidden">
-                    <img
-                      src={ref.url}
-                      alt={ref.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      onError={(e) => {
-                        // Fallback image icon on broken URL
-                        (e.target as HTMLElement).style.display = "none";
-                      }}
-                    />
-                    <div className="absolute top-2 left-2">
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-obsidian/85 text-gold border border-gold/40">
-                        {ref.tag.toUpperCase()}
-                      </span>
+            {filteredRefs.length > 0 && (
+              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+                {filteredRefs.map((ref) => (
+                  <div
+                    key={ref.id}
+                    className="group relative flex flex-col overflow-hidden rounded-md border border-white/[0.08] bg-obsidian"
+                  >
+                    <div className="relative aspect-[4/3] overflow-hidden bg-obsidian-lighter">
+                      <img
+                        src={ref.url}
+                        alt={ref.title}
+                        className="h-full w-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLElement).style.display = "none";
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveReference(ref.id)}
+                        className="absolute right-1.5 top-1.5 rounded bg-obsidian/80 p-1 text-marble-dim opacity-0 transition-opacity hover:text-crimson-light group-hover:opacity-100"
+                        title="Remove reference"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                    <button
-                      onClick={() => handleRemoveReference(ref.id)}
-                      className="absolute top-2 right-2 p-1.5 rounded bg-obsidian/80 text-marble-dim hover:text-crimson-light opacity-0 group-hover:opacity-100 transition-opacity"
-                      title="Remove reference"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="p-3 flex-1 flex flex-col justify-between">
-                    <div>
-                      <h4 className="text-xs font-bold text-marble truncate">{ref.title}</h4>
-                      <p className="text-[11px] text-marble-dim/80 line-clamp-2 mt-1">{ref.notes}</p>
+                    <div className="p-2.5">
+                      <div className="truncate text-xs font-medium text-marble">{ref.title}</div>
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-stone">{ref.notes}</p>
                     </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
+                ))}
+              </div>
+            )}
+          </div>
+        </details>
       </div>
     </div>
   );

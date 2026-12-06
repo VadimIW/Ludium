@@ -1,0 +1,198 @@
+"""Ludium's single-image geometry worker HTTP API."""
+
+import io
+import logging
+import os
+from pathlib import Path
+import secrets
+from threading import Lock, Semaphore
+from uuid import uuid4
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel
+
+from .checkpoints import (
+    DIRECT3D, DIRECT3D_REVISION, DINO2, DINO2_REVISION, DINO3, DINO3_REVISION,
+    VEC_SHAPE, VEC_SHAPE_REVISION, ensure_checkpoints, model_ready,
+)
+from .generation import Cancelled, Supervisor, gpu_status
+
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+app = FastAPI(title="Ludium Geometry Worker")
+runner = Supervisor()
+slot = Semaphore(1)
+OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/outputs"))
+TIMEOUT = int(os.environ.get("GENERATION_TIMEOUT_SECS", "1200"))
+TARGET_FACES = int(os.environ.get("DIRECT3D_TARGET_FACES", "100000"))
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+ACTIVE = ("queued", "downloading_model", "running")
+
+
+class Job(BaseModel):
+    job_id: str
+    status: str = "queued"
+    progress: float = 0
+    seed: int
+    model_name: str = DIRECT3D
+    model_revision: str = DIRECT3D_REVISION
+    result_url: str | None = None
+    error: str | None = None
+    generation_parameters: dict
+
+
+jobs: dict[str, Job] = {}
+jobs_lock = Lock()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_loaded": runner.loaded, **gpu_status()}
+
+
+@app.get("/status")
+def status():
+    with jobs_lock:
+        active_jobs = sum(job.status in ACTIVE for job in jobs.values())
+    return {**health(), "status": "running", "model_name": DIRECT3D, "model_revision": DIRECT3D_REVISION,
+            "model_downloaded": model_ready(), "active_jobs": active_jobs,
+            "coarse_model": VEC_SHAPE, "resolution": 512}
+
+
+@app.post("/model/load")
+def load_models():
+    try:
+        ensure_checkpoints()
+    except Exception as exc:
+        raise HTTPException(502, f"Model download failed: {exc}") from exc
+    return {"status": "ok", "message": "Geometry checkpoints cached", "model_loaded": runner.loaded}
+
+
+@app.post("/model/unload")
+def unload_models():
+    if runner.loaded:
+        raise HTTPException(409, "Cancel the running geometry job to release its GPU memory")
+    return {"status": "ok", "model_loaded": False}
+
+
+def _run(job: Job, image: Image.Image):
+    with slot:
+        temporary = OUTPUT_DIR / f"{job.job_id}.partial.glb"
+        final = OUTPUT_DIR / f"{job.job_id}.glb"
+
+        def begin(status: str) -> bool:
+            with jobs_lock:
+                if job.status == "cancelled":
+                    return False
+                job.status = status
+                return True
+
+        def cancelled() -> bool:
+            with jobs_lock:
+                return job.status == "cancelled"
+
+        def progress(value, stage):
+            with jobs_lock:
+                if job.status == "running":
+                    job.progress = max(job.progress, min(value, 0.99))
+                    log.info("%s %s %.0f%%", job.job_id, stage, 100 * job.progress)
+
+        try:
+            if not begin("downloading_model"):
+                return
+            ensure_checkpoints()
+            if not begin("running"):
+                return
+            progress(0.02, "starting")
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            count = runner.run(job.job_id, image, temporary, job.seed, job.generation_parameters, TIMEOUT,
+                               cancelled, progress)
+            with jobs_lock:
+                if job.status != "cancelled":
+                    temporary.replace(final)
+                    job.generation_parameters["triangles"] = count
+                    job.result_url = f"/jobs/{job.job_id}/result"
+                    job.progress = 1
+                    job.status = "completed"
+        except Cancelled:
+            with jobs_lock:
+                job.status = "cancelled"
+        except Exception as exc:
+            with jobs_lock:
+                if job.status != "cancelled":
+                    log.exception("Geometry job %s failed", job.job_id)
+                    job.error = str(exc)
+                    job.status = "failed"
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@app.post("/generate/image-to-3d", response_model=Job)
+async def generate(background: BackgroundTasks, image: UploadFile = File(...),
+                   seed: int | None = Form(None, ge=0, le=2**32 - 1), output_format: str = Form("glb"),
+                   num_steps: int = Form(15, ge=1, le=50), guidance_scale: float = Form(4.0, ge=0, le=20)):
+    if output_format.lower() != "glb":
+        raise HTTPException(400, "The geometry worker exports GLB")
+    data = await image.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Reference images must be at most 20 MiB")
+    try:
+        with Image.open(io.BytesIO(data)) as decoded:
+            if max(decoded.size) > 8192:
+                raise HTTPException(413, "Reference images must be at most 8192 pixels per side")
+            # Keep camera orientation and palette transparency in the input passed to the subprocess.
+            oriented = ImageOps.exif_transpose(decoded)
+            source = oriented.convert("RGBA" if "A" in oriented.getbands() or "transparency" in oriented.info else "RGB")
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+        raise HTTPException(400, "Invalid reference image") from exc
+
+    job = Job(job_id=str(uuid4()), seed=seed if seed is not None else secrets.randbits(32), generation_parameters={
+        "mode": "image_to_3d", "coarse_model": VEC_SHAPE, "coarse_model_revision": VEC_SHAPE_REVISION,
+        "coarse_num_latents": 4096, "coarse_num_steps": 50, "coarse_guidance_scale": 5.0,
+        "coarse_encoder": DINO2, "coarse_encoder_revision": DINO2_REVISION,
+        "image_encoder": DINO3, "image_encoder_revision": DINO3_REVISION,
+        "resolution": 512, "num_steps": num_steps, "guidance_scale": guidance_scale, "max_tokens": 75000,
+        "target_faces": TARGET_FACES,
+    })
+    with jobs_lock:
+        jobs[job.job_id] = job
+    background.add_task(_run, job, source)
+    return job
+
+
+@app.get("/jobs/{job_id}", response_model=Job)
+def get_job(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Geometry job not found")
+        return job.model_copy(deep=True)
+
+
+@app.get("/jobs/{job_id}/result")
+def get_result(job_id: str):
+    job = get_job(job_id)
+    if job.status != "completed":
+        raise HTTPException(409, f"Geometry job is {job.status}")
+    path = OUTPUT_DIR / f"{job_id}.glb"
+    if not path.is_file():
+        raise HTTPException(404, "Geometry result not found")
+    return FileResponse(path, media_type="model/gltf-binary", filename=path.name)
+
+
+@app.delete("/jobs/{job_id}")
+def cancel(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Geometry job not found")
+        should_cancel = job.status in ACTIVE
+        if should_cancel:
+            job.status = "cancelled"
+        status = job.status
+    if should_cancel:
+        runner.cancel(job_id)
+    return {"status": status}
