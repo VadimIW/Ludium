@@ -394,11 +394,13 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
       {viewSets.map(([jobId, views]) => {
         const complete = REFERENCE_VIEWS.every((view) => views.some((r) => r.view === view && r.status !== "Rejected"));
         const approved = complete && views.every((r) => r.status === "Approved");
+        const orthographic = views.every((r) => r.prompt.includes("\nOrthographic cameras follow one geometry guide."));
+        const setName = orthographic ? "Orthographic views" : "Six-view set";
         return (
-          <section key={jobId} className="space-y-2 border-t border-white/[0.08] pt-3" aria-label="Six-view reference set">
+          <section key={jobId} className="space-y-2 border-t border-white/[0.08] pt-3" aria-label={setName}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-marble">
-                {approved ? "Front view selected for 3D" : "Six-view set"}
+                {approved ? "Front view selected for 3D" : setName}
               </span>
               {!approved && (
                 <Button type="button" size="sm" variant="secondary" disabled={!complete || busyId !== null || generationBusy}
