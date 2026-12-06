@@ -278,7 +278,9 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
       {isGenerating && referenceJob && (
         <div className="space-y-1.5">
           <div className="flex justify-between font-mono text-[11px]">
-            <span className="text-gold-light">{referenceJob.status}</span>
+            <span className="text-gold-light">
+              {referenceJob.status === "GeneratingGeometry" ? "Building camera guides…" : referenceJob.status}
+            </span>
             <span className="text-marble-dim">{Math.round(referenceJob.progress * 100)}%</span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-obsidian-lighter">
@@ -331,7 +333,7 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
                     {!rejected && (
                       <button
                         type="button"
-                        title="Generate six views from this image"
+                        title="Generate six orthographic views from this image"
                         aria-label="Generate six views from this image"
                         disabled={generationBusy}
                         onClick={() => generateViews(ref)}

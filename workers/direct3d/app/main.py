@@ -9,7 +9,7 @@ from threading import Lock, Semaphore
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
 
@@ -25,10 +25,12 @@ log = logging.getLogger(__name__)
 app = FastAPI(title="Ludium Geometry Worker")
 runner = Supervisor()
 slot = Semaphore(1)
+guide_slot = Semaphore(1)
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/outputs"))
 TIMEOUT = int(os.environ.get("GENERATION_TIMEOUT_SECS", "1200"))
 TARGET_FACES = int(os.environ.get("DIRECT3D_TARGET_FACES", "100000"))
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_GUIDE_MESH_BYTES = 32 * 1024 * 1024
 ACTIVE = ("queued", "downloading_model", "running")
 
 
@@ -130,14 +132,8 @@ def _run(job: Job, image: Image.Image):
             temporary.unlink(missing_ok=True)
 
 
-@app.post("/generate/image-to-3d", response_model=Job)
-async def generate(background: BackgroundTasks, image: UploadFile = File(...),
-                   seed: int | None = Form(None, ge=0, le=2**32 - 1), output_format: str = Form("glb"),
-                   num_steps: int = Form(15, ge=1, le=50), guidance_scale: float = Form(4.0, ge=0, le=20)):
-    if output_format.lower() != "glb":
-        raise HTTPException(400, "The geometry worker exports GLB")
-    data = await image.read(MAX_IMAGE_BYTES + 1)
-    if len(data) > MAX_IMAGE_BYTES:
+def _read_image(data: bytes) -> Image.Image:
+    if not 1 <= len(data) <= MAX_IMAGE_BYTES:
         raise HTTPException(413, "Reference images must be at most 20 MiB")
     try:
         with Image.open(io.BytesIO(data)) as decoded:
@@ -145,22 +141,55 @@ async def generate(background: BackgroundTasks, image: UploadFile = File(...),
                 raise HTTPException(413, "Reference images must be at most 8192 pixels per side")
             # Keep camera orientation and palette transparency in the input passed to the subprocess.
             oriented = ImageOps.exif_transpose(decoded)
-            source = oriented.convert("RGBA" if "A" in oriented.getbands() or "transparency" in oriented.info else "RGB")
+            return oriented.convert("RGBA" if "A" in oriented.getbands() or "transparency" in oriented.info else "RGB")
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
         raise HTTPException(400, "Invalid reference image") from exc
 
-    job = Job(job_id=str(uuid4()), seed=seed if seed is not None else secrets.randbits(32), generation_parameters={
-        "mode": "image_to_3d", "coarse_model": VEC_SHAPE, "coarse_model_revision": VEC_SHAPE_REVISION,
+
+@app.post("/generate/image-to-3d", response_model=Job)
+async def generate(background: BackgroundTasks, image: UploadFile = File(...),
+                   seed: int | None = Form(None, ge=0, le=2**32 - 1), output_format: str = Form("glb"),
+                   num_steps: int = Form(15, ge=1, le=50), guidance_scale: float = Form(4.0, ge=0, le=20),
+                   coarse_only: bool = Form(False)):
+    if output_format.lower() != "glb":
+        raise HTTPException(400, "The geometry worker exports GLB")
+    source = _read_image(await image.read(MAX_IMAGE_BYTES + 1))
+
+    parameters = {
+        "mode": "coarse_mesh" if coarse_only else "image_to_3d",
+        "coarse_model": VEC_SHAPE, "coarse_model_revision": VEC_SHAPE_REVISION,
         "coarse_num_latents": 4096, "coarse_num_steps": 50, "coarse_guidance_scale": 5.0,
         "coarse_encoder": DINO2, "coarse_encoder_revision": DINO2_REVISION,
-        "image_encoder": DINO3, "image_encoder_revision": DINO3_REVISION,
-        "resolution": 512, "num_steps": num_steps, "guidance_scale": guidance_scale, "max_tokens": 75000,
-        "target_faces": TARGET_FACES,
-    })
+        "target_faces": 100000 if coarse_only else TARGET_FACES,
+    }
+    if not coarse_only:
+        parameters.update(image_encoder=DINO3, image_encoder_revision=DINO3_REVISION,
+                          resolution=512, num_steps=num_steps, guidance_scale=guidance_scale, max_tokens=75000)
+    job = Job(job_id=str(uuid4()), seed=seed if seed is not None else secrets.randbits(32),
+              model_name=VEC_SHAPE if coarse_only else DIRECT3D,
+              model_revision=VEC_SHAPE_REVISION if coarse_only else DIRECT3D_REVISION,
+              generation_parameters=parameters)
     with jobs_lock:
         jobs[job.job_id] = job
     background.add_task(_run, job, source)
     return job
+
+
+@app.post("/render/view-guides")
+def view_guides(mesh: UploadFile = File(...), image: UploadFile = File(...)):
+    from .generation import _foreground
+    from .view_guides import render_guides
+
+    with guide_slot:
+        glb = mesh.file.read(MAX_GUIDE_MESH_BYTES + 1)
+        if not 1 <= len(glb) <= MAX_GUIDE_MESH_BYTES:
+            raise HTTPException(413, "The guide mesh must be a GLB of at most 32 MiB")
+        source = _read_image(image.file.read(MAX_IMAGE_BYTES + 1))
+        try:
+            bundle = render_guides(glb, _foreground(source))
+        except (ValueError, IndexError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return Response(bundle, media_type="application/zip")
 
 
 @app.get("/jobs/{job_id}", response_model=Job)

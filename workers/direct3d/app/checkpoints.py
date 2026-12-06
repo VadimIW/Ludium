@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import stat
 from threading import Lock
 
 
@@ -28,6 +29,7 @@ class Snapshot:
     revision: str
     files: dict[str, int]
     hashes: dict[str, str]
+    verify_on_reuse: bool = False
 
     @property
     def path(self) -> Path:
@@ -37,24 +39,65 @@ class Snapshot:
     def marker(self) -> Path:
         return self.path / f".verified-{self.revision}"
 
+    def has_symbolic_links(self) -> bool:
+        paths = [self.path, self.marker]
+        for name in self.files:
+            path = self.path
+            paths.append(path)
+            for part in Path(name).parts:
+                path /= part
+                paths.append(path)
+        return any(path.is_symlink() for path in paths)
+
     def files_present(self) -> bool:
         try:
-            return all((self.path / name).stat().st_size == size for name, size in self.files.items())
+            if not stat.S_ISDIR(self.path.lstat().st_mode):
+                return False
+            for name, size in self.files.items():
+                path = self.path / name
+                parent = self.path
+                for part in Path(name).parts[:-1]:
+                    parent /= part
+                    if not stat.S_ISDIR(parent.lstat().st_mode):
+                        return False
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                    return False
+            return True
         except OSError:
             return False
 
     def ready(self) -> bool:
-        return self.marker.is_file() and self.files_present()
+        try:
+            return stat.S_ISREG(self.marker.lstat().st_mode) and self.files_present()
+        except OSError:
+            return False
 
     def verify(self) -> None:
         if not self.files_present():
             raise RuntimeError(f"Incomplete model snapshot for {self.source}")
         for name, expected in self.hashes.items():
-            with (self.path / name).open("rb") as file:
-                actual = hashlib.file_digest(file, "sha256").hexdigest()
+            path = self.path / name
+            try:
+                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(descriptor, "rb") as file:
+                    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                        raise RuntimeError(f"Checkpoint is not a regular file for {self.source}/{name}")
+                    actual = hashlib.file_digest(file, "sha256").hexdigest()
+            except OSError as exc:
+                raise RuntimeError(f"Cannot safely verify checkpoint for {self.source}/{name}") from exc
             if actual != expected:
                 raise RuntimeError(f"Checkpoint checksum mismatch for {self.source}/{name}")
-        self.marker.touch()
+        try:
+            marker_info = self.marker.lstat()
+        except FileNotFoundError:
+            marker_info = None
+        if marker_info is not None and not stat.S_ISREG(marker_info.st_mode):
+            self.marker.unlink()
+            marker_info = None
+        if marker_info is None:
+            with self.marker.open("xb"):
+                pass
 
 
 SNAPSHOTS = (
@@ -75,7 +118,11 @@ SNAPSHOTS = (
     }, {"model.safetensors": "399fba97a95f22c36834418bc69373364a99af3a1153da1c0fb31db567c92e23"}),
     Snapshot("dinov3", DINO3_SOURCE, DINO3_SOURCE_REVISION, {
         "config.json": 744, "model.safetensors": 3362432800, "LICENSE.md": 7503,
-    }, {"model.safetensors": "3e1d4d18b9bfa9f28fad8e9de6a783f1313532d3460efa4cd0b12521d81d1a4d"}),
+    }, {
+        "config.json": "35770e98e425c9383534bcbfa7f3b7a3cb1d943f6d26a37d7d19fea0735eab57",
+        "model.safetensors": "3e1d4d18b9bfa9f28fad8e9de6a783f1313532d3460efa4cd0b12521d81d1a4d",
+        "LICENSE.md": "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e",
+    }, verify_on_reuse=True),
 )
 
 _download_lock = Lock()
@@ -86,11 +133,11 @@ def model_ready() -> bool:
 
 
 def ensure_checkpoints() -> None:
-    from huggingface_hub import snapshot_download
-
     with _download_lock:
         for snapshot in SNAPSHOTS:
-            if snapshot.ready():
+            if snapshot.has_symbolic_links():
+                raise RuntimeError(f"Refusing symbolic links in the {snapshot.source} model cache")
+            if snapshot.ready() and not snapshot.verify_on_reuse:
                 continue
             if snapshot.files_present():
                 try:
@@ -102,6 +149,8 @@ def ensure_checkpoints() -> None:
             else:
                 force_download = snapshot.marker.is_file()
                 snapshot.marker.unlink(missing_ok=True)
+            from huggingface_hub import snapshot_download
+
             snapshot_download(snapshot.source, revision=snapshot.revision, local_dir=snapshot.path,
                               allow_patterns=list(snapshot.files), token=False, force_download=force_download)
             snapshot.verify()

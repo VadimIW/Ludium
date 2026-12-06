@@ -18,7 +18,7 @@ from .models import (
     ModelActionResponse,
     StatusResponse,
 )
-from .views import CANONICAL_VIEWS, FLUX_VIEW_SIZE
+from .views import CANONICAL_VIEWS, FLUX_VIEW_SIZE, read_camera_guides
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -94,6 +94,7 @@ async def get_status():
         vram_used_mb=gpu_info["vram_used_mb"],
         free_vram_mb=gpu_info["free_vram_mb"],
         supports_views=_supports_views(),
+        supports_guided_views=config.FLUX2_KLEIN_ENABLED,
     )
 
 
@@ -210,14 +211,22 @@ async def generate_views(
             status_code=422,
             detail=f"View must be one of: {', '.join(CANONICAL_VIEWS)}",
         )
-    limit = 20 * 1024 * 1024
-    source_image = bytearray()
+    guided = request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/zip"
+    if guided and not config.FLUX2_KLEIN_ENABLED:
+        raise HTTPException(422, "This worker cannot use orthographic camera guides")
+    limit_mib = 25 if guided else 20
+    limit = limit_mib * 1024 * 1024
+    payload = bytearray()
     async for chunk in request.stream():
-        if len(source_image) + len(chunk) > limit:
-            raise HTTPException(status_code=400, detail="Source image must be between 1 byte and 20 MiB")
-        source_image += chunk
-    if not source_image:
-        raise HTTPException(status_code=400, detail="Source image must be between 1 byte and 20 MiB")
+        if len(payload) + len(chunk) > limit:
+            raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
+        payload += chunk
+    if not payload:
+        raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
+    try:
+        guides = read_camera_guides(bytes(payload)) if guided else None
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
     seed = seed if seed is not None else random.randint(0, 2**31 - 1)
     requested_views = (view,) if view is not None else CANONICAL_VIEWS
     seeds = [seed] * len(requested_views)
@@ -230,10 +239,12 @@ async def generate_views(
         model_name=config.IMAGE_MODEL_ID,
         model_revision=_model_revision(),
         views=requested_views,
+        generation_parameters={"camera_guides": "orthographic_mesh"} if guided else {},
     )
     jobs[job.job_id] = job
     params = {
-        "source_image": bytes(source_image),
+        "source_image": None if guided else bytes(payload),
+        "camera_guides": guides,
         "seeds": seeds,
         "width": FLUX_VIEW_SIZE,
         "height": FLUX_VIEW_SIZE,

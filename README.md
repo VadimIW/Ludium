@@ -112,7 +112,8 @@ docker compose -f docker/docker-compose.yml up -d direct3d flux2_klein
 
 Model weights are cached in persistent Docker volumes. The geometry cache takes about 26 GiB
 and includes the pinned VecShape, Direct3D-V3, DINOv2 and DINOv3 checkpoints. The worker
-verifies each weight file by SHA-256 and caches the DINOv3 license beside its weights.
+rechecks the DINOv3 weights, configuration and license by SHA-256 before use. The geometry
+and FLUX workers pin Transformers 5.26 and load local weights in Safetensors format.
 The stages use the GPU one at a time. The tested 512 pipeline fits an RTX 4080 with 16 GiB of VRAM.
 Direct3D-V3 512 exports mesh geometry. Texture and material preparation is a separate step.
 
@@ -124,11 +125,11 @@ curl -X POST http://127.0.0.1:8001/model/load
 
 ### Six-view concept references
 
-FLUX.2 Klein edits the same concept image separately for the front, back, left, right,
-top and bottom views. The worker produces six 768 px images in one job. Each edit uses
-a camera-direction prompt and the original concept as an image reference. Ludium labels
-and approves the views as a set. Direct3D-V3 currently uses the approved front view as its
-image condition and generates the coarse mesh from it with VecShape.
+The built-in workers produce front, back, left, right, top and bottom as six 768 px
+orthographic views of one aligned mesh. Ludium reuses a generated GLB from the selected
+concept or builds a VecShape guide on demand. FLUX.2 Klein refines the material colors
+inside each rendered silhouette. A single-view regeneration reuses its set's camera guides.
+Direct3D-V3 uses the front image if you approve the six-view set as your reference.
 
 Leave **Six-view image worker override** blank to use the **Reference image worker**.
 Enter a separate address to use another compatible view worker. For example, the optional

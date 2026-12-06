@@ -229,6 +229,10 @@ async fn drive_generation(
     seed: Option<i64>,
 ) -> std::result::Result<(), RunError> {
     let reference_path = Path::new(&reference.file_path);
+    let bytes = tokio::fs::read(reference_path).await.map_err(LudiumError::from)?;
+    let name = reference_path.file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "reference.png".into());
     // 1. Wait for the GPU (another generation or an LLM inference may hold it)
     let lease = wait_for_gpu(state, job_id).await?;
 
@@ -237,7 +241,7 @@ async fn drive_generation(
     let worker_result = state
         .gpu_scheduler
         .run_exclusive_3d(&lease, llm.provider.as_ref(), &llm.model, async {
-            Ok(run_on_worker(state, job_id, reference_path, seed).await)
+            Ok(run_on_worker(state, job_id, bytes, &name, seed, false).await)
         })
         .await;
     drop(lease);
@@ -340,12 +344,27 @@ async fn drive_generation(
     Ok(())
 }
 
+/// Builds the mesh needed for camera guides when the concept has no matching generated GLB.
+/// The reference job holds the GPU lease for both the coarse mesh and the image worker.
+pub(crate) async fn coarse_view_mesh(
+    state: &AppState,
+    job_id: Uuid,
+    image: Vec<u8>,
+    seed: Option<i64>,
+) -> std::result::Result<Vec<u8>, RunError> {
+    let required = state.gpu_scheduler.config().await.default_geometry_vram_mb;
+    state.gpu_scheduler.check_admission(required, 0).await?;
+    Ok(run_on_worker(state, job_id, image, "reference.png", seed, true).await?.glb)
+}
+
 /// Submits the selected reference to the 3D worker and follows the job to completion.
 async fn run_on_worker(
     state: &AppState,
     job_id: Uuid,
-    reference_path: &Path,
+    bytes: Vec<u8>,
+    name: &str,
     seed: Option<i64>,
+    coarse_only: bool,
 ) -> std::result::Result<WorkerOutput, RunError> {
     let bridge = &state.docker_bridge;
     let worker_url = bridge.config.geometry_url.clone();
@@ -359,15 +378,10 @@ async fn run_on_worker(
                  docker compose -f docker/docker-compose.yml up -d direct3d"
             ))
         })?;
-    let bytes = tokio::fs::read(reference_path).await.map_err(LudiumError::from)?;
-    let name = reference_path.file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| "reference.png".into());
-
     if is_cancelled(state, job_id).await? {
         return Err(RunError::Cancelled);
     }
-    let submitted = bridge.geometry_generate_image_to_3d(bytes, &name, seed).await?;
+    let submitted = bridge.geometry_generate_image_to_3d(bytes, name, seed, coarse_only).await?;
     let worker_job_id = submitted.job_id.clone();
     update_job(state, job_id, |job| {
         job.worker_job_id = Some(worker_job_id.clone());
@@ -375,6 +389,7 @@ async fn run_on_worker(
     .await?;
 
     let started = Instant::now();
+    let progress_limit = if coarse_only { 0.37 } else { 0.8 };
     let mut seed_used = submitted.seed;
     let completed = loop {
         if is_cancelled(state, job_id).await? {
@@ -398,13 +413,13 @@ async fn run_on_worker(
             "downloading_model" => {
                 heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
             }
-            // Worker progress covers geometry and texture baking; leave room for download + doctor
+            // Reserve progress for the remaining application stages.
             "running" => {
                 heartbeat(
                     state,
                     job_id,
                     JobStatus::GeneratingGeometry,
-                    0.05 + w.progress.clamp(0.0, 1.0) * 0.75,
+                    0.05 + w.progress.clamp(0.0, 1.0) * (progress_limit - 0.05),
                 )
                 .await?
             }
@@ -425,7 +440,7 @@ async fn run_on_worker(
         tokio::time::sleep(POLL_INTERVAL).await;
     };
 
-    heartbeat(state, job_id, JobStatus::Processing, 0.8).await?;
+    heartbeat(state, job_id, JobStatus::Processing, progress_limit).await?;
     let glb = bridge
         .download_job_result(WorkerType::Geometry, &worker_job_id)
         .await?;

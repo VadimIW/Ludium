@@ -98,6 +98,9 @@ COPY sdpa_attention.py /opt/direct3d/direct3d/sdpa_attention.py
 # Use the tested attention-equivalent PyTorch SDPA backend instead of building FlashAttention.
 RUN sed -i 's/^import flash_attn$/from .. import sdpa_attention as flash_attn/' \
         /opt/direct3d/direct3d/models/sparse_atten.py \
+    && sed -i -e 's/backbone\.rope_embeddings(image)/backbone.rotary_emb(image)/' \
+        -e '/^[[:space:]]*dtype=dtype,$/a\            use_safetensors=True,' \
+        /opt/direct3d/direct3d/models/image_encoder.py \
     && python -m pip install --no-build-isolation \
         /opt/direct3d/third_party/voxelization \
         /opt/direct3d/third_party/fill_holes
@@ -110,8 +113,12 @@ from transformers import DINOv3ViTConfig, DINOv3ViTModel
 from direct3d.utils.mesh import export_mesh
 
 config = DINOv3ViTConfig(hidden_size=32, intermediate_size=64, num_attention_heads=4, num_hidden_layers=1)
-encoder = DINOv3ViTModel(config)
-assert hasattr(encoder, "rope_embeddings") and len(encoder.layer) == 1
+encoder = DINOv3ViTModel(config).eval()
+with torch.no_grad():
+    image = torch.zeros(1, 3, 32, 32)
+    positions = encoder.rotary_emb(image)
+    tokens = encoder.model.layer[0](encoder.embeddings(image), position_embeddings=positions)
+    assert torch.isfinite(encoder.norm(tokens)).all()
 mesh = trimesh.creation.icosphere(subdivisions=2)
 reduced = export_mesh(torch.tensor(mesh.vertices), torch.tensor(mesh.faces), target_faces=80)
 assert 0 < len(reduced.faces) < len(mesh.faces)

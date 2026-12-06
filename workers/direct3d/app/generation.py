@@ -45,10 +45,16 @@ def _generate(image, destination, seed, settings, report):
         report.put(("progress", 0.12, "vecshape"))
         vecshape = VecShapePipeline.from_pretrained(CACHE_DIR / "vecshape").to("cuda")
         vecshape.vision = {**vecshape.vision, "model": str(CACHE_DIR / "dinov2"), "revision": None}
-        coarse = vecshape(foreground, num_latents=4096, num_inference_steps=50, guidance_scale=5.0, seed=seed)
+        guide_target = settings["target_faces"] if settings["mode"] == "coarse_mesh" else None
+        coarse = vecshape(foreground, num_latents=4096, num_inference_steps=50, guidance_scale=5.0,
+                          seed=seed, target_faces=guide_target)
         mesh = trimesh.Trimesh(coarse.vertices, coarse.faces, process=False)
         if mesh.is_empty:
             raise RuntimeError("VecShape produced an empty mesh")
+        if settings["mode"] == "coarse_mesh":
+            mesh.export(destination, file_type="glb")
+            report.put(("done", len(mesh.faces)))
+            return
         # Release the coarse stage before loading the refiner and its image encoder.
         del coarse, vecshape
         gc.collect()
