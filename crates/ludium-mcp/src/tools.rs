@@ -223,7 +223,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.generate_views".into(),
-            description: "Generate front, back, left, right, top and bottom as one set from an existing reference of the same asset. Poll jobs.get, review the images and select the set with asset.approve_views.".into(),
+            description: "Generate front, back, left, right, top and bottom as one set for the selected concept. The default workflow renders one mesh orthographically and uses FLUX for its colors. It uses a matching GLB or builds a coarse VecShape guide. Poll jobs.get and review the images before calling asset.approve_views.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

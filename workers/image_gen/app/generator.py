@@ -7,9 +7,13 @@ every requested image, saves PNGs and exits, so the CUDA context and all VRAM ar
 when the job finishes (or is cancelled / killed).
 """
 import logging
+from io import BytesIO
+import json
 import multiprocessing as mp
 import os
+from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -17,7 +21,10 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from .config import config
-from .views import CANONICAL_VIEWS, flux_view_anchor, flux_view_prompt
+from .views import (
+    CANONICAL_VIEWS, finish_guided_view, flux_view_anchor, flux_view_prompt,
+    guide_conditioning, guided_view_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +33,27 @@ _DOWNLOAD_MARKER = ".ludium_download_complete"
 
 class GenerationCancelled(Exception):
     pass
+
+
+def _validate_safetensors_shards(model_dir: str) -> None:
+    # Treat a weight manifest as data. Each shard must be a regular file in its component.
+    for component in ("text_encoder", "transformer", "vae"):
+        directory = Path(model_dir) / component
+        if directory.is_symlink():
+            raise ValueError(f"Invalid FLUX model directory: {component}")
+        for manifest in directory.glob("*.safetensors.index.json"):
+            if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError(f"Invalid FLUX weight manifest: {manifest.name}")
+            weight_map = json.loads(manifest.read_bytes()).get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Empty FLUX weight manifest: {manifest.name}")
+            filenames = weight_map.values()
+            if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]+\.safetensors", name) for name in filenames):
+                raise ValueError(f"Invalid shard name in {manifest.name}")
+            for name in set(filenames):
+                shard = directory / name
+                if shard.is_symlink() or not shard.is_file():
+                    raise ValueError(f"Missing regular FLUX weight shard: {name}")
 
 
 def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[str], result_queue):
@@ -42,6 +70,7 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
 
         progress(0.02, "loading_model")
         source_image = params.get("source_image")
+        guides = params.get("camera_guides")
         views = params.get("views", CANONICAL_VIEWS)
         if source_image is not None and config.CRM_ENABLED:
             from .crm import generate_views
@@ -52,7 +81,10 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
         if config.FLUX2_KLEIN_ENABLED:
             from diffusers import Flux2KleinPipeline
 
-            pipe = Flux2KleinPipeline.from_pretrained(model_dir, torch_dtype=torch.bfloat16, use_safetensors=True)
+            _validate_safetensors_shards(model_dir)
+            pipe = Flux2KleinPipeline.from_pretrained(
+                model_dir, torch_dtype=torch.bfloat16, use_safetensors=True, local_files_only=True,
+            )
             # Keep each component on CUDA only during its part of the pipeline.
             pipe.enable_model_cpu_offload()
             conditioning = {"image": flux_view_anchor(source_image)} if source_image is not None else {}
@@ -75,7 +107,16 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
         steps = params["num_steps"]
         for index, path in enumerate(output_paths):
             base = 0.1 + 0.9 * index / count
-            prompt = flux_view_prompt(views[index]) if source_image is not None else params["prompt"]
+            guide = None
+            if guides is not None:
+                from PIL import Image
+
+                with Image.open(BytesIO(guides[views[index]])) as decoded:
+                    guide = decoded.copy()
+                conditioning = {"image": guide_conditioning(guide)}
+                prompt = guided_view_prompt(views[index])
+            else:
+                prompt = flux_view_prompt(views[index]) if source_image is not None else params["prompt"]
 
             def on_step_end(_pipe, step, _timestep, callback_kwargs, base=base):
                 progress(base + 0.9 * (step + 1) / (steps * count), f"image_{index + 1}_of_{count}")
@@ -93,6 +134,8 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
                     callback_on_step_end=on_step_end,
                     **conditioning,
                 ).images[0]
+            if guide is not None:
+                image = finish_guided_view(guide, image)
             image.save(path, format="PNG")
             if not os.path.isfile(path) or os.path.getsize(path) == 0:
                 raise RuntimeError(f"Image {index + 1} was not written")

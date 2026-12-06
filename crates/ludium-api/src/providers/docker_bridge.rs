@@ -217,19 +217,21 @@ impl DockerBridge {
 
     pub async fn image_generate_views(
         &self,
-        source_image: Vec<u8>,
+        payload: Vec<u8>,
         seed: Option<i64>,
         view: Option<ReferenceView>,
+        guided: bool,
     ) -> Result<WorkerJobResponse> {
         let url = format!("{}/generate/views", self.config.image_gen_url);
-        let mut request = self.client.post(url).header("content-type", "application/octet-stream");
+        let content_type = if guided { "application/zip" } else { "application/octet-stream" };
+        let mut request = self.client.post(url).header("content-type", content_type);
         if let Some(seed) = seed {
             request = request.query(&[("seed", seed)]);
         }
         if let Some(view) = view {
             request = request.query(&[("view", view)]);
         }
-        let resp = request.body(source_image).send().await
+        let resp = request.body(payload).send().await
             .map_err(|error| LudiumError::Provider(format!("Could not start six-view generation: {error}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -268,6 +270,7 @@ impl DockerBridge {
         image_data: Vec<u8>,
         filename: &str,
         seed: Option<i64>,
+        coarse_only: bool,
     ) -> Result<WorkerJobResponse> {
         let url = format!("{}/generate/image-to-3d", self.config.geometry_url);
         let part = Part::bytes(image_data)
@@ -278,6 +281,9 @@ impl DockerBridge {
         let mut form = Form::new().part("image", part);
         if let Some(s) = seed {
             form = form.text("seed", s.to_string());
+        }
+        if coarse_only {
+            form = form.text("coarse_only", "true");
         }
 
         let resp = self
@@ -300,6 +306,25 @@ impl DockerBridge {
         resp.json::<WorkerJobResponse>()
             .await
             .map_err(|e| LudiumError::Provider(format!("Failed to parse response: {e}")))
+    }
+
+    pub async fn geometry_render_view_guides(&self, mesh: Vec<u8>, image: Vec<u8>) -> Result<Vec<u8>> {
+        let url = format!("{}/render/view-guides", self.config.geometry_url);
+        let form = Form::new()
+            .part("mesh", Part::bytes(mesh).file_name("guide.glb"))
+            .part("image", Part::bytes(image).file_name("reference.png"));
+        let response = self.client.post(url).multipart(form).timeout(Duration::from_secs(60))
+            .send().await.map_err(|error| LudiumError::Provider(format!("Camera guide rendering failed: {error}")))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            return Err(LudiumError::Provider(format!("Camera guide rendering returned {status}: {detail}")));
+        }
+        let bytes = response.bytes().await.map_err(|error| LudiumError::Provider(error.to_string()))?;
+        if !bytes.starts_with(b"PK\x03\x04") || bytes.len() > 25 * 1024 * 1024 {
+            return Err(LudiumError::Provider("Geometry worker returned an invalid camera guide bundle".into()));
+        }
+        Ok(bytes.to_vec())
     }
 
     pub async fn sf3d_generate_image_to_3d(

@@ -17,12 +17,16 @@ use chrono::Utc;
 use ludium_core::{
     domain::{
         asset::{Asset, AssetStatus},
+        asset_version::VersionSource,
         asset_spec::{AssetSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec, VisualSpec},
         job::{Job, JobStatus, JobType},
         reference::{AssetReference, ReferenceSource, ReferenceStatus, ReferenceView},
     },
     error::{LudiumError, Result},
-    storage::repository::{AssetRepository, AssetSpecRepository, JobRepository, ReferenceRepository, SettingsRepository},
+    storage::repository::{
+        AssetRepository, AssetSpecRepository, AssetVersionRepository, JobRepository, ProvenanceRepository,
+        ReferenceRepository, SettingsRepository,
+    },
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +37,7 @@ pub const MAX_REFERENCE_COUNT: u32 = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_GENERATION_TIME: Duration = Duration::from_secs(20 * 60);
 const VIEW_IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
+const GUIDE_MESH_LIMIT: u64 = 32 * 1024 * 1024;
 const VIEW_ANCHOR_PREFIX: &str = "Six views conditioned on reference ";
 
 enum ImageRequest {
@@ -179,6 +184,7 @@ pub async fn start_reference_view_regeneration(
 
     let references = list_references(state, asset.id).await?;
     let original_anchor = target.prompt.strip_prefix(VIEW_ANCHOR_PREFIX)
+        .and_then(|description| description.lines().next())
         .and_then(|id| Uuid::parse_str(id).ok());
     let anchor = references.iter().find(|reference| {
         Some(reference.id) == original_anchor
@@ -270,6 +276,7 @@ struct ImageWorkerOutput {
     model: String,
     model_revision: String,
     views: Vec<ReferenceView>,
+    guided: bool,
 }
 
 async fn drive_reference_job(
@@ -283,7 +290,7 @@ async fn drive_reference_job(
     let lease = wait_for_gpu(state, job_id).await?;
     let llm = crate::services::llm_config::resolve_llm(state).await;
     let required_mb = state.gpu_scheduler.config().await.default_image_vram_mb;
-    let (prompt, negative_prompt, replacement) = match &request {
+    let (mut prompt, negative_prompt, replacement) = match &request {
         ImageRequest::Candidates { prompts, .. } => (prompts.prompt.clone(), prompts.negative_prompt.clone(), None),
         ImageRequest::Views { anchor_id, replacement, .. } => (
             format!("{VIEW_ANCHOR_PREFIX}{anchor_id}"), String::new(), replacement.as_ref().map(|(_, target)| target.clone()),
@@ -292,11 +299,14 @@ async fn drive_reference_job(
     let worker_result = state
         .gpu_scheduler
         .run_exclusive_gpu(&lease, llm.provider.as_ref(), &llm.model, required_mb, async {
-            Ok(run_on_image_worker(state, job_id, request, seed).await)
+            Ok(run_on_image_worker(state, job_id, asset, request, seed).await)
         })
         .await;
     drop(lease);
     let output = worker_result??;
+    if output.guided {
+        prompt.push_str("\nOrthographic cameras follow one geometry guide. FLUX refines the material colors.");
+    }
 
     // 2. Store the candidates in the project's references folder
     heartbeat(state, job_id, JobStatus::Processing, 0.95).await?;
@@ -366,9 +376,61 @@ async fn unlink_references(references: &[AssetReference]) {
     }
 }
 
+async fn render_camera_guides(
+    state: &AppState,
+    job_id: Uuid,
+    asset: &Asset,
+    anchor_id: Uuid,
+    set_id: Uuid,
+    image: Vec<u8>,
+    seed: Option<i64>,
+) -> std::result::Result<Vec<u8>, RunError> {
+    // Keep the original pose and geometry when editing an individual view later.
+    let guide_dir = references_dir(state, asset).join("camera-guides");
+    let cached = guide_dir.join(format!("{set_id}.zip"));
+    match tokio::fs::read(&cached).await {
+        Ok(bundle) => return Ok(bundle),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LudiumError::from(error).into()),
+    }
+
+    let versions = AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset.id).await?;
+    let provenance = ProvenanceRepository::list_for_asset(state.storage.as_ref(), asset.id).await?;
+    let reference_id = anchor_id.to_string();
+    let matching_mesh = versions.iter().rev().find(|version| {
+        version.file_format.eq_ignore_ascii_case("glb")
+            && matches!(version.source, VersionSource::Generated | VersionSource::Regenerated)
+            && provenance.get(&version.id).is_some_and(|record| {
+                record.generation_parameters["reference_ids"].as_array().is_some_and(|ids| {
+                    ids.iter().any(|id| id.as_str() == Some(reference_id.as_str()))
+                })
+            })
+    });
+    let mesh = match matching_mesh {
+        Some(version) if std::fs::metadata(&version.file_path)
+            .is_ok_and(|file| file.is_file() && file.len() <= GUIDE_MESH_LIMIT) => {
+            tokio::fs::read(&version.file_path).await.map_err(LudiumError::from)?
+        }
+        _ => generation_service::coarse_view_mesh(state, job_id, image.clone(), seed).await?,
+    };
+    heartbeat(state, job_id, JobStatus::Processing, 0.39).await?;
+    let bundle = state.docker_bridge.geometry_render_view_guides(mesh, image).await?;
+    tokio::fs::create_dir_all(&guide_dir).await.map_err(LudiumError::from)?;
+    let temporary = guide_dir.join(format!(".{job_id}.partial"));
+    if let Err(error) = async {
+        tokio::fs::write(&temporary, &bundle).await?;
+        tokio::fs::rename(&temporary, &cached).await
+    }.await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(LudiumError::from(error).into());
+    }
+    Ok(bundle)
+}
+
 async fn run_on_image_worker(
     state: &AppState,
     job_id: Uuid,
+    asset: &Asset,
     request: ImageRequest,
     seed: Option<i64>,
 ) -> std::result::Result<ImageWorkerOutput, RunError> {
@@ -380,7 +442,7 @@ async fn run_on_image_worker(
         _ => None,
     };
     let worker = if views_requested { "Six-view worker" } else { "Image worker" };
-    bridge
+    let worker_status = bridge
         .get_worker_status(WorkerType::ImageGen)
         .await
         .map_err(|e| {
@@ -393,6 +455,8 @@ async fn run_on_image_worker(
     if is_cancelled(state, job_id).await? {
         return Err(RunError::Cancelled);
     }
+    let guided = views_requested && worker_status["supports_guided_views"].as_bool() == Some(true);
+    let start_progress = if guided { 0.42 } else { 0.05 };
     let submitted = match request {
         ImageRequest::Candidates { prompts, count } => bridge
             .image_generate(&ImageGenerateRequest {
@@ -405,7 +469,18 @@ async fn run_on_image_worker(
                 num_steps: None,
                 guidance_scale: None,
             }).await?,
-        ImageRequest::Views { image, .. } => bridge.image_generate_views(image, seed, selected_view).await?,
+        ImageRequest::Views { anchor_id, image, replacement } => {
+            let payload = if guided {
+                let set_id = replacement.as_ref().and_then(|(_, reference)| reference.job_id).unwrap_or(job_id);
+                render_camera_guides(state, job_id, asset, anchor_id, set_id, image, seed).await?
+            } else {
+                image
+            };
+            if is_cancelled(state, job_id).await? {
+                return Err(RunError::Cancelled);
+            }
+            bridge.image_generate_views(payload, seed, selected_view, guided).await?
+        }
     };
     let worker_job_id = submitted.job_id.clone();
     update_job(state, job_id, |job| {
@@ -430,16 +505,16 @@ async fn run_on_image_worker(
             .get_job_status(WorkerType::ImageGen, &worker_job_id)
             .await?;
         match w.status.as_str() {
-            "queued" => heartbeat(state, job_id, JobStatus::Queued, 0.02).await?,
+            "queued" => heartbeat(state, job_id, JobStatus::Queued, if guided { start_progress } else { 0.02 }).await?,
             "downloading_model" => {
-                heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
+                heartbeat(state, job_id, JobStatus::DownloadingModel, start_progress).await?
             }
             "running" => {
                 heartbeat(
                     state,
                     job_id,
                     JobStatus::GeneratingReference,
-                    0.05 + w.progress.clamp(0.0, 1.0) * 0.85,
+                    start_progress + w.progress.clamp(0.0, 1.0) * (0.90 - start_progress),
                 )
                 .await?
             }
@@ -460,6 +535,9 @@ async fn run_on_image_worker(
         tokio::time::sleep(POLL_INTERVAL).await;
     };
 
+    if guided && finished.generation_parameters["camera_guides"].as_str() != Some("orthographic_mesh") {
+        return Err(RunError::Failed("The image worker did not use the requested camera guides".into()));
+    }
     if finished.result_count == 0 {
         return Err(RunError::Failed("Image worker completed without images".into()));
     }
@@ -508,6 +586,7 @@ async fn run_on_image_worker(
         model: finished.model_name.unwrap_or_else(|| "unknown".into()),
         model_revision: finished.model_revision.unwrap_or_else(|| "unknown".into()),
         views,
+        guided,
     })
 }
 

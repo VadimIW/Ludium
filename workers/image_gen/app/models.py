@@ -25,6 +25,7 @@ class StatusResponse(BaseModel):
     vram_used_mb: int
     free_vram_mb: int
     supports_views: bool = False
+    supports_guided_views: bool = False
 
 
 class ModelActionResponse(BaseModel):
@@ -73,3 +74,4 @@ class JobResponse(BaseModel):
     model_name: Optional[str] = None
     model_revision: Optional[str] = None
     views: List[str] = Field(default_factory=list)
+    generation_parameters: dict = Field(default_factory=dict)

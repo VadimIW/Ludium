@@ -21,7 +21,7 @@ Use the following immutable Hugging Face model revisions:
 
 Do not bake model weights into the Docker image. Cache each pinned checkpoint under the persistent Direct3D model volume and verify files with hashes before accepting the model-complete marker. The Direct3D model repository is [MIT](https://huggingface.co/wushuang98/Direct3D-V3/blob/eb07ea6f671a7424d365b41ca0119cb981c158b3/LICENSE). DINOv3 uses [Meta's DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md). Its 3,362,432,800-byte `model.safetensors` file has SHA-256 `3e1d4d18b9bfa9f28fad8e9de6a783f1313532d3460efa4cd0b12521d81d1a4d`.
 
-The official DINOv3 Hub repository requires account approval. The worker fetches its checkpoint, config and license from [cocktailpeanut's pinned public copy](https://huggingface.co/cocktailpeanut/dinov3-vith16plus-pretrain-lvd1689m/tree/2d7afabdb47f9219bc0de332edd3e78ed00c79b8) and checks the weights against the official SHA-256. The pinned copies of the config and license match Meta's Git blobs `136174e19cf92f5af441d1b42b4534a81e831b97` and `f531b1e6b5ab2318957bbf8ad1bda9f800a23e17`.
+The official DINOv3 Hub repository requires account approval. The worker fetches its checkpoint, config and license from [the pinned public copy](https://huggingface.co/cocktailpeanut/dinov3-vith16plus-pretrain-lvd1689m/tree/2d7afabdb47f9219bc0de332edd3e78ed00c79b8) and rechecks the SHA-256 of all three files before each generation. The pinned config and license match Meta's Git blobs `136174e19cf92f5af441d1b42b4534a81e831b97` and `f531b1e6b5ab2318957bbf8ad1bda9f800a23e17`. The runtime uses Transformers 5.26 with the built-in DINOv3 class and an explicit Safetensors load.
 
 ## VecShape implementation
 
@@ -48,6 +48,8 @@ docker compose -f docker/docker-compose.yml up -d direct3d flux2_klein
 Ludium's default geometry endpoint is `http://127.0.0.1:8001`; configure it through **Settings → Generation Workers** or the persisted `geometry_url` setting. FLUX reference generation stays at `http://127.0.0.1:8005`. An explicit six-view override may use a compatible worker. New jobs use the configured endpoint; queued jobs retain their selected endpoint.
 
 The HTTP supervisors stay idle without retaining model weights in VRAM. Ludium acquires its exclusive GPU lease and can temporarily unload the configured local Ollama model when it needs memory. VecShape loads its encoder, DiT and decoder in phases, then releases memory before Direct3D-V3 starts. The geometry subprocess exits after writing the GLB, and the scheduler restores Ollama if it had unloaded it.
+
+For six-view generation the worker renders orthographic camera guides from the GLB of the current concept. If the concept has no matching mesh, VecShape supplies a coarse guide. FLUX receives each camera image and refines the colors within the rendered mask. A single-camera regeneration reuses its set's saved guides. Geometry and color on previously unseen surfaces are estimates from the reconstructed mesh.
 
 ## Mesh handoff and validation
 
