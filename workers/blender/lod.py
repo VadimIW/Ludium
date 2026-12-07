@@ -11,6 +11,7 @@ import sys
 import os
 import json
 import argparse
+import shutil
 
 def parse_args():
     argv = sys.argv
@@ -76,6 +77,10 @@ def export_model(filepath):
 
 def generate_lods(input_file, output_dir, ratios):
     import bpy
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from decimate import collapse_mesh
+
     os.makedirs(output_dir, exist_ok=True)
     base_name, ext = os.path.splitext(os.path.basename(input_file))
     if not ext:
@@ -92,15 +97,14 @@ def generate_lods(input_file, output_dir, ratios):
 
         if ratio < 1.0:
             for obj in mesh_objects:
-                bpy.context.view_layer.objects.active = obj
-                obj.select_set(True)
-                mod = obj.modifiers.new(name=f"Decimate_{lod_name}", type='DECIMATE')
-                mod.decimate_type = 'COLLAPSE'
-                mod.ratio = ratio
-                bpy.ops.object.modifier_apply(modifier=mod.name)
+                if obj.data.polygons:
+                    collapse_mesh(obj, ratio)
 
         out_path = os.path.join(output_dir, f"{base_name}_{lod_name.lower()}{ext}")
-        export_model(out_path)
+        if ratio == 1.0 and ext.lower() == ".glb":
+            shutil.copyfile(input_file, out_path)
+        else:
+            export_model(out_path)
 
         final_faces = sum(len(o.data.polygons) for o in mesh_objects)
         final_verts = sum(len(o.data.vertices) for o in mesh_objects)

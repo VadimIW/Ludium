@@ -17,9 +17,9 @@ pub enum VramState {
     LlmActive,
     LlmUnloading,
     GpuReleasing,
-    TrellisLoading,
-    TrellisActive,
-    TrellisUnloading,
+    GeometryLoading,
+    GeometryActive,
+    GeometryUnloading,
     GpuError,
 }
 
@@ -37,8 +37,8 @@ pub struct GpuSchedulerConfig {
     pub total_vram_mb: u64,
     pub safety_reserve_mb: u64,
     pub default_llm_vram_mb: u64,
-    pub default_trellis_vram_mb: u64,
-    /// Reference image model (SDXL fp16 at 1024 px with VAE tiling)
+    pub default_geometry_vram_mb: u64,
+    /// Reference image model (FLUX.2 Klein at 1024 px with model CPU offload)
     #[serde(default = "default_image_vram_mb")]
     pub default_image_vram_mb: u64,
     pub poll_interval_ms: u64,
@@ -55,8 +55,8 @@ impl Default for GpuSchedulerConfig {
             total_vram_mb: 16384,           // RTX 4080 16 GB baseline
             safety_reserve_mb: 1024,        // 1 GB safety reserve (1-2 GB requirement)
             default_llm_vram_mb: 6144,      // Qwen3.5-9B Q4_K_M + Q8 KV (~6GB)
-            // TRELLIS-image-large with phase-by-phase GPU placement (measured ~10 GB peak on RTX 4080)
-            default_trellis_vram_mb: 10240,
+            // VecShape and Direct3D-V3 run sequentially. The coarse stage peaked near 8.4 GiB.
+            default_geometry_vram_mb: 9216,
             default_image_vram_mb: default_image_vram_mb(),
             poll_interval_ms: 250,
             release_timeout_secs: 15,
@@ -187,7 +187,7 @@ impl GpuScheduler {
         // Validate state machine transitions as mandated by Section 16
         let valid = match (*cur, new_state) {
             (VramState::Idle, VramState::LlmLoading) => true,
-            (VramState::Idle, VramState::TrellisLoading) => true,
+            (VramState::Idle, VramState::GeometryLoading) => true,
             (VramState::LlmLoading, VramState::LlmActive) => true,
             (VramState::LlmLoading, VramState::GpuError) => true,
             (VramState::LlmActive, VramState::LlmUnloading) => true,
@@ -196,18 +196,18 @@ impl GpuScheduler {
             (VramState::LlmUnloading, VramState::GpuError) => true,
             (VramState::GpuReleasing, VramState::Idle) => true,
             (VramState::GpuReleasing, VramState::GpuError) => true,
-            (VramState::TrellisLoading, VramState::TrellisActive) => true,
-            (VramState::TrellisLoading, VramState::GpuError) => true,
-            (VramState::TrellisActive, VramState::TrellisUnloading) => true,
-            (VramState::TrellisActive, VramState::GpuError) => true,
-            (VramState::TrellisUnloading, VramState::GpuReleasing) => true,
-            (VramState::TrellisUnloading, VramState::GpuError) => true,
+            (VramState::GeometryLoading, VramState::GeometryActive) => true,
+            (VramState::GeometryLoading, VramState::GpuError) => true,
+            (VramState::GeometryActive, VramState::GeometryUnloading) => true,
+            (VramState::GeometryActive, VramState::GpuError) => true,
+            (VramState::GeometryUnloading, VramState::GpuReleasing) => true,
+            (VramState::GeometryUnloading, VramState::GpuError) => true,
             (VramState::GpuError, VramState::Idle) => true,
             // Emergency/cancellation transitions to Idle
             (VramState::LlmActive, VramState::Idle) => true,
             (VramState::LlmLoading, VramState::Idle) => true,
-            (VramState::TrellisLoading, VramState::Idle) => true,
-            (VramState::TrellisActive, VramState::Idle) => true,
+            (VramState::GeometryLoading, VramState::Idle) => true,
+            (VramState::GeometryActive, VramState::Idle) => true,
             // Same state no-op
             (a, b) if a == b => true,
             _ => false,
@@ -238,10 +238,11 @@ impl GpuScheduler {
             return sim.clone();
         }
 
-        // Cache check: return cached metrics if queried within last 2 seconds (avoid burning CPU)
+        // Only a measured sample can stand in for nvidia-smi. The startup placeholder
+        // and software estimates must not delay the first real measurement.
         {
             let last = self.last_vram_metrics.read().await;
-            if last.total_mb > 0 {
+            if last.is_hardware_reported {
                 let age = Utc::now().signed_duration_since(last.queried_at);
                 if age.num_milliseconds() >= 0 && age.num_milliseconds() < 2000 {
                     return last.clone();
@@ -290,8 +291,8 @@ impl GpuScheduler {
         let used = match state {
             VramState::Idle => 512, // Desktop compositor / display
             VramState::LlmLoading | VramState::LlmActive => 6144,
-            VramState::TrellisLoading | VramState::TrellisActive => 12288,
-            VramState::LlmUnloading | VramState::TrellisUnloading | VramState::GpuReleasing => 2048,
+            VramState::GeometryLoading | VramState::GeometryActive => 12288,
+            VramState::LlmUnloading | VramState::GeometryUnloading | VramState::GpuReleasing => 2048,
             VramState::GpuError => 1024,
         };
         let total_vram = self.config.read().await.total_vram_mb;
@@ -318,7 +319,7 @@ impl GpuScheduler {
 
         if metrics.free_mb < needed {
             return Err(LudiumError::Provider(format!(
-                "Not enough free GPU memory: {} MB free, {} MB needed ({} MB task + {} MB reserve).                  Close other GPU-heavy applications and retry (thresholds: settings trellis_vram_mb / image_vram_mb / vram_safety_reserve_mb).",
+                "Not enough free GPU memory: {} MB free, {} MB needed ({} MB task + {} MB reserve).                  Close other GPU-heavy applications and retry (thresholds: settings geometry_vram_mb / image_vram_mb / vram_safety_reserve_mb).",
                 metrics.free_mb, needed, required_mb + temp_mb, safety_reserve
             )));
         }
@@ -343,11 +344,11 @@ impl GpuScheduler {
         {
             self.config.write().await.safety_reserve_mb = num;
         }
-        if let Ok(Some(val)) = storage.get_setting("trellis_vram_mb").await
+        if let Ok(Some(val)) = storage.get_setting("geometry_vram_mb").await
             && let Ok(num) = val.trim().parse::<u64>()
             && num > 0
         {
-            self.config.write().await.default_trellis_vram_mb = num;
+            self.config.write().await.default_geometry_vram_mb = num;
         }
         if let Ok(Some(val)) = storage.get_setting("image_vram_mb").await
             && let Ok(num) = val.trim().parse::<u64>()
@@ -425,7 +426,7 @@ impl GpuScheduler {
     where
         F: std::future::Future<Output = Result<R>>,
     {
-        let required_mb = self.config.read().await.default_trellis_vram_mb;
+        let required_mb = self.config.read().await.default_geometry_vram_mb;
         self.run_exclusive_gpu(lease, llm, llm_model_name, required_mb, generation_task)
             .await
     }
@@ -450,14 +451,16 @@ impl GpuScheduler {
 
         // Steps 3-4: unload the LLM and wait until enough VRAM is actually free
         let prev = self.current_state().await;
-        let llm_was_loaded = matches!(prev, VramState::LlmActive | VramState::LlmLoading);
+        let needed = required_mb + cfg.safety_reserve_mb;
+        let llm_was_loaded = matches!(prev, VramState::LlmActive | VramState::LlmLoading)
+            || (self.query_actual_vram().await.free_mb < needed
+                && llm.local_model_is_resident(llm_model_name).await);
         if llm_was_loaded {
             self.force_state(VramState::LlmUnloading).await;
             if let Err(e) = llm.unload_model(llm_model_name).await {
                 tracing::warn!("LLM unload before 3D generation failed: {e}");
             }
             self.force_state(VramState::GpuReleasing).await;
-            let needed = required_mb + cfg.safety_reserve_mb;
             let poll_start = Instant::now();
             while poll_start.elapsed() < release_timeout {
                 if self.query_actual_vram().await.free_mb >= needed {
@@ -477,12 +480,12 @@ impl GpuScheduler {
         }
 
         // Steps 6-8: the 3D runtime owns the GPU while the task runs
-        self.force_state(VramState::TrellisActive).await;
+        self.force_state(VramState::GeometryActive).await;
         let used_before = self.query_actual_vram().await;
         let gen_result = generation_task.await;
 
         // Steps 10-11: verify the 3D runtime gave its VRAM back
-        self.force_state(VramState::TrellisUnloading).await;
+        self.force_state(VramState::GeometryUnloading).await;
         self.force_state(VramState::GpuReleasing).await;
         if used_before.is_hardware_reported {
             let poll_start = Instant::now();
@@ -552,6 +555,13 @@ mod tests {
     use crate::providers::MockLLMProvider;
 
     #[tokio::test]
+    async fn first_vram_query_does_not_reuse_the_startup_placeholder() {
+        let scheduler = GpuScheduler::default_scheduler();
+        let measured = scheduler.query_actual_vram().await;
+        assert!(measured.is_hardware_reported || measured.used_mb > 0);
+    }
+
+    #[tokio::test]
     async fn test_state_machine_valid_transitions() {
         let scheduler = GpuScheduler::default_scheduler();
         assert_eq!(scheduler.current_state().await, VramState::Idle);
@@ -601,8 +611,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Direct transition from LlmActive -> TrellisLoading is forbidden
-        let res = scheduler.transition_state(VramState::TrellisLoading).await;
+        // Direct transition from LlmActive -> GeometryLoading is forbidden
+        let res = scheduler.transition_state(VramState::GeometryLoading).await;
         assert!(res.is_err());
     }
 

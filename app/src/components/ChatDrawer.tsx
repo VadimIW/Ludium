@@ -6,6 +6,7 @@ import { useProjectStore } from "@/stores/project";
 import { useAssetStore } from "@/stores/asset";
 import { useGenerationStore } from "@/stores/generation";
 import { useChatDrawer } from "@/stores/chatDrawer";
+import { Markdown } from "@/components/Markdown";
 
 const SHOWN_MESSAGES = 30;
 
@@ -94,39 +95,39 @@ export function ChatDrawer() {
 
   return (
     <aside
-      className="w-80 xl:w-96 max-w-full shrink-0 border-l border-bronze/20 bg-obsidian flex flex-col"
+      className="flex w-80 max-w-full shrink-0 flex-col border-l border-white/[0.07] bg-obsidian-light xl:w-96"
       aria-label="AI design assistant"
     >
-      <div className="h-12 px-4 flex items-center justify-between border-b border-bronze/20">
-        <span className="flex items-center gap-2 text-sm font-semibold text-gold">
-          <Sparkles className="h-4 w-4" /> Ask AI
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.07] px-4">
+        <span className="flex items-center gap-2 text-xs font-semibold text-marble">
+          <Sparkles className="h-3.5 w-3.5 text-gold" /> Ask AI
         </span>
         <span className="flex items-center gap-1">
           <button
             type="button"
-            title="Open the full assistant"
+            title="Open full assistant"
             aria-label="Open the full assistant"
             onClick={() => navigate("/ai-assistant")}
-            className="p-1.5 rounded text-marble-dim hover:text-gold"
+            className="rounded p-1.5 text-marble-dim transition-colors hover:bg-white/[0.06] hover:text-marble"
           >
-            <Maximize2 className="h-4 w-4" />
+            <Maximize2 className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
             title="Close"
             aria-label="Close the assistant panel"
             onClick={close}
-            className="p-1.5 rounded text-marble-dim hover:text-gold"
+            className="rounded p-1.5 text-marble-dim transition-colors hover:bg-white/[0.06] hover:text-marble"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </span>
       </div>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto p-4">
         {!currentProject && <p className="text-xs text-marble-dim">Open a project to talk about it.</p>}
         {currentProject && messages.length === 0 && (
-          <p className="text-xs text-marble-dim">
+          <p className="text-xs leading-relaxed text-marble-dim">
             Ask about the design, or ask the assistant to plan, create or inspect assets for {currentProject.name}.
           </p>
         )}
@@ -139,30 +140,38 @@ export function ChatDrawer() {
               {toolRuns.map((run, i) => (
                 <div
                   key={i}
-                  className={`flex items-start gap-1.5 text-[11px] font-mono px-2 py-1 rounded border ${
-                    run.success ? "border-laurel/40 text-marble" : "border-crimson/40 text-crimson"
+                  className={`flex items-start gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] ${
+                    run.success
+                      ? "border-laurel/25 bg-laurel/5 text-marble-dim"
+                      : "border-crimson-light/30 bg-crimson/10 text-crimson-light"
                   }`}
                 >
-                  <Wrench className="h-3 w-3 mt-0.5 shrink-0 text-gold" />
-                  {run.summary}
+                  <Wrench className="mt-0.5 h-3 w-3 shrink-0 text-gold" />
+                  <span>{run.summary}</span>
                 </div>
               ))}
               {(text || (ai && sending)) && (
                 <div
-                  className={`px-3 py-2 rounded-lg text-[13px] leading-relaxed whitespace-pre-line max-w-[95%] ${
-                    ai ? "bg-obsidian-light text-marble" : "bg-obsidian-lighter border border-bronze/20 text-marble"
+                  className={`max-w-[95%] rounded-lg px-3 py-2 text-[13px] leading-relaxed ${
+                    ai
+                      ? "bg-obsidian text-marble/95 border border-white/[0.06]"
+                      : "bg-obsidian-raised text-marble whitespace-pre-line"
                   }`}
                 >
-                  {text || "…"}
+                  {ai ? (
+                    text ? <Markdown text={text} /> : <span className="text-marble-dim">…</span>
+                  ) : (
+                    text
+                  )}
                 </div>
               )}
               {proposals.length > 0 && (
                 <button
                   type="button"
                   onClick={() => navigate("/ai-assistant")}
-                  className="text-[11px] text-gold hover:underline"
+                  className="text-[11px] font-medium text-gold-light hover:underline"
                 >
-                  {proposals.length} GDD update{proposals.length > 1 ? "s" : ""} proposed: review in AI Assistant
+                  {proposals.length} GDD update{proposals.length > 1 ? "s" : ""} proposed → Review in AI Assistant
                 </button>
               )}
             </div>
@@ -170,9 +179,9 @@ export function ChatDrawer() {
         })}
       </div>
 
-      {error && <p className="px-4 pb-2 text-xs text-crimson font-mono break-words">{error}</p>}
+      {error && <p className="break-words px-4 pb-2 font-mono text-xs text-crimson-light">{error}</p>}
       <form
-        className="p-3 border-t border-bronze/20 flex gap-2"
+        className="flex gap-2 border-t border-white/[0.07] p-3"
         onSubmit={(e) => {
           e.preventDefault();
           send();
@@ -184,15 +193,15 @@ export function ChatDrawer() {
           disabled={!currentProject}
           placeholder={sending ? "Thinking…" : "Ask or tell the assistant…"}
           aria-label="Message to the assistant"
-          className="flex-1 min-w-0 px-3 py-2 bg-obsidian-light border border-bronze/30 rounded text-sm text-marble focus:outline-none focus:border-gold"
+          className="field h-9 min-w-0 flex-1 text-xs"
         />
         <button
           type="submit"
           disabled={!input.trim() || sending || !currentProject}
           aria-label="Send"
-          className="px-3 rounded bg-gold text-obsidian disabled:opacity-40"
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-md bg-gold text-obsidian transition-colors hover:bg-gold-light disabled:opacity-40"
         >
-          <Send className="h-4 w-4" />
+          <Send className="h-3.5 w-3.5" />
         </button>
       </form>
     </aside>

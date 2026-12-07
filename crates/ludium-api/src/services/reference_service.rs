@@ -7,22 +7,26 @@
 //! approved references. Uploaded images are stored as approved references right away.
 
 use crate::AppState;
-use crate::providers::{ImageGenerateRequest, WorkerType};
+use crate::providers::{DockerBridge, ImageGenerateRequest, WorkerType, http_endpoint};
 use crate::services::generation_service::{
     self, RunError, ReferenceImage, finish_job, heartbeat, is_cancelled, set_asset_status,
-    update_job, wait_for_gpu, worker_bridge,
+    update_job, wait_for_gpu, with_configured_workers,
 };
 use crate::services::{planner_service, style_service};
 use chrono::Utc;
 use ludium_core::{
     domain::{
         asset::{Asset, AssetStatus},
+        asset_version::VersionSource,
         asset_spec::{AssetSpec, GenerationMode, GeometrySpec, GeometryTarget, TextureSpec, VisualSpec},
         job::{Job, JobStatus, JobType},
-        reference::{AssetReference, ReferenceSource, ReferenceStatus},
+        reference::{AssetReference, ReferenceSource, ReferenceStatus, ReferenceView},
     },
     error::{LudiumError, Result},
-    storage::repository::{AssetRepository, AssetSpecRepository, JobRepository, ReferenceRepository},
+    storage::repository::{
+        AssetRepository, AssetSpecRepository, AssetVersionRepository, JobRepository, ProvenanceRepository,
+        ReferenceRepository, SettingsRepository,
+    },
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,6 +36,18 @@ pub const DEFAULT_REFERENCE_COUNT: u32 = 4;
 pub const MAX_REFERENCE_COUNT: u32 = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_GENERATION_TIME: Duration = Duration::from_secs(20 * 60);
+const VIEW_IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
+const GUIDE_MESH_LIMIT: u64 = 32 * 1024 * 1024;
+const VIEW_ANCHOR_PREFIX: &str = "Six views conditioned on reference ";
+
+enum ImageRequest {
+    Candidates { prompts: ReferencePrompts, count: u32 },
+    Views {
+        anchor_id: Uuid,
+        image: Vec<u8>,
+        replacement: Option<(ReferenceView, Box<AssetReference>)>,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct GenerateReferencesRequest {
@@ -117,6 +133,88 @@ pub async fn start_reference_generation(
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", req.asset_id)))?;
 
+    let compiled = reference_prompts(state, &asset).await?;
+    let prompts = ReferencePrompts {
+        prompt: req.prompt.filter(|p| !p.trim().is_empty()).unwrap_or(compiled.prompt),
+        negative_prompt: req.negative_prompt.unwrap_or(compiled.negative_prompt),
+    };
+    queue_reference_job(state, asset, ImageRequest::Candidates { prompts, count }, req.seed).await
+}
+
+/// Uses one existing reference as visual conditioning for all six cameras.
+pub async fn start_reference_views(
+    state: &AppState,
+    asset_id: Uuid,
+    reference_id: Uuid,
+    seed: Option<i64>,
+) -> Result<Job> {
+    let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+    let anchor = get_reference(state, reference_id).await?;
+    if anchor.asset_id != asset.id || anchor.project_id != asset.project_id
+        || anchor.status == ReferenceStatus::Rejected || anchor.view.is_some()
+    {
+        return Err(LudiumError::ValidationError(
+            "Choose a single reference image belonging to this asset as the source for six views".into(),
+        ));
+    }
+    let image = read_view_anchor(&anchor).await?;
+    queue_reference_job(state, asset, ImageRequest::Views {
+        anchor_id: anchor.id, image, replacement: None,
+    }, seed).await
+}
+
+/// Regenerates one camera in its original set using the original concept when available.
+pub async fn start_reference_view_regeneration(
+    state: &AppState,
+    asset_id: Uuid,
+    reference_id: Uuid,
+) -> Result<Job> {
+    let asset = AssetRepository::get(state.storage.as_ref(), asset_id)
+        .await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Asset {asset_id} not found")))?;
+    let target = get_reference(state, reference_id).await?;
+    let (Some(view), Some(set_id)) = (target.view, target.job_id) else {
+        return Err(LudiumError::ValidationError("Choose a camera view from a generated set".into()));
+    };
+    if target.asset_id != asset.id || target.project_id != asset.project_id {
+        return Err(LudiumError::ValidationError("This camera view belongs to another asset".into()));
+    }
+
+    let references = list_references(state, asset.id).await?;
+    let original_anchor = target.prompt.strip_prefix(VIEW_ANCHOR_PREFIX)
+        .and_then(|description| description.lines().next())
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let anchor = references.iter().find(|reference| {
+        Some(reference.id) == original_anchor
+            && reference.view.is_none()
+            && Path::new(&reference.file_path).is_file()
+    }).or_else(|| references.iter().find(|reference| {
+        reference.job_id == Some(set_id)
+            && reference.view == Some(ReferenceView::Front)
+            && Path::new(&reference.file_path).is_file()
+    })).ok_or_else(|| LudiumError::NotFound("The original concept and front view are unavailable".into()))?;
+    let image = read_view_anchor(anchor).await?;
+    queue_reference_job(state, asset, ImageRequest::Views {
+        anchor_id: anchor.id, image, replacement: Some((view, Box::new(target))),
+    }, None).await
+}
+
+async fn read_view_anchor(anchor: &AssetReference) -> Result<Vec<u8>> {
+    let len = tokio::fs::metadata(&anchor.file_path).await?.len();
+    if !(1..=VIEW_IMAGE_LIMIT).contains(&len) {
+        return Err(LudiumError::ValidationError("The source image must be between 1 byte and 20 MiB".into()));
+    }
+    Ok(tokio::fs::read(&anchor.file_path).await?)
+}
+
+async fn queue_reference_job(
+    state: &AppState,
+    asset: Asset,
+    request: ImageRequest,
+    seed: Option<i64>,
+) -> Result<Job> {
     let jobs = generation_service::list_jobs_checked(state, asset.project_id).await?;
     if let Some(active) = jobs.iter().find(|j| {
         j.asset_id == Some(asset.id)
@@ -129,15 +227,15 @@ pub async fn start_reference_generation(
         )));
     }
 
-    let compiled = reference_prompts(state, &asset).await?;
-    let prompts = ReferencePrompts {
-        prompt: req
-            .prompt
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or(compiled.prompt),
-        negative_prompt: req.negative_prompt.unwrap_or(compiled.negative_prompt),
-    };
-
+    let mut runner_state = with_configured_workers(state).await;
+    if matches!(request, ImageRequest::Views { .. }) {
+        let endpoint = SettingsRepository::get_setting(state.storage.as_ref(), "multi_view_url").await?;
+        if let Some(endpoint) = endpoint.filter(|url| !url.trim().is_empty()) {
+            let mut config = runner_state.docker_bridge.config.clone();
+            config.image_gen_url = http_endpoint(&endpoint)?.as_str().trim_end_matches('/').to_owned();
+            runner_state.docker_bridge = std::sync::Arc::new(DockerBridge::new(config));
+        }
+    }
     let now = Utc::now();
     let job = Job {
         id: Uuid::new_v4(),
@@ -155,11 +253,9 @@ pub async fn start_reference_generation(
     };
     JobRepository::save(state.storage.as_ref(), &job).await?;
 
-    let runner_state = state.clone();
     let job_id = job.id;
-    let seed = req.seed;
     tokio::spawn(async move {
-        let outcome = drive_reference_job(&runner_state, job_id, &asset, &prompts, count, seed).await;
+        let outcome = drive_reference_job(&runner_state, job_id, &asset, request, seed).await;
         let (status, error) = match outcome {
             Ok(()) => return,
             Err(RunError::Cancelled) => (JobStatus::Cancelled, "Cancelled by user".to_string()),
@@ -179,92 +275,213 @@ struct ImageWorkerOutput {
     seeds: Vec<i64>,
     model: String,
     model_revision: String,
+    views: Vec<ReferenceView>,
+    guided: bool,
 }
 
 async fn drive_reference_job(
     state: &AppState,
     job_id: Uuid,
     asset: &Asset,
-    prompts: &ReferencePrompts,
-    count: u32,
+    request: ImageRequest,
     seed: Option<i64>,
 ) -> std::result::Result<(), RunError> {
     // 1. Wait for the GPU, then run the image model exclusively (the LLM is unloaded meanwhile)
     let lease = wait_for_gpu(state, job_id).await?;
     let llm = crate::services::llm_config::resolve_llm(state).await;
     let required_mb = state.gpu_scheduler.config().await.default_image_vram_mb;
+    let (mut prompt, negative_prompt, replacement) = match &request {
+        ImageRequest::Candidates { prompts, .. } => (prompts.prompt.clone(), prompts.negative_prompt.clone(), None),
+        ImageRequest::Views { anchor_id, replacement, .. } => (
+            format!("{VIEW_ANCHOR_PREFIX}{anchor_id}"), String::new(), replacement.as_ref().map(|(_, target)| target.clone()),
+        ),
+    };
     let worker_result = state
         .gpu_scheduler
         .run_exclusive_gpu(&lease, llm.provider.as_ref(), &llm.model, required_mb, async {
-            Ok(run_on_image_worker(state, job_id, prompts, count, seed).await)
+            Ok(run_on_image_worker(state, job_id, asset, request, seed).await)
         })
         .await;
     drop(lease);
     let output = worker_result??;
+    if output.guided {
+        prompt.push_str("\nOrthographic cameras follow one geometry guide. FLUX refines the material colors.");
+    }
 
     // 2. Store the candidates in the project's references folder
     heartbeat(state, job_id, JobStatus::Processing, 0.95).await?;
     let dir = references_dir(state, asset);
     tokio::fs::create_dir_all(&dir).await.map_err(LudiumError::from)?;
+    let mut references = Vec::with_capacity(output.images.len());
     for (i, bytes) in output.images.iter().enumerate() {
-        let path = dir.join(format!("gen_{}_{}.png", job_id.simple(), i + 1));
-        tokio::fs::write(&path, bytes).await.map_err(LudiumError::from)?;
-        let reference = AssetReference {
+        let view = output.views.get(i).copied();
+        let suffix = view.map_or_else(|| (i + 1).to_string(), |view| view.to_string());
+        let path = dir.join(format!("gen_{}_{suffix}.png", job_id.simple()));
+        if let Err(error) = tokio::fs::write(&path, bytes).await {
+            unlink_references(&references).await;
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(LudiumError::from(error).into());
+        }
+        references.push(AssetReference {
             id: Uuid::new_v4(),
             asset_id: asset.id,
             project_id: asset.project_id,
             file_path: path.to_string_lossy().into_owned(),
             source: ReferenceSource::Generated,
             status: ReferenceStatus::Candidate,
-            prompt: prompts.prompt.clone(),
-            negative_prompt: prompts.negative_prompt.clone(),
+            prompt: prompt.clone(),
+            negative_prompt: negative_prompt.clone(),
             seed: output.seeds.get(i).copied(),
             model: output.model.clone(),
             model_version: output.model_revision.clone(),
             job_id: Some(job_id),
+            view,
             created_at: Utc::now(),
-        };
-        ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+        });
+    }
+    if let Some(target) = replacement {
+        let updated = &mut references[0];
+        updated.id = target.id;
+        // Keep the previous file available to any 3D job that already took a snapshot.
+        let outcome = ReferenceRepository::replace_reference_view(
+            state.storage.as_ref(), &target.file_path, updated, job_id,
+        ).await;
+        if !matches!(outcome, Ok(true)) {
+            unlink_references(&references).await;
+            outcome?;
+            return if is_cancelled(state, job_id).await? {
+                Err(RunError::Cancelled)
+            } else {
+                Err(RunError::Failed("The view changed while it was being regenerated".into()))
+            };
+        }
+    } else if !output.views.is_empty() {
+        if let Err(error) = ReferenceRepository::save_reference_set(state.storage.as_ref(), &references).await {
+            unlink_references(&references).await;
+            return Err(error.into());
+        }
+    } else {
+        for reference in references {
+            ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
+        }
     }
 
     finish_job(state, job_id, JobStatus::Ready, None).await?;
     Ok(())
 }
 
+async fn unlink_references(references: &[AssetReference]) {
+    for reference in references {
+        let _ = tokio::fs::remove_file(&reference.file_path).await;
+    }
+}
+
+async fn render_camera_guides(
+    state: &AppState,
+    job_id: Uuid,
+    asset: &Asset,
+    anchor_id: Uuid,
+    set_id: Uuid,
+    image: Vec<u8>,
+    seed: Option<i64>,
+) -> std::result::Result<Vec<u8>, RunError> {
+    // Keep the original pose and geometry when editing an individual view later.
+    let guide_dir = references_dir(state, asset).join("camera-guides");
+    let cached = guide_dir.join(format!("{set_id}.zip"));
+    match tokio::fs::read(&cached).await {
+        Ok(bundle) => return Ok(bundle),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LudiumError::from(error).into()),
+    }
+
+    let versions = AssetVersionRepository::list_for_asset(state.storage.as_ref(), asset.id).await?;
+    let provenance = ProvenanceRepository::list_for_asset(state.storage.as_ref(), asset.id).await?;
+    let reference_id = anchor_id.to_string();
+    let matching_mesh = versions.iter().rev().find(|version| {
+        version.file_format.eq_ignore_ascii_case("glb")
+            && matches!(version.source, VersionSource::Generated | VersionSource::Regenerated)
+            && provenance.get(&version.id).is_some_and(|record| {
+                record.generation_parameters["reference_ids"].as_array().is_some_and(|ids| {
+                    ids.iter().any(|id| id.as_str() == Some(reference_id.as_str()))
+                })
+            })
+    });
+    let mesh = match matching_mesh {
+        Some(version) if std::fs::metadata(&version.file_path)
+            .is_ok_and(|file| file.is_file() && file.len() <= GUIDE_MESH_LIMIT) => {
+            tokio::fs::read(&version.file_path).await.map_err(LudiumError::from)?
+        }
+        _ => generation_service::coarse_view_mesh(state, job_id, image.clone(), seed).await?,
+    };
+    heartbeat(state, job_id, JobStatus::Processing, 0.39).await?;
+    let bundle = state.docker_bridge.geometry_render_view_guides(mesh, image).await?;
+    tokio::fs::create_dir_all(&guide_dir).await.map_err(LudiumError::from)?;
+    let temporary = guide_dir.join(format!(".{job_id}.partial"));
+    if let Err(error) = async {
+        tokio::fs::write(&temporary, &bundle).await?;
+        tokio::fs::rename(&temporary, &cached).await
+    }.await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(LudiumError::from(error).into());
+    }
+    Ok(bundle)
+}
+
 async fn run_on_image_worker(
     state: &AppState,
     job_id: Uuid,
-    prompts: &ReferencePrompts,
-    count: u32,
+    asset: &Asset,
+    request: ImageRequest,
     seed: Option<i64>,
 ) -> std::result::Result<ImageWorkerOutput, RunError> {
-    let bridge = worker_bridge(state).await;
+    let bridge = &state.docker_bridge;
     let worker_url = bridge.config.image_gen_url.clone();
-    bridge
+    let views_requested = matches!(request, ImageRequest::Views { .. });
+    let selected_view = match &request {
+        ImageRequest::Views { replacement: Some((view, _)), .. } => Some(*view),
+        _ => None,
+    };
+    let worker = if views_requested { "Six-view worker" } else { "Image worker" };
+    let worker_status = bridge
         .get_worker_status(WorkerType::ImageGen)
         .await
         .map_err(|e| {
             RunError::Failed(format!(
-                "Image worker is not reachable at {worker_url} ({e}). Start it with: \
-                 docker compose -f docker/docker-compose.yml up -d image_gen"
+                "{worker} is not reachable at {worker_url} ({e}). Start the local FLUX worker with \
+                 docker compose -f docker/docker-compose.yml up -d flux2_klein"
             ))
         })?;
 
     if is_cancelled(state, job_id).await? {
         return Err(RunError::Cancelled);
     }
-    let submitted = bridge
-        .image_generate(&ImageGenerateRequest {
-            prompt: prompts.prompt.clone(),
-            negative_prompt: prompts.negative_prompt.clone(),
-            num_images: count,
-            seed,
-            width: None,
-            height: None,
-            num_steps: None,
-            guidance_scale: None,
-        })
-        .await?;
+    let guided = views_requested && worker_status["supports_guided_views"].as_bool() == Some(true);
+    let start_progress = if guided { 0.42 } else { 0.05 };
+    let submitted = match request {
+        ImageRequest::Candidates { prompts, count } => bridge
+            .image_generate(&ImageGenerateRequest {
+                prompt: prompts.prompt,
+                negative_prompt: prompts.negative_prompt,
+                num_images: count,
+                seed,
+                width: None,
+                height: None,
+                num_steps: None,
+                guidance_scale: None,
+            }).await?,
+        ImageRequest::Views { anchor_id, image, replacement } => {
+            let payload = if guided {
+                let set_id = replacement.as_ref().and_then(|(_, reference)| reference.job_id).unwrap_or(job_id);
+                render_camera_guides(state, job_id, asset, anchor_id, set_id, image, seed).await?
+            } else {
+                image
+            };
+            if is_cancelled(state, job_id).await? {
+                return Err(RunError::Cancelled);
+            }
+            bridge.image_generate_views(payload, seed, selected_view, guided).await?
+        }
+    };
     let worker_job_id = submitted.job_id.clone();
     update_job(state, job_id, |job| {
         job.worker_job_id = Some(worker_job_id.clone());
@@ -288,16 +505,16 @@ async fn run_on_image_worker(
             .get_job_status(WorkerType::ImageGen, &worker_job_id)
             .await?;
         match w.status.as_str() {
-            "queued" => heartbeat(state, job_id, JobStatus::Queued, 0.02).await?,
+            "queued" => heartbeat(state, job_id, JobStatus::Queued, if guided { start_progress } else { 0.02 }).await?,
             "downloading_model" => {
-                heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
+                heartbeat(state, job_id, JobStatus::DownloadingModel, start_progress).await?
             }
             "running" => {
                 heartbeat(
                     state,
                     job_id,
                     JobStatus::GeneratingReference,
-                    0.05 + w.progress.clamp(0.0, 1.0) * 0.85,
+                    start_progress + w.progress.clamp(0.0, 1.0) * (0.90 - start_progress),
                 )
                 .await?
             }
@@ -318,11 +535,36 @@ async fn run_on_image_worker(
         tokio::time::sleep(POLL_INTERVAL).await;
     };
 
+    if guided && finished.generation_parameters["camera_guides"].as_str() != Some("orthographic_mesh") {
+        return Err(RunError::Failed("The image worker did not use the requested camera guides".into()));
+    }
     if finished.result_count == 0 {
         return Err(RunError::Failed("Image worker completed without images".into()));
     }
-    let mut images = Vec::with_capacity(finished.result_count as usize);
-    for index in 0..finished.result_count {
+    let full_set = finished.result_count as usize == ReferenceView::ORDER.len()
+        && is_complete_view_list(&finished.views);
+    let indices = if let Some(view) = selected_view {
+        if finished.result_count == 1 && finished.views == [view] {
+            0..1
+        } else if full_set {
+            // Older workers ignore the view query parameter and return all six cameras.
+            let index = finished.views.iter().position(|label| *label == view)
+                .expect("complete view set") as u32;
+            index..index + 1
+        } else {
+            return Err(RunError::Failed(format!("The worker did not return the requested {view} view")));
+        }
+    } else if views_requested && !full_set {
+        return Err(RunError::Failed(
+            "The six-view worker must return front, back, left, right, top and bottom exactly once".into(),
+        ));
+    } else {
+        0..finished.result_count
+    };
+    let mut images = Vec::with_capacity(indices.len());
+    let mut seeds = Vec::with_capacity(indices.len());
+    let mut views = Vec::with_capacity(indices.len());
+    for index in indices {
         let bytes = bridge.download_image_result(&worker_job_id, index).await?;
         if !bytes.starts_with(b"\x89PNG") {
             return Err(RunError::Failed(format!(
@@ -331,13 +573,26 @@ async fn run_on_image_worker(
             )));
         }
         images.push(bytes);
+        if let Some(seed) = finished.seeds.get(index as usize) {
+            seeds.push(*seed);
+        }
+        if views_requested {
+            views.push(finished.views[index as usize]);
+        }
     }
     Ok(ImageWorkerOutput {
         images,
-        seeds: finished.seeds,
+        seeds,
         model: finished.model_name.unwrap_or_else(|| "unknown".into()),
         model_revision: finished.model_revision.unwrap_or_else(|| "unknown".into()),
+        views,
+        guided,
     })
+}
+
+fn is_complete_view_list(views: &[ReferenceView]) -> bool {
+    views.len() == ReferenceView::ORDER.len()
+        && ReferenceView::ORDER.iter().all(|role| views.contains(role))
 }
 
 // ---------------- Review ----------------
@@ -346,13 +601,54 @@ pub async fn list_references(state: &AppState, asset_id: Uuid) -> Result<Vec<Ass
     ReferenceRepository::list_references_for_asset(state.storage.as_ref(), asset_id).await
 }
 
-/// Approved references whose file still exists, oldest first.
+/// Lists usable approved references for status checks and reference-set management.
 pub async fn approved_references(state: &AppState, asset_id: Uuid) -> Result<Vec<AssetReference>> {
-    Ok(list_references(state, asset_id)
+    let approved: Vec<_> = list_references(state, asset_id)
         .await?
         .into_iter()
-        .filter(|r| r.status == ReferenceStatus::Approved && Path::new(&r.file_path).is_file())
-        .collect())
+        .filter(|r| r.status == ReferenceStatus::Approved)
+        .collect();
+    if let Some(selected) = approved.iter().find(|reference| reference.view.is_some()) {
+        let job_id = selected.job_id;
+        let views: Vec<_> = approved.into_iter().filter(|reference| reference.view.is_some()).collect();
+        if job_id.is_none() || views.iter().any(|reference| reference.job_id != job_id) {
+            return Err(LudiumError::InvalidState("Select one complete set of six views for 3D generation".into()));
+        }
+        return ordered_view_set(views);
+    }
+    Ok(approved.into_iter().filter(|r| Path::new(&r.file_path).is_file()).collect())
+}
+
+/// Resolves the approved image used by the single-image 3D worker.
+pub(crate) async fn geometry_reference(state: &AppState, asset_id: Uuid) -> Result<Option<AssetReference>> {
+    let references = list_references(state, asset_id).await?;
+    Ok(references.into_iter()
+        .filter(|reference| reference.status == ReferenceStatus::Approved)
+        .filter(|reference| matches!(reference.view, None | Some(ReferenceView::Front)))
+        .filter(|reference| Path::new(&reference.file_path).is_file())
+        .min_by_key(|reference| reference.view.is_none()))
+}
+
+fn ordered_view_set(mut views: Vec<AssetReference>) -> Result<Vec<AssetReference>> {
+    let labels: Vec<_> = views.iter().filter_map(|reference| reference.view).collect();
+    if !is_complete_view_list(&labels) || views.iter().any(|r| !Path::new(&r.file_path).is_file()) {
+        return Err(LudiumError::ValidationError(
+            "All six view images must be present. Generate or select a complete set".into(),
+        ));
+    }
+    views.sort_by_key(|reference| ReferenceView::ORDER.iter().position(|view| Some(*view) == reference.view));
+    Ok(views)
+}
+
+/// Approve one entire six-view set instead of mixing cameras from different generation jobs.
+pub async fn approve_reference_views(state: &AppState, asset_id: Uuid, job_id: Uuid) -> Result<Vec<AssetReference>> {
+    let views = list_references(state, asset_id).await?.into_iter()
+        .filter(|reference| reference.job_id == Some(job_id) && reference.view.is_some())
+        .collect();
+    ordered_view_set(views)?;
+    let approved = ReferenceRepository::approve_reference_set(state.storage.as_ref(), asset_id, job_id).await?;
+    promote_asset(state, asset_id).await?;
+    ordered_view_set(approved)
 }
 
 async fn get_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
@@ -368,12 +664,15 @@ async fn get_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
 /// references are views the user chose and stay approved together.
 pub async fn approve_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
     let mut reference = get_reference(state, id).await?;
-    if reference.source == ReferenceSource::Generated {
-        for mut other in list_references(state, reference.asset_id).await? {
-            if other.id != id && other.status == ReferenceStatus::Approved {
-                other.status = ReferenceStatus::Candidate;
-                ReferenceRepository::save_reference(state.storage.as_ref(), &other).await?;
-            }
+    if reference.view.is_some() {
+        return Err(LudiumError::ValidationError("Approve this set as six views together".into()));
+    }
+    for mut other in list_references(state, reference.asset_id).await? {
+        if other.id != id && other.status == ReferenceStatus::Approved
+            && (reference.source == ReferenceSource::Generated || other.view.is_some())
+        {
+            other.status = ReferenceStatus::Candidate;
+            ReferenceRepository::save_reference(state.storage.as_ref(), &other).await?;
         }
     }
     reference.status = ReferenceStatus::Approved;
@@ -384,6 +683,7 @@ pub async fn approve_reference(state: &AppState, id: Uuid) -> Result<AssetRefere
 
 pub async fn reject_reference(state: &AppState, id: Uuid) -> Result<AssetReference> {
     let mut reference = get_reference(state, id).await?;
+    check_can_remove_reference(&reference)?;
     reference.status = ReferenceStatus::Rejected;
     ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
     demote_asset_if_unreferenced(state, reference.asset_id).await?;
@@ -394,6 +694,7 @@ pub async fn reject_reference(state: &AppState, id: Uuid) -> Result<AssetReferen
 /// (which records the path), but the file is gone.
 pub async fn delete_reference(state: &AppState, id: Uuid) -> Result<()> {
     let reference = get_reference(state, id).await?;
+    check_can_remove_reference(&reference)?;
     ReferenceRepository::delete_reference(state.storage.as_ref(), id).await?;
     if let Err(e) = tokio::fs::remove_file(&reference.file_path).await
         && e.kind() != std::io::ErrorKind::NotFound
@@ -401,6 +702,13 @@ pub async fn delete_reference(state: &AppState, id: Uuid) -> Result<()> {
         tracing::warn!("Could not remove reference file {}: {e}", reference.file_path);
     }
     demote_asset_if_unreferenced(state, reference.asset_id).await
+}
+
+fn check_can_remove_reference(reference: &AssetReference) -> Result<()> {
+    if reference.view.is_some() && reference.status == ReferenceStatus::Approved {
+        return Err(LudiumError::InvalidState("Select another reference or set before removing an active view".into()));
+    }
+    Ok(())
 }
 
 /// Stores user-provided images as approved references of `asset`.
@@ -441,6 +749,7 @@ pub async fn add_uploaded_references(
             model: String::new(),
             model_version: String::new(),
             job_id: None,
+            view: None,
             created_at: Utc::now(),
         };
         ReferenceRepository::save_reference(state.storage.as_ref(), &reference).await?;
@@ -629,6 +938,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_six_views_keep_camera_labels_and_approval() {
+        let url = fake_route_server(Arc::new(move |line: &str| -> FakeResponse {
+            if line.starts_with("GET /status") {
+                (200, "application/json", br#"{"model_name":"flux-test","supports_views":true}"#.to_vec())
+            } else if line.starts_with("POST /generate/views?view=top ") && line.ends_with("anchor") {
+                (200, "application/json", br#"{"job_id":"retry","status":"queued","progress":0.0}"#.to_vec())
+            } else if line.starts_with("POST /generate/views?view=bottom ") {
+                (200, "application/json", br#"{"job_id":"invalid","status":"queued","progress":0.0}"#.to_vec())
+            } else if line.starts_with("GET /jobs/retry/result/0 ") {
+                (200, "image/png", b"\x89PNG-new-top".to_vec())
+            } else if line.starts_with("GET /jobs/retry ") {
+                (200, "application/json", br#"{"job_id":"retry","status":"completed","progress":1.0,"result_count":1,"model_name":"flux-test","views":["top"],"seeds":[35]}"#.to_vec())
+            } else if line.starts_with("GET /jobs/invalid ") {
+                (200, "application/json", br#"{"job_id":"invalid","status":"completed","progress":1.0,"result_count":1,"views":["top"]}"#.to_vec())
+            } else if line.starts_with("POST /generate/views") {
+                (200, "application/json", br#"{"job_id":"views","status":"queued","progress":0.0}"#.to_vec())
+            } else if line.starts_with("GET /jobs/views/result/") {
+                let index = line.split('/').nth(4).unwrap().split_whitespace().next().unwrap();
+                let mut bytes = b"\x89PNG-".to_vec();
+                bytes.extend_from_slice(index.as_bytes());
+                (200, "image/png", bytes)
+            } else {
+                (200, "application/json", br#"{"job_id":"views","status":"completed","progress":1.0,"result_count":6,"model_name":"flux-test","views":["bottom","top","right","left","back","front"]}"#.to_vec())
+            }
+        })).await;
+        let (state, asset, data_dir) = setup(&url).await;
+        let anchors = add_uploaded_references(&state, &asset, &[
+            ReferenceImage { bytes: b"anchor".to_vec(), filename: "anchor.png".into() },
+        ]).await.unwrap();
+        let job = start_reference_views(&state, asset.id, anchors[0].id, Some(11)).await.unwrap();
+        let finished = wait_terminal(&state, job.id).await;
+        assert_eq!(finished.status, JobStatus::Ready, "{:?}", finished.error);
+        assert_eq!(approved_references(&state, asset.id).await.unwrap().len(), 1);
+        let views = approve_reference_views(&state, asset.id, job.id).await.unwrap();
+        assert_eq!(views.iter().map(|view| view.view.unwrap()).collect::<Vec<_>>(), ReferenceView::ORDER);
+        assert!(views.iter().all(|view| view.model == "flux-test"));
+        assert_eq!(std::fs::read(&views[0].file_path).unwrap(), b"\x89PNG-5");
+        assert_eq!(std::fs::read(&views[5].file_path).unwrap(), b"\x89PNG-0");
+        assert_eq!(approved_references(&state, asset.id).await.unwrap().len(), 6);
+        let geometry_input = geometry_reference(&state, asset.id).await.unwrap().unwrap();
+        assert_eq!(geometry_input.view, Some(ReferenceView::Front));
+        assert!(approve_reference(&state, views[0].id).await.is_err());
+
+        let retry = start_reference_view_regeneration(&state, asset.id, views[4].id).await.unwrap();
+        let finished = wait_terminal(&state, retry.id).await;
+        assert_eq!(finished.status, JobStatus::Ready, "{:?}", finished.error);
+        let replaced = approved_references(&state, asset.id).await.unwrap();
+        assert_eq!(replaced.len(), 6);
+        for (old, new) in views.iter().zip(&replaced) {
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.job_id, new.job_id);
+            assert_eq!(old.view, new.view);
+            if old.view != Some(ReferenceView::Top) {
+                assert_eq!(old.file_path, new.file_path);
+            }
+        }
+        assert_eq!(replaced[4].seed, Some(35));
+        assert_eq!(std::fs::read(&replaced[4].file_path).unwrap(), b"\x89PNG-new-top");
+
+        let retry = start_reference_view_regeneration(&state, asset.id, views[5].id).await.unwrap();
+        let finished = wait_terminal(&state, retry.id).await;
+        assert_eq!(finished.status, JobStatus::Failed);
+        assert_eq!(get_reference(&state, views[5].id).await.unwrap().file_path, views[5].file_path);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn test_generates_candidates_with_provenance() {
         let submits = Arc::new(AtomicUsize::new(0));
         let url = fake_image_worker(Outcome::Completes, submits.clone()).await;
@@ -735,7 +1111,7 @@ mod tests {
         let done = wait_terminal(&state, job.id).await;
         assert_eq!(done.status, JobStatus::Failed);
         let err = done.error.unwrap();
-        assert!(err.contains("not reachable") && err.contains("image_gen"), "{err}");
+        assert!(err.contains("not reachable") && err.contains("flux2_klein"), "{err}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -772,7 +1148,8 @@ mod tests {
         let prompts = reference_prompts(&state, &asset).await.unwrap();
         assert!(prompts.prompt.contains("Wooden Barrel"));
         assert!(prompts.prompt.contains("hand-painted dark fantasy"));
-        assert!(prompts.prompt.contains("plain white background"));
+        assert!(prompts.prompt.contains("seamless light gray"));
+        assert!(prompts.negative_prompt.contains("contact sheet"));
         assert!(prompts.negative_prompt.contains("photorealism"));
         let _ = std::fs::remove_dir_all(data_dir);
     }

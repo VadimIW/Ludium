@@ -15,7 +15,7 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
-    /// Job id on the generation worker (e.g. TRELLIS), once submitted
+    /// Job id on the generation worker (e.g. Direct3D-V3), once submitted
     #[serde(default)]
     pub worker_job_id: Option<String>,
     /// Last time the process running this job reported it alive

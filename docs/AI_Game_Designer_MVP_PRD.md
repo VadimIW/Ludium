@@ -578,7 +578,7 @@ GenerationProvider
 Примеры providers:
 
 ```text
-TrellisProvider
+GeometryProvider
 StableFast3DProvider
 HunyuanProvider
 FutureProvider
@@ -589,7 +589,7 @@ RemoteProvider
 
 ## 19. Базовая модель MVP
 
-### TRELLIS-image-large
+### VecShape + Direct3D-V3
 
 Основная локальная модель генерации 3D в MVP.
 
@@ -598,9 +598,9 @@ RemoteProvider
 ```text
 Asset Spec
     ↓
-Reference Image
+FLUX reference image selected in Asset Studio
     ↓
-TRELLIS-image-large
+VecShape coarse mesh → Direct3D-V3 refinement at 512
     ↓
 Raw 3D Asset
     ↓
@@ -615,8 +615,8 @@ Game-ready GLB
 
 - локальный запуск;
 - поддержка image-to-3D;
-- возможность text-to-3D;
-- multi-image режим;
+- генерация концепта по спецификации ассета через FLUX;
+- один утверждённый референс для восстановления геометрии;
 - экспорт mesh/GLB;
 - подходит для тестирования на RTX 4080 16 GB;
 - модель можно заменить через provider abstraction без изменения основной архитектуры продукта.
@@ -624,10 +624,6 @@ Game-ready GLB
 ### Stable Fast 3D
 
 Используется как альтернативный fast image-to-3D provider.
-
-### TRELLIS.2
-
-Закладывается как будущий provider, но не является обязательным для MVP из-за более высоких требований к VRAM.
 
 ### Hunyuan3D
 

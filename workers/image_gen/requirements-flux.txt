@@ -1,0 +1,12 @@
+# PyTorch and CUDA come from the FLUX.2 worker's base image.
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+pydantic==2.9.0
+huggingface-hub==2.6.0
+diffusers==0.43.0
+transformers==5.26.0
+tokenizers==0.23.3
+accelerate==1.16.0
+safetensors==0.8.0
+numpy==1.26.4
+Pillow==10.4.0

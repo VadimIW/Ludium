@@ -3,8 +3,8 @@ pub mod llm_provider;
 pub mod traits;
 
 pub use docker_bridge::{
-    DockerBridge, DockerBridgeConfig, ImageGenProvider, ImageGenerateRequest, Sf3dProvider,
-    TrellisGenerateTextRequest, TrellisProvider,
+    DockerBridge, DockerBridgeConfig, GeometryProvider, ImageGenProvider, ImageGenerateRequest,
+    Sf3dProvider,
 };
 pub use llm_provider::{
     ChatMessage, ChatRequest, ChatResponse, ContextUsage, GenerateRequest, GenerateResponse,
@@ -14,9 +14,27 @@ pub use llm_provider::{
 };
 pub use traits::{GenerationProvider, WorkerHealth, WorkerJobResponse, WorkerType};
 
+use ludium_core::error::{LudiumError, Result};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+pub fn http_endpoint(raw: &str) -> Result<reqwest::Url> {
+    let invalid = || LudiumError::ValidationError(
+        "Enter an HTTP or HTTPS service URL without credentials, a query, or a fragment".into(),
+    );
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
 
 /// Returns the process-wide HTTP client for `timeout`.
 ///

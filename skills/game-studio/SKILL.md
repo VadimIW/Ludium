@@ -7,7 +7,7 @@ description: AI Game Studio Agent Skill for Ludium. Exposes game design document
 
 This skill equips AI agents (such as Codex, Claude Code, Antigravity, and custom LLM copilots) to collaborate directly with game developers using **Ludium Studio**.
 
-Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or Streamable HTTP), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local AI 3D generation (TRELLIS, Stable Fast 3D), run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
+Through standard **MCP (Model Context Protocol)** over JSON-RPC 2.0 (stdio or Streamable HTTP), agents can inspect and modify Game Design Documents (GDDs), govern Art Direction, plan production assets scaled by project stage, trigger local VecShape and Direct3D-V3 geometry generation, run the Asset Doctor repair pipeline, and export game-ready assets into Godot, Unreal, or Unity.
 
 ---
 
@@ -150,7 +150,7 @@ Auto-generates a complete `AssetSpec` (polycount target, bounding box dimensions
   - `asset_id` *(string, optional)*: Target asset ID. When given, the spec is saved as the asset's specification (a new revision; earlier ones stay in `asset.history`) and a `Planned` asset moves to `SpecReady`. Generated versions record the spec revision they were made from.
 
 #### `asset.generate_reference`
-Generates candidate reference images for an asset with the local image model (Stable Diffusion XL by default). The prompt is compiled from the asset spec and the Art Style Guide: one object, three-quarter view, plain background, with the guide's "avoid" list as negative prompt. Returns a job; the candidates appear as `Candidate` references when it is `Ready`.
+Generates candidate reference images for an asset with the local FLUX.2 Klein 4B image model. The prompt is compiled from the asset spec and the Art Style Guide: one object, three-quarter view, plain background. Returns a job; the candidates appear as `Candidate` references when it is `Ready`.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `count` *(integer, optional)*: Number of candidates, 1-4 (default 4).
@@ -162,16 +162,16 @@ Lists an asset's reference images: `status` (`Candidate` / `Approved` / `Rejecte
 - **Arguments**: `asset_id` *(string, required)*.
 
 #### `asset.review_reference`
-Approves, rejects or deletes a reference. Approving a generated candidate makes it the asset's only approved reference (different seeds are different designs) and moves the asset to `ReadyToGenerate`. Uploaded references stay approved together and are used as multiple views of one object.
+Approves, rejects or deletes a reference. Approving a generated candidate makes it the asset's only approved reference (different seeds are different designs) and moves the asset to `ReadyToGenerate`. A six-view FLUX set can also be generated and approved for inspection. Current 3D generation takes the approved front reference as its input.
 - **Arguments**:
   - `reference_id` *(string, required)*
   - `decision` *(string, required)*: `"approve"` | `"reject"` | `"delete"`.
 
 #### `asset.generate`
-Generates a 3D model for an existing asset with local TRELLIS (image-to-3D). TRELLIS needs reference images; text-only generation is not supported. Without image arguments, the asset's approved references are used. Images passed here are stored as approved, uploaded references and used as they are. The call returns a job immediately; the backend then waits for the GPU, generates, saves the GLB as the asset's new current version (with provenance: model, revision, seed, reference images), runs the Asset Doctor and moves the asset to `Review`.
+Generates a 3D model for an existing asset with VecShape and Direct3D-V3. Text-only generation is not supported. Without image arguments, Ludium selects the approved front reference when the asset has a six-view set. A supplied RGB image is stored as an approved reference. The worker runs VecShape at 512, then refines its coarse mesh with Direct3D-V3 at 512. The tested starting settings are 4,096 VecShape latents, 50 steps and CFG 5, followed by 15 Direct3D-V3 steps, CFG 4 and a 75,000-token cap. The call returns a job immediately. On completion, its GLB becomes the asset's current version with generator, revision, seed and reference provenance, then Asset Doctor processing moves it to `Review`.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID (create it with `asset.create` first).
-  - `image_path` *(string)*, `image_paths` *(string[])* or `image_base64` *(string)*: Reference image(s), optional when the asset has an approved reference. Several images are used as multiple views.
+  - `image_path` *(string)* or `image_base64` *(string)*: A single RGB reference, optional when the asset already has an approved front reference. `image_paths` remains accepted for older clients; the current geometry worker uses the first image as the reference.
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
@@ -222,12 +222,12 @@ Lists generation and optimization jobs for a project.
   - `project_id` *(string, required)*: Project UUID.
 
 #### `jobs.get`
-Checks progress and status of a specific job. Generation jobs go `Queued` (waiting for the GPU) → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Processing` (automatic repair) → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. The raw TRELLIS output is kept as one version and, unless the `auto_repair` setting is `false`, the repaired mesh is the next (current) version. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
+Checks progress and status of a specific job. Geometry jobs go `Queued` → `DownloadingModel` (first run only) → `GeneratingGeometry` → `Processing` → `Validating` → `Processing` (automatic repair) → `Ready`, or end as `Failed` (see `error`) / `Cancelled`. The raw VecShape and Direct3D-V3 output is kept as one version and, unless the `auto_repair` setting is `false`, the repaired mesh is the next (current) version. Reference jobs (`GenerateReference`) go `Queued` → `DownloadingModel` (first run only) → `GeneratingReference` → `Processing` → `Ready`.
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 
 #### `jobs.cancel`
-Cancels a queued or running job and stops the worker process (TRELLIS or the image model).
+Cancels a queued or running job and stops its active model process.
 - **Arguments**:
   - `id` *(string, required)*: Job UUID.
 

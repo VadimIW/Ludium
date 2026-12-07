@@ -24,6 +24,8 @@ class StatusResponse(BaseModel):
     vram_total_mb: int
     vram_used_mb: int
     free_vram_mb: int
+    supports_views: bool = False
+    supports_guided_views: bool = False
 
 
 class ModelActionResponse(BaseModel):
@@ -39,8 +41,8 @@ class GenerateImagesRequest(BaseModel):
     num_images: int = Field(default=4, ge=1, le=8)
     width: int = Field(default=1024, ge=512, le=1536)
     height: int = Field(default=1024, ge=512, le=1536)
-    num_steps: int = Field(default=30, ge=1, le=100)
-    guidance_scale: float = Field(default=6.0, ge=0.0, le=20.0)
+    num_steps: Optional[int] = Field(default=None, ge=1, le=100)
+    guidance_scale: Optional[float] = Field(default=None, ge=0.0, le=20.0)
     seed: Optional[int] = Field(default=None, ge=0, le=2**32 - 1)
 
     @field_validator("width", "height")
@@ -71,3 +73,5 @@ class JobResponse(BaseModel):
     result_count: int = 0
     model_name: Optional[str] = None
     model_revision: Optional[str] = None
+    views: List[str] = Field(default_factory=list)
+    generation_parameters: dict = Field(default_factory=dict)

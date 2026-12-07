@@ -1,64 +1,63 @@
 @import 'tailwindcss';
 
 /*
- * Ludium design system: "Imperial" — obsidian and marble, imperial gold, senate crimson.
- * Palette from docs/ (brand sheet). Each hue has a fill tone (deep, for surfaces and buttons)
- * and a text tone (light enough to read on obsidian at >= 4.5:1).
+ * Ludium design system: quiet dark obsidian workspace with restrained warm-gold accents.
+ * Flat surfaces and neutral hairline borders keep focus on the user's game design and 3D assets.
  */
 @theme {
-  --color-obsidian: #0B0B0F;
-  --color-obsidian-light: #121117;
-  --color-obsidian-lighter: #19171F;
-  --color-obsidian-raised: #211E27;
+  --color-obsidian: #0D0E12;
+  --color-obsidian-light: #13141A;
+  --color-obsidian-lighter: #191B22;
+  --color-obsidian-raised: #222530;
 
-  --color-marble: #F5EFE6;
-  --color-marble-dim: #B8B0A4;
+  --color-marble: #F2EFEA;
+  --color-marble-dim: #A1A5B2;
 
   --color-gold: #D4AF37;
-  --color-gold-light: #F1D98A;
+  --color-gold-light: #E8CC6F;
   --color-gold-dim: #A68B2A;
 
-  /* Senate crimson: fills; crimson-light: text and icons */
+  /* Destructive / error accents */
   --color-crimson: #9B1C31;
-  --color-crimson-light: #E05A6F;
+  --color-crimson-light: #E06377;
   --color-burgundy: #4B0E17;
 
-  --color-bronze: #8B6F47;
-  --color-bronze-light: #C29A62;
+  /* Muted warm-neutral secondary border token (kept for compatibility) */
+  --color-bronze: #525666;
+  --color-bronze-light: #8D92A3;
 
-  /* Laurel green: text-safe tone; laurel-deep: the brand swatch, for fills */
-  --color-laurel: #5DAA74;
-  --color-laurel-deep: #2E5D3B;
+  /* Success / approved */
+  --color-laurel: #58B074;
+  --color-laurel-deep: #1E3D29;
 
-  /* Stone gray (warm), readable as secondary text */
-  --color-stone: #8E877B;
+  /* Muted metadata text */
+  --color-stone: #6E7382;
 
-  /* Midnight purple creative accent: purple is text-safe, purple-deep the swatch */
+  /* Creative / spec / AI accents */
   --color-purple: #A48FE0;
-  --color-purple-deep: #2A1F3D;
-  --color-midnight: #6F7FD0;
+  --color-purple-deep: #251E38;
+  --color-midnight: #6F88D8;
 
-  --color-amber: #E3A33B;
-  /* Used by the dialogs (create project, plan from GDD, export) and doctor warnings */
-  --color-charcoal: #0E0D12;
-  --color-charcoal-light: #17151C;
-  --color-ember: #E3A33B;
+  --color-amber: #E0A442;
+  --color-charcoal: #0D0E12;
+  --color-charcoal-light: #161820;
+  --color-ember: #E0A442;
 
-  --font-display: 'Cinzel Variable', 'Cinzel', 'Trajan Pro', serif;
+  --font-display: 'Inter Variable', 'Inter', system-ui, sans-serif;
+  --font-brand: 'Cinzel Variable', 'Cinzel', Georgia, serif;
   --font-body: 'Inter Variable', 'Inter', system-ui, sans-serif;
 
   --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
 
-  --animate-fade-up: fade-up 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-fade-up: fade-up 0.16s ease-out both;
   --animate-shimmer: shimmer 2.4s linear infinite;
-  --animate-glow: glow 2.8s ease-in-out infinite;
 
   @keyframes fade-up {
     from {
       opacity: 0;
-      transform: translateY(6px);
+      transform: translateY(3px);
     }
     to {
       opacity: 1;
@@ -73,65 +72,49 @@
       background-position: 200% 0;
     }
   }
-  @keyframes glow {
-    0%,
-    100% {
-      box-shadow: 0 0 0 0 rgba(212, 175, 55, 0);
-    }
-    50% {
-      box-shadow: 0 0 18px 1px rgba(212, 175, 55, 0.28);
-    }
-  }
 }
 
 @layer base {
   :root {
     color-scheme: dark;
-    /* Dark veined marble: two turbulence layers, rendered once (no fixed attachment) */
-    --marble-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='640'%3E%3Cfilter id='v'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.006 0.018' numOctaves='4' seed='7'/%3E%3CfeColorMatrix values='0 0 0 0 0.83 0 0 0 0 0.69 0 0 0 0 0.45 0 0 0 -2.6 1.32'/%3E%3C/filter%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='3'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23v)' opacity='0.05'/%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   }
 
   body {
     @apply bg-obsidian text-marble font-body antialiased m-0 p-0 overflow-hidden;
-    background-image:
-      radial-gradient(1200px 600px at 70% -10%, rgba(155, 28, 49, 0.08), transparent 60%),
-      radial-gradient(900px 500px at 0% 100%, rgba(212, 175, 55, 0.05), transparent 60%),
-      var(--marble-texture);
   }
 
   ::selection {
-    background: rgba(212, 175, 55, 0.35);
+    background: rgba(212, 175, 55, 0.28);
     color: var(--color-marble);
   }
 
-  /* Thin bronze scrollbars */
+  /* Subtle neutral scrollbars */
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(139, 111, 71, 0.45) transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
   }
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(139, 111, 71, 0.4);
-    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
     border: 2px solid transparent;
     background-clip: padding-box;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(212, 175, 55, 0.5);
+    background-color: rgba(255, 255, 255, 0.26);
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
 
   :focus-visible {
-    outline: 1px solid var(--color-gold);
+    outline: 1.5px solid var(--color-gold);
     outline-offset: 2px;
   }
 
-  /* Native form controls inherit the theme */
   select,
   textarea,
   input {
@@ -154,95 +137,66 @@
 }
 
 @layer components {
-  /* Raised panel: layered obsidian, gold hairline, soft depth */
+  /* Flat elevated card surface */
   .panel {
     position: relative;
     border-radius: var(--radius-lg);
-    border: 1px solid rgba(212, 175, 55, 0.16);
-    background:
-      linear-gradient(180deg, rgba(255, 244, 220, 0.025), rgba(255, 244, 220, 0) 40%),
-      linear-gradient(180deg, var(--color-obsidian-lighter), var(--color-obsidian-light));
-    box-shadow:
-      inset 0 1px 0 rgba(241, 217, 138, 0.05),
-      0 18px 40px -24px rgba(0, 0, 0, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--color-obsidian-light);
   }
 
-  /* Gold corner brackets on a panel (decorative, no extra DOM) */
-  .corners::before {
-    content: '';
-    position: absolute;
-    inset: 5px;
-    pointer-events: none;
-    border-radius: calc(var(--radius-lg) - 5px);
-    --c: rgba(212, 175, 55, 0.55);
-    --l: 14px;
-    background:
-      linear-gradient(var(--c), var(--c)) top left / var(--l) 1px no-repeat,
-      linear-gradient(var(--c), var(--c)) top left / 1px var(--l) no-repeat,
-      linear-gradient(var(--c), var(--c)) top right / var(--l) 1px no-repeat,
-      linear-gradient(var(--c), var(--c)) top right / 1px var(--l) no-repeat,
-      linear-gradient(var(--c), var(--c)) bottom left / var(--l) 1px no-repeat,
-      linear-gradient(var(--c), var(--c)) bottom left / 1px var(--l) no-repeat,
-      linear-gradient(var(--c), var(--c)) bottom right / var(--l) 1px no-repeat,
-      linear-gradient(var(--c), var(--c)) bottom right / 1px var(--l) no-repeat;
-  }
-
-  /* Engraved caps label: section titles, eyebrows */
+  /* Clean section label (replaces wide-tracked Cinzel caps) */
   .engraved {
-    font-family: var(--font-display);
-    text-transform: uppercase;
-    letter-spacing: 0.28em;
-    font-weight: 600;
+    font-family: var(--font-body);
+    font-weight: 500;
+    letter-spacing: 0.01em;
   }
 
   .text-gold-metal {
-    background: linear-gradient(180deg, #fbefc4 0%, #e6c868 38%, #c79a2e 62%, #f0d886 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--color-gold-light);
   }
 
   .text-marble-metal {
-    background: linear-gradient(180deg, #fffaf0 0%, #efe4d1 55%, #c9b99d 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--color-marble);
   }
 
-  /* Hairline rule that fades out to the right */
   .rule-gold {
     height: 1px;
-    background: linear-gradient(90deg, rgba(212, 175, 55, 0.5), rgba(212, 175, 55, 0.08) 70%, transparent);
+    background: rgba(255, 255, 255, 0.07);
   }
 
-  /* Form fields */
+  /* Unified form field */
   .field {
     width: 100%;
     border-radius: var(--radius-sm);
-    border: 1px solid rgba(139, 111, 71, 0.35);
-    background: rgba(11, 11, 15, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--color-obsidian);
     color: var(--color-marble);
-    padding: 0.55rem 0.75rem;
+    padding: 0.5rem 0.75rem;
     font-size: 0.875rem;
     transition:
       border-color 0.15s,
-      box-shadow 0.15s;
+      box-shadow 0.15s,
+      background-color 0.15s;
   }
   .field::placeholder {
-    color: rgba(184, 176, 164, 0.6);
+    color: rgba(161, 165, 178, 0.55);
+  }
+  .field:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.18);
   }
   .field:focus {
     outline: none;
-    border-color: rgba(212, 175, 55, 0.7);
-    box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.12);
+    border-color: rgba(212, 175, 55, 0.65);
+    box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.14);
   }
 
   .shimmer {
     background: linear-gradient(
       90deg,
-      rgba(212, 175, 55, 0) 0%,
-      rgba(212, 175, 55, 0.18) 50%,
-      rgba(212, 175, 55, 0) 100%
+      rgba(255, 255, 255, 0) 0%,
+      rgba(255, 255, 255, 0.06) 50%,
+      rgba(255, 255, 255, 0) 100%
     );
     background-size: 200% 100%;
     animation: var(--animate-shimmer);

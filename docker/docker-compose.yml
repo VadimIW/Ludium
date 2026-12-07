@@ -1,36 +1,31 @@
 # Ludium 3D runtime. Ollama is NOT managed here: Ludium uses the existing Ollama container.
 #
-#   docker compose -f docker/docker-compose.yml up -d            # TRELLIS + reference images (MVP)
+#   docker compose -f docker/docker-compose.yml up -d                # VecShape + Direct3D-V3 + FLUX references
 #   docker compose -f docker/docker-compose.yml --profile sf3d up -d   # + optional Stable Fast 3D
 #
 # Both GPU workers stay idle until a job arrives: no model sits in VRAM while the containers
-# run, and Ludium's GPU scheduler lets only one heavy model (LLM, TRELLIS or image) load at a time.
+# run, and Ludium's GPU scheduler gives each heavy GPU job exclusive access.
 services:
-  trellis:
+  direct3d:
     build:
-      context: ../workers/trellis
+      context: ../workers/direct3d
       dockerfile: Dockerfile
       args:
         TORCH_CUDA_ARCH_LIST: "${TORCH_CUDA_ARCH_LIST:-8.9}"
 
-    container_name: ludium-trellis
+    container_name: ludium-direct3d
 
     ports:
       - "127.0.0.1:8001:8001"
 
     volumes:
-      - trellis-models:/models
-      - trellis-outputs:/outputs
+      - direct3d-models:/models
+      - direct3d-outputs:/outputs
 
     environment:
       CUDA_VISIBLE_DEVICES: "${CUDA_VISIBLE_DEVICES:-0}"
-      TRELLIS_MODEL_ID: "${TRELLIS_MODEL_ID:-microsoft/TRELLIS-image-large}"
-      TRELLIS_MODEL_REVISION: "${TRELLIS_MODEL_REVISION:-25e0d31ffbebe4b5a97464dd851910efc3002d96}"
-      MODEL_CACHE_DIR: "${MODEL_CACHE_DIR:-/models}"
-      HF_HOME: "${HF_HOME:-/models/huggingface}"
-      OUTPUT_DIR: "${OUTPUT_DIR:-/outputs}"
-      PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
       GENERATION_TIMEOUT_SECS: "${GENERATION_TIMEOUT_SECS:-1200}"
+      DIRECT3D_TARGET_FACES: "${DIRECT3D_TARGET_FACES:-100000}"
 
     deploy:
       resources:
@@ -56,32 +51,21 @@ services:
       retries: 5
       start_period: 30s
 
-  # Reference images for image-to-3D (Asset Spec -> reference -> approve -> TRELLIS)
-  image_gen:
+  # Reference images for image-to-3D (Asset Spec -> FLUX reference -> approve -> Direct3D-V3)
+  flux2_klein:
     build:
       context: ../workers/image_gen
       dockerfile: Dockerfile
-
-    container_name: ludium-imagegen
-
+      target: flux2_klein
+    container_name: ludium-flux2-klein
     ports:
-      - "127.0.0.1:8003:8003"
-
+      - "127.0.0.1:8005:8003"
     volumes:
-      - imagegen-models:/models
-      - imagegen-outputs:/outputs
-
+      - flux2-klein-models:/models
+      - flux2-klein-outputs:/outputs
     environment:
       CUDA_VISIBLE_DEVICES: "${CUDA_VISIBLE_DEVICES:-0}"
-      IMAGE_MODEL_ID: "${IMAGE_MODEL_ID:-stabilityai/stable-diffusion-xl-base-1.0}"
-      IMAGE_MODEL_REVISION: "${IMAGE_MODEL_REVISION:-main}"
-      IMAGE_MODEL_VARIANT: "${IMAGE_MODEL_VARIANT:-fp16}"
-      MODEL_CACHE_DIR: "/models"
-      HF_HOME: "/models/huggingface"
-      OUTPUT_DIR: "/outputs"
-      PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
       GENERATION_TIMEOUT_SECS: "${IMAGE_GENERATION_TIMEOUT_SECS:-900}"
-
     deploy:
       resources:
         reservations:
@@ -90,21 +74,32 @@ services:
               count: 1
               capabilities:
                 - gpu
-
     restart: unless-stopped
 
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"
-        ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
+  # Optional independent six-view worker for an explicit endpoint override.
+  crm_views:
+    profiles: ["multiview"]
+    build:
+      context: ../workers/image_gen
+      dockerfile: Dockerfile
+      target: crm
+    container_name: ludium-crm-views
+    ports:
+      - "127.0.0.1:8004:8003"
+    volumes:
+      - crm-view-models:/models
+      - crm-view-outputs:/outputs
+    environment:
+      CUDA_VISIBLE_DEVICES: "${CUDA_VISIBLE_DEVICES:-0}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities:
+                - gpu
+    restart: unless-stopped
 
   # Optional alternative provider; not part of the MVP runtime (enable with --profile sf3d)
   stable_fast_3d:
@@ -152,9 +147,11 @@ services:
       start_period: 30s
 
 volumes:
-  trellis-models:
-  trellis-outputs:
-  imagegen-models:
-  imagegen-outputs:
+  direct3d-models:
+  direct3d-outputs:
+  flux2-klein-models:
+  flux2-klein-outputs:
+  crm-view-models:
+  crm-view-outputs:
   sf3d-models:
   sf3d-outputs:
