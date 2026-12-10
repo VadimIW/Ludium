@@ -1,7 +1,7 @@
 //! 3D generation job runner.
 //!
 //! One path for every client (desktop app, MCP agents): a job is created for an asset, then a
-//! background task waits for the GPU, unloads the LLM, runs TRELLIS on the reference images,
+//! background task waits for the GPU, unloads the LLM, runs the 3D worker on the selected reference,
 //! downloads the model into the project folder, inspects it with the Asset Doctor, records a
 //! new asset version with provenance, repairs it into a further version (unless the
 //! `auto_repair` setting is "false") and moves the asset to Review.
@@ -9,11 +9,11 @@
 //! Progress, cancellation and liveness go through the jobs table, so another process sharing
 //! the database (e.g. the MCP server) sees and can cancel the same job.
 //!
-//! The reference images come from the request or, when it has none, from the asset's approved
-//! references (see `reference_service`). The job-runner helpers here are shared with it.
+//! The 3D worker uses the first uploaded image or the asset's approved reference.
+//! The job-runner helpers here are shared with reference generation.
 
 use crate::AppState;
-use crate::providers::{DockerBridge, WorkerType};
+use crate::providers::{DockerBridge, WorkerType, http_endpoint};
 use crate::services::gpu_scheduler::GpuLease;
 use crate::services::{asset_service, doctor_service, reference_service};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -22,6 +22,7 @@ use ludium_core::{
         asset::{Asset, AssetStatus},
         asset_version::{AssetVersion, Provenance, VersionSource},
         job::{Job, JobStatus, JobType},
+        reference::AssetReference,
     },
     error::{LudiumError, Result},
     storage::repository::{
@@ -29,9 +30,10 @@ use ludium_core::{
         ProvenanceRepository, SettingsRepository,
     },
 };
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use super::{gpu_runtime, runtime_timing::{RuntimeTiming, record_elapsed}};
 
 /// A job whose runner has not reported for this long is considered abandoned.
 pub const STALE_JOB_AFTER_SECS: i64 = 120;
@@ -56,8 +58,8 @@ pub struct GenerateAssetRequest {
 
 /// Validates the request, creates the job and starts the runner in the background.
 ///
-/// Images in the request are stored as approved, uploaded references of the asset and used as
-/// they are. Without images, the asset's approved references are used.
+/// Uploaded images are stored as approved references, with the first image used for this job.
+/// Without uploads, the selected reference or the front of an approved view set is used.
 pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Result<Job> {
     if req.images.len() > MAX_REFERENCE_IMAGES {
         return Err(LudiumError::ValidationError(format!(
@@ -78,26 +80,23 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
         )));
     }
 
-    let references = if req.images.is_empty() {
-        let approved = reference_service::approved_references(state, asset.id).await?;
-        if approved.is_empty() {
-            return Err(LudiumError::ValidationError(format!(
-                "TRELLIS-image-large generates 3D models from reference images, and asset '{}' has \
-                 no approved reference image. Generate references and approve one, or attach an image.",
-                asset.name
-            )));
-        }
-        approved.into_iter().take(MAX_REFERENCE_IMAGES).collect()
+    let reference = if req.images.is_empty() {
+        reference_service::geometry_reference(state, asset.id).await?
     } else {
-        reference_service::add_uploaded_references(state, &asset, &req.images).await?
-    };
-    let reference_paths: Vec<PathBuf> = references.iter().map(|r| PathBuf::from(&r.file_path)).collect();
-    let reference_ids: Vec<Uuid> = references.iter().map(|r| r.id).collect();
+        reference_service::add_uploaded_references(state, &asset, &req.images)
+            .await?
+            .into_iter()
+            .next()
+    }.ok_or_else(|| LudiumError::ValidationError(format!(
+        "Asset '{}' has no approved reference image for 3D generation. Approve a reference or attach an image.",
+        asset.name
+    )))?;
     // Registering uploads may have moved the asset to ReadyToGenerate
     let asset = AssetRepository::get(state.storage.as_ref(), asset.id)
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Asset {} not found", req.asset_id)))?;
 
+    let runner_state = with_configured_workers(state).await;
     let job_id = Uuid::new_v4();
 
     let now = Utc::now();
@@ -120,7 +119,6 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
     let previous_status = asset.status;
     set_asset_status(state, asset.id, AssetStatus::Generating).await?;
 
-    let runner_state = state.clone();
     let seed = req.seed;
     tokio::spawn(async move {
         run_generation(
@@ -128,8 +126,7 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
             job_id,
             asset,
             previous_status,
-            reference_paths,
-            reference_ids,
+            reference,
             seed,
         )
         .await;
@@ -139,7 +136,8 @@ pub async fn start_generation(state: &AppState, req: GenerateAssetRequest) -> Re
 }
 
 /// Requests cancellation. The runner (in whichever process owns the job) notices within a
-/// poll interval, stops the worker and restores the asset status.
+/// poll interval, stops the worker and restores the asset status. The worker job is also
+/// cancelled right away, in case the process that ran the job has exited.
 pub async fn cancel_generation(state: &AppState, job_id: Uuid) -> Result<Job> {
     let mut job = JobRepository::get(state.storage.as_ref(), job_id)
         .await?
@@ -153,20 +151,43 @@ pub async fn cancel_generation(state: &AppState, job_id: Uuid) -> Result<Job> {
     job.status = JobStatus::Cancelled;
     job.error = Some("Cancelled by user".into());
     job.completed_at = Some(Utc::now());
-    JobRepository::save(state.storage.as_ref(), &job).await?;
+    if !JobRepository::save(state.storage.as_ref(), &job).await? {
+        return Err(LudiumError::InvalidState(format!("Job {job_id} already finished")));
+    }
 
-    let worker = match job.job_type {
-        JobType::GenerateReference => Some(WorkerType::ImageGen),
-        JobType::Generate3D => Some(WorkerType::Trellis),
-        _ => None,
-    };
-    if let (Some(worker), Some(worker_job_id)) = (worker, job.worker_job_id.as_ref()) {
-        let bridge = worker_bridge(state).await;
-        if let Err(e) = bridge.cancel_job(worker, worker_job_id).await {
-            tracing::warn!("Worker cancel for job {job_id} failed (runner will retry): {e}");
-        }
+    if let Some(worker_job_id) = job.worker_job_id.clone() {
+        let targets = cancel_targets(state, job.job_type).await;
+        // Best effort and in the background: an unreachable worker must not delay the reply.
+        tokio::spawn(async move {
+            for (worker, bridge) in targets {
+                if let Err(error) = bridge.cancel_job(worker, &worker_job_id).await {
+                    tracing::debug!("Worker cancel of {worker_job_id} on {}: {error}", bridge.base_url(worker));
+                }
+            }
+        });
     }
     Ok(job)
+}
+
+/// Workers that may hold the worker-side job. A reference job can submit to the geometry
+/// worker (camera guides) and to the image or six-view worker; an unknown id is a 404 there.
+async fn cancel_targets(state: &AppState, job_type: JobType) -> Vec<(WorkerType, DockerBridge)> {
+    let mut config = worker_bridge(state).await.config;
+    config.timeout_secs = 10;
+    let mut targets = vec![(WorkerType::Geometry, DockerBridge::new(config.clone()))];
+    if job_type == JobType::GenerateReference {
+        targets.push((WorkerType::ImageGen, DockerBridge::new(config.clone())));
+        if let Ok(Some(url)) = SettingsRepository::get_setting(state.storage.as_ref(), "multi_view_url").await
+            && let Ok(url) = http_endpoint(&url)
+        {
+            let mut views = config;
+            views.image_gen_url = url.as_str().trim_end_matches('/').to_owned();
+            targets.push((WorkerType::ImageGen, DockerBridge::new(views)));
+        }
+    } else if job_type != JobType::Generate3D {
+        targets.clear();
+    }
+    targets
 }
 
 /// Lists a project's jobs after marking abandoned ones (no heartbeat) as failed.
@@ -192,6 +213,15 @@ pub(crate) enum RunError {
     Failed(String),
 }
 
+impl RunError {
+    pub(crate) fn timing_status(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
 impl From<LudiumError> for RunError {
     fn from(e: LudiumError) -> Self {
         RunError::Failed(e.to_string())
@@ -205,6 +235,7 @@ struct WorkerOutput {
     model: String,
     model_revision: String,
     worker_url: String,
+    parameters: serde_json::Value,
 }
 
 async fn run_generation(
@@ -212,12 +243,12 @@ async fn run_generation(
     job_id: Uuid,
     asset: Asset,
     previous_status: AssetStatus,
-    reference_paths: Vec<PathBuf>,
-    reference_ids: Vec<Uuid>,
+    reference: AssetReference,
     seed: Option<i64>,
 ) {
-    let outcome =
-        drive_generation(&state, job_id, &asset, &reference_paths, &reference_ids, seed).await;
+    let timing = RuntimeTiming::new(job_id, "geometry");
+    let outcome = timing.scope(drive_generation(&state, job_id, &asset, &reference, seed)).await;
+    timing.finish(&state.data_dir, outcome.as_ref().map_or_else(RunError::timing_status, |_| "ready")).await;
     let (status, error) = match outcome {
         Ok(()) => return,
         Err(RunError::Cancelled) => (JobStatus::Cancelled, "Cancelled by user".to_string()),
@@ -241,23 +272,31 @@ async fn drive_generation(
     state: &AppState,
     job_id: Uuid,
     asset: &Asset,
-    reference_paths: &[PathBuf],
-    reference_ids: &[Uuid],
+    reference: &AssetReference,
     seed: Option<i64>,
 ) -> std::result::Result<(), RunError> {
+    let started = Instant::now();
+    let reference_path = Path::new(&reference.file_path);
+    let bytes = tokio::fs::read(reference_path).await.map_err(LudiumError::from)?;
+    let name = reference_path.file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "reference.png".into());
+    record_elapsed("read_reference", started);
     // 1. Wait for the GPU (another generation or an LLM inference may hold it)
     let lease = wait_for_gpu(state, job_id).await?;
 
-    // 2. Exclusive GPU section: unload LLM, admission control, TRELLIS, VRAM release, LLM reload
-    let llm = crate::services::llm_config::resolve_llm(state).await;
+    // 2. Switch models and render while holding the shared GPU lease.
+    let released_previous = gpu_runtime::prepare_generation(state).await?;
+    let required_mb = state.gpu_scheduler.config().await.default_geometry_vram_mb;
     let worker_result = state
         .gpu_scheduler
-        .run_exclusive_3d(&lease, llm.provider.as_ref(), &llm.model, async {
-            Ok(run_on_worker(state, job_id, reference_paths, seed).await)
+        .run_exclusive_gpu(&lease, required_mb, released_previous, async {
+            Ok(run_on_worker(state, job_id, bytes, &name, seed, false).await)
         })
         .await;
     drop(lease);
     let output = worker_result??;
+    let postprocess = Instant::now();
 
     // 3. Store the model in the project folder
     heartbeat(state, job_id, JobStatus::Processing, 0.85).await?;
@@ -287,15 +326,16 @@ async fn drive_generation(
     let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset.id).await?;
     let spec_version =
         AssetSpecRepository::current_spec_version(state.storage.as_ref(), asset.id).await?;
-    let mode = if reference_paths.len() > 1 {
-        "multi_image_to_3d"
+    let (generator, mut processing_pipeline) = if output.model == "wushuang98/Direct3D-V3" {
+        ("direct3d-v3", vec!["vecshape.image_to_mesh".into(), "direct3d-v3.refine".into()])
     } else {
-        "image_to_3d"
+        ("geometry", vec!["geometry.image_to_3d".into()])
     };
+    processing_pipeline.push(doctor_step);
     let provenance = Provenance {
         id: Uuid::new_v4(),
         version_id: Uuid::nil(),
-        generator: "trellis".into(),
+        generator: generator.into(),
         model: output.model,
         model_version: output.model_revision,
         seed: output.seed,
@@ -304,19 +344,18 @@ async fn drive_generation(
             .map(|s| s.description.clone())
             .unwrap_or_else(|| asset.name.clone()),
         asset_spec_version: spec_version,
-        reference_images: reference_paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
+        reference_images: vec![reference.file_path.clone()],
         generation_parameters: serde_json::json!({
-            "mode": mode,
+            "mode": "image_to_3d",
             "requested_seed": seed,
             "worker_job_id": output.worker_job_id,
             "worker_url": output.worker_url,
             "job_id": job_id.to_string(),
-            "reference_ids": reference_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "reference_ids": [reference.id],
+            "reference_views": reference.view.into_iter().collect::<Vec<_>>(),
+            "worker_parameters": output.parameters,
         }),
-        processing_pipeline: vec![format!("trellis.{mode}"), doctor_step],
+        processing_pipeline,
         created_at: Utc::now(),
     };
     let source = if existing_versions.is_empty() {
@@ -338,7 +377,7 @@ async fn drive_generation(
     }
 
     // 6. Automatic repair: the repaired mesh becomes the next (current) version, the raw
-    //    TRELLIS output stays one version back. A failed or skipped repair is recorded, not fatal.
+    //    Direct3D-V3 output stays one version back. A failed or skipped repair is recorded, not fatal.
     if auto_repair_enabled(state).await {
         heartbeat(state, job_id, JobStatus::Processing, 0.95).await?;
         if doctor_service::find_blender_binary_with_state(state).await.is_none() {
@@ -352,130 +391,155 @@ async fn drive_generation(
 
     // Generated, inspected and waiting for a human decision
     set_asset_status(state, asset.id, AssetStatus::Review).await?;
-    finish_job(state, job_id, JobStatus::Ready, None).await?;
+    finish_ready(state, job_id).await?;
+    record_elapsed("postprocess", postprocess);
     Ok(())
 }
 
-/// Submits the reference images to TRELLIS and follows the worker job to completion.
+/// Builds the mesh needed for camera guides when the concept has no matching generated GLB.
+/// The reference job holds the GPU lease for both the coarse mesh and the image worker.
+pub(crate) async fn coarse_view_mesh(
+    state: &AppState,
+    job_id: Uuid,
+    image: Vec<u8>,
+    seed: Option<i64>,
+) -> std::result::Result<Vec<u8>, RunError> {
+    let required = state.gpu_scheduler.config().await.default_geometry_vram_mb;
+    state.gpu_scheduler.check_admission(required, 0).await?;
+    Ok(run_on_worker(state, job_id, image, "reference.png", seed, true).await?.glb)
+}
+
+/// Submits the selected reference to the 3D worker and follows the job to completion.
 async fn run_on_worker(
     state: &AppState,
     job_id: Uuid,
-    reference_paths: &[PathBuf],
+    bytes: Vec<u8>,
+    name: &str,
     seed: Option<i64>,
+    coarse_only: bool,
 ) -> std::result::Result<WorkerOutput, RunError> {
-    let bridge = worker_bridge(state).await;
-    let worker_url = bridge.config.trellis_url.clone();
+    let bridge = &state.docker_bridge;
+    let worker_url = bridge.config.geometry_url.clone();
+    let phase = if coarse_only { "guide_geometry" } else { "geometry" };
 
+    let started = Instant::now();
     let status = bridge
-        .get_worker_status(WorkerType::Trellis)
+        .get_worker_status(WorkerType::Geometry)
         .await
         .map_err(|e| {
             RunError::Failed(format!(
-                "TRELLIS worker is not reachable at {worker_url} ({e}). Start it with: \
-                 docker compose -f docker/docker-compose.yml up -d trellis"
+                "Direct3D-V3 worker is not reachable at {worker_url} ({e}). Start it with: \
+                 docker compose -f docker/docker-compose.yml up -d direct3d"
             ))
         })?;
-    let model = status["model_name"].as_str().unwrap_or("unknown").to_string();
-    let model_revision = status["model_revision"].as_str().unwrap_or("unknown").to_string();
-
-    let mut images = Vec::with_capacity(reference_paths.len());
-    for path in reference_paths {
-        let bytes = tokio::fs::read(path).await.map_err(LudiumError::from)?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "reference.png".into());
-        images.push((bytes, name));
-    }
-
+    record_elapsed(&format!("{phase}.status_request"), started);
     if is_cancelled(state, job_id).await? {
         return Err(RunError::Cancelled);
     }
-    let submitted = if images.len() == 1 {
-        let (bytes, name) = images.remove(0);
-        bridge
-            .trellis_generate_image_to_3d(bytes, &name, seed, None, None)
-            .await?
-    } else {
-        bridge
-            .trellis_generate_multi_image_to_3d(images, seed, None, None)
-            .await?
-    };
-    let worker_job_id = submitted.job_id.clone();
-    update_job(state, job_id, |job| {
-        job.worker_job_id = Some(worker_job_id.clone());
-    })
-    .await?;
-
-    let started = Instant::now();
-    let mut seed_used = submitted.seed;
-    loop {
-        if is_cancelled(state, job_id).await? {
-            let _ = bridge.cancel_job(WorkerType::Trellis, &worker_job_id).await;
-            return Err(RunError::Cancelled);
-        }
-        if started.elapsed() > MAX_GENERATION_TIME {
-            let _ = bridge.cancel_job(WorkerType::Trellis, &worker_job_id).await;
-            return Err(RunError::Failed(format!(
-                "Generation exceeded {} minutes",
-                MAX_GENERATION_TIME.as_secs() / 60
-            )));
-        }
-
-        let w = bridge
-            .get_job_status(WorkerType::Trellis, &worker_job_id)
-            .await?;
-        seed_used = w.seed.or(seed_used);
-        match w.status.as_str() {
-            "queued" => heartbeat(state, job_id, JobStatus::Queued, 0.02).await?,
-            "downloading_model" => {
-                heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
-            }
-            // Worker progress covers geometry and texture baking; leave room for download + doctor
-            "running" => {
-                heartbeat(
-                    state,
-                    job_id,
-                    JobStatus::GeneratingGeometry,
-                    0.05 + w.progress.clamp(0.0, 1.0) * 0.75,
-                )
-                .await?
-            }
-            "completed" => break,
-            "cancelled" => return Err(RunError::Cancelled),
-            "failed" => {
-                return Err(RunError::Failed(format!(
-                    "TRELLIS failed: {}",
-                    w.error.unwrap_or_else(|| "unknown error".into())
-                )));
-            }
-            other => {
-                return Err(RunError::Failed(format!(
-                    "TRELLIS reported unknown job status '{other}'"
-                )));
-            }
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-
-    heartbeat(state, job_id, JobStatus::Processing, 0.8).await?;
-    let glb = bridge
-        .download_job_result(WorkerType::Trellis, &worker_job_id)
+    gpu_runtime::run_worker(state, WorkerType::Geometry, async {
+        let dispatched = Instant::now();
+        let submitted = bridge.geometry_generate_image_to_3d(bytes, name, seed, coarse_only).await?;
+        record_elapsed(&format!("{phase}.submit"), dispatched);
+        let worker_job_id = submitted.job_id.clone();
+        update_job(state, job_id, |job| {
+            job.worker_job_id = Some(worker_job_id.clone());
+        })
         .await?;
-    if glb.len() < 12 || &glb[0..4] != b"glTF" {
-        return Err(RunError::Failed(
-            "TRELLIS returned a file that is not a GLB".into(),
-        ));
-    }
 
-    Ok(WorkerOutput {
-        glb,
-        worker_job_id,
-        seed: seed_used,
-        model,
-        model_revision,
-        worker_url,
+        let started = Instant::now();
+        let progress_limit = if coarse_only { 0.37 } else { 0.8 };
+        let mut seed_used = submitted.seed;
+        let completed = loop {
+            if is_cancelled(state, job_id).await? {
+                let _ = bridge.cancel_job(WorkerType::Geometry, &worker_job_id).await;
+                return Err(RunError::Cancelled);
+            }
+            if started.elapsed() > MAX_GENERATION_TIME {
+                let _ = bridge.cancel_job(WorkerType::Geometry, &worker_job_id).await;
+                return Err(RunError::Failed(format!(
+                    "Generation exceeded {} minutes",
+                    MAX_GENERATION_TIME.as_secs() / 60
+                )));
+            }
+
+            let w = bridge
+                .get_job_status(WorkerType::Geometry, &worker_job_id)
+                .await?;
+            if matches!(w.status.as_str(), "completed" | "cancelled" | "failed") {
+                record_elapsed(&format!("{phase}.worker_wait"), started);
+                if let Some(timing) = RuntimeTiming::current() {
+                    timing.record_worker(phase, dispatched, &w.timings_ms);
+                    if let Some(seed) = w.seed.or(submitted.seed) {
+                        timing.detail(&format!("{phase}.seed"), seed.to_string());
+                    }
+                    if let Some(model) = w.model_name.as_ref().or(submitted.model_name.as_ref()) {
+                        timing.detail(&format!("{phase}.model"), model);
+                    }
+                    if let Some(revision) = w.model_revision.as_ref().or(submitted.model_revision.as_ref()) {
+                        timing.detail(&format!("{phase}.revision"), revision);
+                    }
+                }
+            }
+            seed_used = w.seed.or(seed_used);
+            match w.status.as_str() {
+                "queued" => heartbeat(state, job_id, JobStatus::Queued, 0.02).await?,
+                "downloading_model" => {
+                    heartbeat(state, job_id, JobStatus::DownloadingModel, 0.05).await?
+                }
+                // Reserve progress for the remaining application stages.
+                "running" => {
+                    heartbeat(
+                        state,
+                        job_id,
+                        JobStatus::GeneratingGeometry,
+                        0.05 + w.progress.clamp(0.0, 1.0) * (progress_limit - 0.05),
+                    )
+                    .await?
+                }
+                "completed" => break w,
+                "cancelled" => return Err(RunError::Cancelled),
+                "failed" => {
+                    return Err(RunError::Failed(format!(
+                        "Direct3D-V3 failed: {}",
+                        w.error.unwrap_or_else(|| "unknown error".into())
+                    )));
+                }
+                other => {
+                    return Err(RunError::Failed(format!(
+                        "Direct3D-V3 reported unknown job status '{other}'"
+                    )));
+                }
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+
+        heartbeat(state, job_id, JobStatus::Processing, progress_limit).await?;
+        let started = Instant::now();
+        let glb = bridge
+            .download_job_result(WorkerType::Geometry, &worker_job_id)
+            .await?;
+        record_elapsed(&format!("{phase}.download"), started);
+        if glb.len() < 12 || &glb[0..4] != b"glTF" {
+            return Err(RunError::Failed(
+                "Direct3D-V3 returned a file that is not a GLB".into(),
+            ));
+        }
+
+        Ok(WorkerOutput {
+            glb,
+            worker_job_id,
+            seed: seed_used,
+            model: completed.model_name.or(submitted.model_name).unwrap_or_else(|| {
+                status["model_name"].as_str().unwrap_or("unknown").into()
+            }),
+            model_revision: completed.model_revision.or(submitted.model_revision).unwrap_or_else(|| {
+                status["model_revision"].as_str().unwrap_or("unknown").into()
+            }),
+            worker_url,
+            parameters: completed.generation_parameters,
+        })
     })
+    .await
 }
 
 // ---------------- Helpers ----------------
@@ -502,24 +566,64 @@ async fn note_processing_step(state: &AppState, version: &AssetVersion, step: &s
     }
 }
 
-/// Worker client honoring the `trellis_url` and `image_gen_url` settings.
+/// Worker client honoring the `geometry_url` and `image_gen_url` settings.
 pub async fn worker_bridge(state: &AppState) -> DockerBridge {
     let mut config = state.docker_bridge.config.clone();
-    let setting = |key: &'static str| async move {
-        match SettingsRepository::get_setting(state.storage.as_ref(), key).await {
-            Ok(Some(url)) if !url.trim().is_empty() => {
-                Some(url.trim().trim_end_matches('/').to_string())
+    if let Ok(settings) = SettingsRepository::get_all_settings(state.storage.as_ref()).await {
+        for (key, endpoint) in [
+            ("geometry_url", &mut config.geometry_url),
+            ("image_gen_url", &mut config.image_gen_url),
+        ] {
+            if let Some(url) = settings.get(key).map(|url| url.trim().trim_end_matches('/'))
+                .filter(|url| !url.is_empty())
+            {
+                *endpoint = url.to_owned();
             }
-            _ => None,
         }
-    };
-    if let Some(url) = setting("trellis_url").await {
-        config.trellis_url = url;
-    }
-    if let Some(url) = setting("image_gen_url").await {
-        config.image_gen_url = url;
     }
     DockerBridge::new(config)
+}
+
+/// Keep submission, polling, result retrieval and cancellation on the same worker.
+pub(crate) async fn with_configured_workers(state: &AppState) -> AppState {
+    let mut runner = state.clone();
+    runner.docker_bridge = std::sync::Arc::new(worker_bridge(state).await);
+    runner
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct WorkerModelStatus {
+    pub model_name: String,
+    pub model_revision: Option<String>,
+    pub model_downloaded: Option<bool>,
+    pub gpu_available: Option<bool>,
+    #[serde(default)]
+    pub supports_views: bool,
+}
+
+/// Read the model configured in a compatible worker without starting a job or loading weights.
+pub async fn probe_worker_model(worker: WorkerType, endpoint: &str) -> Result<WorkerModelStatus> {
+    let mut config = crate::providers::DockerBridgeConfig {
+        timeout_secs: 5,
+        ..Default::default()
+    };
+    let configured = match worker {
+        WorkerType::Geometry => &mut config.geometry_url,
+        WorkerType::ImageGen => &mut config.image_gen_url,
+        WorkerType::StableFast3D => return Err(LudiumError::ValidationError(
+            "Model discovery is available for Direct3D-V3 and reference image workers".into(),
+        )),
+    };
+    if !endpoint.trim().is_empty() {
+        *configured = http_endpoint(endpoint)?.as_str().trim_end_matches('/').to_owned();
+    }
+    let status = DockerBridge::new(config).get_worker_status(worker).await?;
+    let status: WorkerModelStatus = serde_json::from_value(status)
+        .map_err(|_| LudiumError::Provider("Endpoint did not return compatible worker model status".into()))?;
+    if status.model_name.trim().is_empty() {
+        return Err(LudiumError::Provider("Worker did not report a model name".into()));
+    }
+    Ok(status)
 }
 
 /// Waits until this process can take the GPU lease, sending heartbeats meanwhile.
@@ -527,13 +631,18 @@ pub(crate) async fn wait_for_gpu(
     state: &AppState,
     job_id: Uuid,
 ) -> std::result::Result<GpuLease, RunError> {
-    loop {
-        heartbeat(state, job_id, JobStatus::Queued, 0.0).await?;
-        if let Some(lease) = state.gpu_scheduler.try_acquire()? {
-            return Ok(lease);
+    let started = Instant::now();
+    let result = async {
+        loop {
+            heartbeat(state, job_id, JobStatus::Queued, 0.0).await?;
+            if let Some(lease) = state.gpu_scheduler.try_acquire()? {
+                return Ok(lease);
+            }
+            tokio::time::sleep(GPU_WAIT_POLL).await;
         }
-        tokio::time::sleep(GPU_WAIT_POLL).await;
-    }
+    }.await;
+    record_elapsed("gpu_wait", started);
+    result
 }
 
 pub(crate) async fn set_asset_status(state: &AppState, asset_id: Uuid, status: AssetStatus) -> Result<()> {
@@ -549,9 +658,15 @@ pub(crate) async fn update_job(state: &AppState, job_id: Uuid, f: impl FnOnce(&m
     let mut job = JobRepository::get(state.storage.as_ref(), job_id)
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Job {job_id} not found")))?;
+    if job.status.is_terminal() {
+        return Ok(job);
+    }
     f(&mut job);
-    JobRepository::save(state.storage.as_ref(), &job).await?;
-    Ok(job)
+    if JobRepository::save(state.storage.as_ref(), &job).await? {
+        return Ok(job);
+    }
+    JobRepository::get(state.storage.as_ref(), job_id).await?
+        .ok_or_else(|| LudiumError::NotFound(format!("Job {job_id} not found")))
 }
 
 pub(crate) async fn is_cancelled(state: &AppState, job_id: Uuid) -> Result<bool> {
@@ -571,15 +686,8 @@ pub(crate) async fn heartbeat(
     let mut job = JobRepository::get(state.storage.as_ref(), job_id)
         .await?
         .ok_or_else(|| RunError::Failed(format!("Job {job_id} disappeared")))?;
-    match job.status {
-        JobStatus::Cancelled => return Err(RunError::Cancelled),
-        // Marked failed by stale detection while we were blocked; stop rather than resurrect it
-        JobStatus::Failed => {
-            return Err(RunError::Failed(
-                job.error.unwrap_or_else(|| "Job was marked failed".into()),
-            ));
-        }
-        _ => {}
+    if job.status.is_terminal() {
+        return Err(stopped_job(job));
     }
     // Update the row just read instead of fetching it a second time
     if job.started_at.is_none() && status != JobStatus::Queued {
@@ -588,8 +696,29 @@ pub(crate) async fn heartbeat(
     job.status = status;
     job.progress = job.progress.max(progress);
     job.heartbeat_at = Some(Utc::now());
-    JobRepository::save(state.storage.as_ref(), &job).await?;
-    Ok(())
+    if JobRepository::save(state.storage.as_ref(), &job).await? {
+        return Ok(());
+    }
+    let current = JobRepository::get(state.storage.as_ref(), job_id).await?
+        .ok_or_else(|| RunError::Failed(format!("Job {job_id} disappeared")))?;
+    Err(stopped_job(current))
+}
+
+fn stopped_job(job: Job) -> RunError {
+    if job.status == JobStatus::Cancelled {
+        RunError::Cancelled
+    } else {
+        RunError::Failed(job.error.unwrap_or_else(|| format!("Job {} ended as {}", job.id, job.status)))
+    }
+}
+
+pub(crate) async fn finish_ready(state: &AppState, job_id: Uuid) -> std::result::Result<(), RunError> {
+    let job = finish_job(state, job_id, JobStatus::Ready, None).await?;
+    if job.status == JobStatus::Ready {
+        Ok(())
+    } else {
+        Err(stopped_job(job))
+    }
 }
 
 pub(crate) async fn finish_job(
@@ -597,12 +726,8 @@ pub(crate) async fn finish_job(
     job_id: Uuid,
     status: JobStatus,
     error: Option<String>,
-) -> Result<()> {
+) -> Result<Job> {
     update_job(state, job_id, |job| {
-        // A user cancellation that raced with completion wins
-        if job.status == JobStatus::Cancelled && status != JobStatus::Cancelled {
-            return;
-        }
         job.status = status;
         job.error = error;
         if status == JobStatus::Ready {
@@ -611,12 +736,12 @@ pub(crate) async fn finish_job(
         job.completed_at = Some(Utc::now());
         job.heartbeat_at = Some(Utc::now());
     })
-    .await?;
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use super::*;
     use crate::services::{gpu_scheduler::VramMetrics, project_service};
     use ludium_core::domain::{
@@ -651,8 +776,8 @@ mod tests {
         Fails,
     }
 
-    /// Fake TRELLIS worker: /status, /generate/image-to-3d, /jobs/{id}, /jobs/{id}/result
-    async fn fake_trellis(outcome: Outcome, submits: Arc<AtomicUsize>) -> String {
+    /// Fake Direct3D-V3 worker: /status, /generate/image-to-3d, /jobs/{id}, /jobs/{id}/result
+    async fn fake_geometry(outcome: Outcome, submits: Arc<AtomicUsize>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
@@ -692,7 +817,9 @@ mod tests {
                         .to_string();
                     let (status, ctype, body): (u16, &str, Vec<u8>) =
                         if line.starts_with("GET /status") {
-                            (200, "application/json", br#"{"model_name":"microsoft/TRELLIS-image-large","model_revision":"rev-test"}"#.to_vec())
+                            (200, "application/json", br#"{"model_name":"wushuang98/Direct3D-V3","model_revision":"rev-test","model_loaded":false}"#.to_vec())
+                        } else if line.starts_with("POST /model/unload") {
+                            (200, "application/json", br#"{"model_loaded":false}"#.to_vec())
                         } else if line.starts_with("POST /generate/image-to-3d") {
                             submits.fetch_add(1, Ordering::SeqCst);
                             (200, "application/json", br#"{"job_id":"w-1","status":"queued","progress":0.0,"seed":7}"#.to_vec())
@@ -702,7 +829,7 @@ mod tests {
                             let n = polls.fetch_add(1, Ordering::SeqCst);
                             let body = match (outcome, n) {
                                 (_, 0) => r#"{"job_id":"w-1","status":"running","progress":0.5,"seed":7}"#,
-                                (Outcome::Completes, _) => r#"{"job_id":"w-1","status":"completed","progress":1.0,"seed":7}"#,
+                                (Outcome::Completes, _) => r#"{"job_id":"w-1","status":"completed","progress":1.0,"seed":7,"generation_parameters":{"resolution":512,"num_steps":15},"timings_ms":{"vecshape_load":18}}"#,
                                 (Outcome::Fails, _) => r#"{"job_id":"w-1","status":"failed","progress":0.2,"error":"CUDA_OOM: out of memory","seed":7}"#,
                             };
                             (200, "application/json", body.as_bytes().to_vec())
@@ -724,10 +851,11 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn setup(trellis_url: &str) -> (AppState, Asset, PathBuf) {
+    async fn setup(geometry_url: &str) -> (AppState, Asset, PathBuf) {
         let data_dir = std::env::temp_dir().join(format!("ludium-gen-test-{}", Uuid::new_v4()));
         let storage = SqliteStorage::new(":memory:").await.unwrap();
-        let state = AppState::new(Arc::new(storage)).with_data_dir(data_dir.clone());
+        let mut state = AppState::new(Arc::new(storage)).with_data_dir(data_dir.clone());
+        state.llm_provider = Arc::new(crate::providers::MockLLMProvider::default());
         // Plenty of free VRAM, independent of the machine running the tests
         state
             .gpu_scheduler
@@ -739,7 +867,7 @@ mod tests {
                 is_hardware_reported: true,
             }))
             .await;
-        SettingsRepository::set_setting(state.storage.as_ref(), "trellis_url", trellis_url)
+        SettingsRepository::set_setting(state.storage.as_ref(), "geometry_url", geometry_url)
             .await
             .unwrap();
         // Same Asset Doctor results whether or not Blender is installed on this machine
@@ -799,9 +927,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_generation_keeps_its_configured_worker() {
+        let original_submits = Arc::new(AtomicUsize::new(0));
+        let original = fake_geometry(Outcome::Completes, original_submits.clone()).await;
+        let selected_submits = Arc::new(AtomicUsize::new(0));
+        let selected = fake_geometry(Outcome::Completes, selected_submits.clone()).await;
+        let (state, asset, data_dir) = setup(&original).await;
+
+        let status = probe_worker_model(WorkerType::Geometry, &selected).await.unwrap();
+        assert_eq!(status.model_name, "wushuang98/Direct3D-V3");
+        assert_eq!(status.model_revision.as_deref(), Some("rev-test"));
+
+        let lease = state.gpu_scheduler.try_acquire().unwrap().unwrap();
+        let job = start_generation(
+            &state,
+            GenerateAssetRequest { asset_id: asset.id, images: vec![png()], seed: None },
+        )
+        .await
+        .unwrap();
+        SettingsRepository::set_setting(state.storage.as_ref(), "geometry_url", &selected)
+            .await
+            .unwrap();
+        drop(lease);
+
+        let done = wait_terminal(&state, job.id).await;
+        assert_eq!(done.status, JobStatus::Ready, "{:?}", done.error);
+        assert_eq!(original_submits.load(Ordering::SeqCst), 1);
+        assert_eq!(selected_submits.load(Ordering::SeqCst), 0);
+        assert_eq!(worker_bridge(&state).await.base_url(WorkerType::Geometry), selected);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn test_generation_creates_version_with_provenance() {
         let submits = Arc::new(AtomicUsize::new(0));
-        let url = fake_trellis(Outcome::Completes, submits.clone()).await;
+        let url = fake_geometry(Outcome::Completes, submits.clone()).await;
         let (state, asset, data_dir) = setup(&url).await;
 
         let job = start_generation(
@@ -830,7 +990,7 @@ mod tests {
         let versions = asset_service::list_asset_versions(&state, asset.id).await.unwrap();
         let v = &versions[0];
         assert_eq!(std::fs::read(&v.version.file_path).unwrap(), tiny_glb());
-        // The raw TRELLIS output is v1; the automatic repair is v2 and current
+        // The raw Direct3D-V3 output is v1; the automatic repair is v2 and current
         #[cfg(unix)]
         {
             assert_eq!(versions.len(), 2);
@@ -848,8 +1008,10 @@ mod tests {
         }
         let prov = v.provenance.as_ref().unwrap();
         assert_eq!(prov.seed, Some(7));
-        assert_eq!(prov.model, "microsoft/TRELLIS-image-large");
+        assert_eq!(prov.model, "wushuang98/Direct3D-V3");
         assert_eq!(prov.model_version, "rev-test");
+        assert_eq!(prov.generator, "direct3d-v3");
+        assert_eq!(prov.generation_parameters["worker_parameters"]["resolution"], 512);
         assert!(std::path::Path::new(&prov.reference_images[0]).is_file());
         let refs = reference_service::list_references(&state, asset.id).await.unwrap();
         assert_eq!(refs.len(), 1);
@@ -860,14 +1022,71 @@ mod tests {
         );
         assert!(prov.processing_pipeline.iter().any(|s| s.starts_with("doctor.inspect")));
 
+        let timing_path = data_dir.join("runtime-timings").join(format!("{}.json", job.id));
+        let started = Instant::now();
+        let data = loop {
+            match tokio::fs::read(&timing_path).await {
+                Ok(data) => break data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && started.elapsed() < Duration::from_secs(2) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("runtime timing report: {error}"),
+            }
+        };
+        let timing: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(timing["status"], "ready");
+        assert_eq!(timing["stages_ms"]["geometry.vecshape_load"], 18);
+        assert!(timing["stages_ms"]["worker_release"].is_u64());
+
         // The GPU was given back
         assert!(state.gpu_scheduler.try_acquire().unwrap().is_some());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
+    async fn cancel_stops_the_worker_job_without_a_live_runner() {
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let url = crate::test_support::fake_route_server(Arc::new({
+            let deletes = deletes.clone();
+            move |request: &str| {
+                if request.starts_with("DELETE /jobs/orphan ") {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                (200, "application/json", br#"{"status":"cancelled"}"#.to_vec())
+            }
+        }))
+        .await;
+        let (state, asset, data_dir) = setup(&url).await;
+        // A job left running by a process that has exited: no runner polls it.
+        let job = Job {
+            id: Uuid::new_v4(),
+            project_id: asset.project_id,
+            asset_id: Some(asset.id),
+            job_type: JobType::Generate3D,
+            status: JobStatus::GeneratingGeometry,
+            progress: 0.4,
+            error: None,
+            created_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            completed_at: None,
+            worker_job_id: Some("orphan".into()),
+            heartbeat_at: Some(Utc::now()),
+        };
+        JobRepository::save(state.storage.as_ref(), &job).await.unwrap();
+
+        let cancelled = cancel_generation(&state, job.id).await.unwrap();
+        assert_eq!(cancelled.status, JobStatus::Cancelled);
+        let started = Instant::now();
+        while deletes.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn test_worker_failure_fails_job_and_restores_asset() {
-        let url = fake_trellis(Outcome::Fails, Arc::new(AtomicUsize::new(0))).await;
+        let url = fake_geometry(Outcome::Fails, Arc::new(AtomicUsize::new(0))).await;
         let (state, asset, data_dir) = setup(&url).await;
         let job = start_generation(
             &state,
@@ -912,7 +1131,7 @@ mod tests {
     #[tokio::test]
     async fn test_requires_reference_image_and_single_active_job() {
         let submits = Arc::new(AtomicUsize::new(0));
-        let url = fake_trellis(Outcome::Completes, submits.clone()).await;
+        let url = fake_geometry(Outcome::Completes, submits.clone()).await;
         let (state, asset, data_dir) = setup(&url).await;
 
         let err = start_generation(
@@ -966,7 +1185,7 @@ mod tests {
     #[tokio::test]
     async fn test_without_images_uses_approved_references() {
         let submits = Arc::new(AtomicUsize::new(0));
-        let url = fake_trellis(Outcome::Completes, submits.clone()).await;
+        let url = fake_geometry(Outcome::Completes, submits.clone()).await;
         let (state, asset, data_dir) = setup(&url).await;
         let uploaded = reference_service::add_uploaded_references(&state, &asset, &[png()])
             .await
@@ -998,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_provenance_records_spec_revision() {
-        let url = fake_trellis(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
+        let url = fake_geometry(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
         let (state, asset, data_dir) = setup(&url).await;
         let spec = crate::services::reference_service::tests_support_spec(asset.id);
         AssetSpecRepository::save_spec(state.storage.as_ref(), &spec).await.unwrap();
@@ -1023,7 +1242,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_repair_can_be_turned_off() {
-        let url = fake_trellis(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
+        let url = fake_geometry(Outcome::Completes, Arc::new(AtomicUsize::new(0))).await;
         let (state, asset, data_dir) = setup(&url).await;
         SettingsRepository::set_setting(state.storage.as_ref(), "auto_repair", "false")
             .await

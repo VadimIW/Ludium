@@ -126,7 +126,7 @@ export interface ReuseSuggestion {
 }
 
 export interface CompiledPrompts {
-  trellis_prompt: string;
+  geometry_prompt: string;
   sf3d_prompt: string;
   reference_image_prompt: string;
   negative_prompt: string;
@@ -143,7 +143,7 @@ export interface Job {
   created_at: string;
   started_at?: string;
   completed_at?: string;
-  /** Job id on the TRELLIS worker, once submitted */
+  /** Job id on the geometry worker, once submitted */
   worker_job_id?: string;
   /** Last liveness report of the process running the job */
   heartbeat_at?: string;
@@ -163,10 +163,21 @@ export interface AssetSpec {
   reference_image_ids: string[];
 }
 
+export interface ManualAssetSpec {
+  description: string;
+  style: string;
+  max_triangles?: number;
+  texture_resolution?: number;
+  dimensions?: AssetSpec['dimensions'];
+}
+
 export type ReferenceStatus = 'Candidate' | 'Approved' | 'Rejected';
 export type ReferenceDecision = 'approve' | 'reject' | 'delete';
 
 /** Mirrors ludium_core::domain::reference::AssetReference: a 2D image a 3D model is made from */
+export const REFERENCE_VIEWS = ['front', 'back', 'left', 'right', 'top', 'bottom'] as const;
+export type ReferenceView = typeof REFERENCE_VIEWS[number];
+
 export interface AssetReference {
   id: string;
   asset_id: string;
@@ -180,6 +191,7 @@ export interface AssetReference {
   model: string;
   model_version: string;
   job_id?: string | null;
+  view?: ReferenceView | null;
   created_at: string;
 }
 
@@ -190,6 +202,13 @@ export interface ReferencePrompts {
 
 /** Job statuses after which a job never changes */
 export const TERMINAL_JOB_STATUSES = ['Ready', 'Failed', 'Cancelled'];
+
+export interface WorkerModelStatus {
+  model_name: string;
+  model_revision: string | null;
+  model_downloaded: boolean | null;
+  gpu_available: boolean | null;
+}
 
 export interface WorkerHealth {
   status: string;
@@ -205,7 +224,7 @@ export interface WorkerJobResponse {
   progress: number;
   error?: string;
   result_url?: string;
-  /** Seed the worker actually used (TRELLIS reports it even when none was requested) */
+  /** Seed the worker actually used, even when none was requested */
   seed?: number;
 }
 
@@ -242,6 +261,29 @@ export interface ExportAssetResult {
   exported_files: string[];
   engine: string;
   metadata_created: string[];
+  exported_lods?: { level: number; ratio: number; face_count: number; vertex_count: number; file: string }[];
+  exported_textures?: string[];
+}
+
+export type MeshOptimization =
+  | { operation: 'retopology'; target_triangles?: number }
+  | { operation: 'bake'; source_version_id?: string; resolution?: number }
+  | { operation: 'resize_textures'; max_size?: number }
+  | {
+      operation: 'texture_with_flux';
+      prompt?: string;
+      seed?: number;
+      resolution?: 512 | 1024;
+      reference_id?: string;
+    };
+
+export interface MeshOptimizationResult {
+  operation: MeshOptimization['operation'];
+  version_id: string;
+  file_path: string;
+  changed: boolean;
+  health: AssetHealthReport;
+  details: Record<string, unknown>;
 }
 
 export interface DecimateResult {
@@ -887,12 +929,13 @@ export const api = {
       assetId: string,
       targetEngine?: GameEngine,
       format?: string,
-      destinationDir?: string
+      destinationDir?: string,
+      includeLods = false,
     ): Promise<ExportAssetResult> => {
       return callIpc<ExportAssetResult>(
         'export_asset',
-        { assetId, targetEngine, format, destinationDir },
-        () => ({
+        { assetId, targetEngine, format, destinationDir, includeLods },
+        includeLods ? undefined : () => ({
           asset_id: assetId,
           source_file: `mock_assets/${assetId}.glb`,
           destination_dir: destinationDir || 'exports/godot',
@@ -936,7 +979,7 @@ export const api = {
               created_at: new Date(Date.now() - 3600000).toISOString(),
               prompt: 'Initial model generation',
               seed: 42,
-              worker: 'trellis',
+              worker: 'geometry',
             },
           ];
         }
@@ -1001,6 +1044,9 @@ export const api = {
       return callIpc<AssetSpec | null>('get_asset_spec', { assetId }, () => null);
     },
 
+    saveManualSpec: (assetId: string, input: ManualAssetSpec) =>
+      callIpc<{ spec: AssetSpec; version: number }>('save_manual_asset_spec', { assetId, input }),
+
     /** Every saved version of the spec, oldest first */
     listSpecRevisions: async (assetId: string): Promise<AssetSpecRevision[]> => {
       return callIpc<AssetSpecRevision[]>('list_spec_revisions', { assetId }, () => []);
@@ -1024,8 +1070,10 @@ export const api = {
       jobId?: string;
       filePath?: string;
     }): Promise<ArrayBuffer | null> => {
-      const data = await callIpc<ArrayBuffer | null>('get_asset_model_data', params, () => null);
-      return data && data.byteLength > 0 ? data : null;
+      const data = await callIpc<ArrayBuffer | number[] | null>('get_asset_model_data', params, () => null);
+      // Tauri's WebView message transport can return the raw bytes as a JSON array.
+      const bytes = Array.isArray(data) ? Uint8Array.from(data).buffer : data;
+      return bytes && bytes.byteLength > 0 ? bytes : null;
     },
   },
 
@@ -1081,6 +1129,18 @@ export const api = {
         return job;
       });
     },
+
+    generateViews: (assetId: string, referenceId: string): Promise<Job> =>
+      callIpc<Job>('generate_reference_views', { assetId, referenceId }),
+
+    regenerateView: (assetId: string, referenceId: string): Promise<Job> =>
+      callIpc<Job>('regenerate_reference_view', { assetId, referenceId }),
+
+    editView: (assetId: string, referenceId: string, prompts: ReferencePrompts): Promise<Job> =>
+      callIpc<Job>('edit_reference_view', { assetId, referenceId, prompts }),
+
+    approveViews: (assetId: string, jobId: string): Promise<AssetReference[]> =>
+      callIpc<AssetReference[]>('approve_reference_views', { assetId, jobId }),
 
     /** Returns the updated reference, or null when deleted */
     review: async (
@@ -1210,7 +1270,7 @@ export const api = {
   },
 
   ai: {
-    checkWorkerHealth: async (worker: 'trellis' | 'sf3d' | 'image_gen'): Promise<WorkerHealth> => {
+    checkWorkerHealth: async (worker: 'geometry' | 'sf3d' | 'image_gen'): Promise<WorkerHealth> => {
       return callIpc<WorkerHealth>('check_worker_health', { worker }, () => {
         return {
           status: 'browser_mock',
@@ -1224,6 +1284,9 @@ export const api = {
   },
 
   doctor: {
+    optimizeMesh: (assetId: string, operation: MeshOptimization): Promise<MeshOptimizationResult> =>
+      callIpc<MeshOptimizationResult>('optimize_mesh', { assetId, operation }),
+
     /** Stored report of the asset's current version (null if never inspected) */
     getLatestReport: async (assetId: string): Promise<AssetHealthReport | null> => {
       return callIpc<AssetHealthReport | null>('get_asset_health', { assetId }, () => null);
@@ -1606,7 +1669,7 @@ export const api = {
     }): Promise<CompiledPrompts> => {
       return callIpc<CompiledPrompts>('compile_asset_prompt', params, () => {
         return {
-          trellis_prompt: `3D model of ${params.spec.description || 'Asset'}, clean manifold geometry, game-ready PBR textures, neutral studio white lighting.`,
+          geometry_prompt: `3D model of ${params.spec.description || 'Asset'}, clean manifold geometry, game-ready neutral studio shape.`,
           sf3d_prompt: `Isolated 3D model of ${params.spec.description || 'Asset'}, centered, front view, clean silhouette, studio backdrop.`,
           reference_image_prompt: `Concept art of ${params.spec.description || 'Asset'}, orthographic view, game asset presentation, Unreal Engine 5 render style, 8k resolution.`,
           negative_prompt: 'blurry, lowres, distorted, multiple objects, watermark, complex background',
@@ -1670,8 +1733,8 @@ export const api = {
           { step_name: '2. Docker Available', is_healthy: true, details: 'Docker Desktop WSL2 engine online' },
           { step_name: '3. Ollama Reachable', is_healthy: true, details: 'Ollama local inference container online' },
           { step_name: '4. Qwen Model Available', is_healthy: true, details: 'Qwen3.5-9B Q4_K_M (262k context, Q8 KV) verified' },
-          { step_name: '5. TRELLIS Container Reachable', is_healthy: true, details: 'Port 8001 connected (127.0.0.1)' },
-          { step_name: '6. TRELLIS API Healthy', is_healthy: true, details: 'Supervisor API healthy, model lazy-unloaded' },
+          { step_name: '5. Geometry worker reachable', is_healthy: true, details: 'Port 8001 connected (127.0.0.1)' },
+          { step_name: '6. Geometry API healthy', is_healthy: true, details: 'Supervisor API healthy, model lazy-unloaded' },
           { step_name: '7. GPU Metrics Available', is_healthy: true, details: 'VRAM: 10240 MB free / 16384 MB total' },
           { step_name: '8. Inference Test Successful', is_healthy: true, details: 'Local LLM generation prompt passed' },
         ],
@@ -1738,14 +1801,25 @@ export const api = {
       }));
     },
 
-    swapModel: async (target: 'llm' | 'trellis'): Promise<string> => {
+    swapModel: async (target: 'llm' | 'image' | 'geometry'): Promise<string> => {
       return callIpc<string>('swap_model', { target }, () =>
-        target === 'llm' ? 'Loaded LLM: qwen3.5:9b' : 'TRELLIS activated; LLM unloaded from VRAM'
+        target === 'llm' ? 'Loaded LLM: qwen3.5:9b' : `Ready for ${target === 'image' ? 'image' : '3D'} generation.`
       );
     },
   },
 
   settings: {
+    listLlmModels: async (provider: string, endpoint: string, apiKey?: string): Promise<string[]> => {
+      return callIpc<string[]>('list_llm_models', { provider, endpoint, apiKey });
+    },
+
+    probeWorkerModel: async (
+      worker: 'geometry' | 'image_gen' | 'multi_view',
+      endpoint: string,
+    ): Promise<WorkerModelStatus> => {
+      return callIpc<WorkerModelStatus>('probe_worker_model', { worker, endpoint });
+    },
+
     getAll: async (): Promise<Record<string, string>> => {
       return callIpc<Record<string, string>>('get_app_settings', undefined, () => {
         return getStored<Record<string, string>>(STORAGE_KEYS.SETTINGS, {
@@ -1754,6 +1828,7 @@ export const api = {
           llm_provider: 'ollama',
           llm_model: 'qwen3.5:9b',
           llm_base_url: 'http://localhost:11434',
+          geometry_url: 'http://127.0.0.1:8001',
           default_export_engine: 'Godot',
         });
       });

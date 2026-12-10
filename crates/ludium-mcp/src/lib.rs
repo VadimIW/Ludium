@@ -4,7 +4,10 @@
 //! HTTP (`POST /mcp`, loopback only), connecting external AI agents directly to Ludium's
 //! game design, asset planning, and 3D generation capabilities.
 
+mod asset_workflow_tools;
+mod design_tools;
 pub mod http;
+mod project_tools;
 pub mod protocol;
 pub mod server;
 pub mod tools;
@@ -133,6 +136,83 @@ mod tests {
         assert!(names.contains(&"asset.set_version"));
         assert!(names.contains(&"memory.record_decision"));
         assert!(names.contains(&"memory.list_decisions"));
+        for name in [
+            "game.list_projects", "game.create_project", "game.update_project",
+            "game.create_section", "game.update_brief", "asset.apply_plan",
+            "asset.get_spec", "asset.save_spec", "asset.upload_references",
+            "asset.retopology", "asset.bake", "asset.resize_textures", "asset.texture_with_flux",
+        ] {
+            assert!(names.contains(&name), "{name} missing from MCP catalog");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_can_author_project_design_and_assets_without_inference() {
+        async fn call(server: &McpServer, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            });
+            let response = server.handle_message(&request.to_string()).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], false, "{tool}: {response}");
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+
+        let (server, original_id) = setup_test_server().await;
+        let project = call(&server, "game.create_project", json!({
+            "name": "Harbor Workshop", "description": "A game about restoring a small harbor"
+        })).await;
+        let id = &project["id"];
+        assert_ne!(id, &json!(original_id));
+        let projects = call(&server, "game.list_projects", json!({})).await;
+        assert!(projects.as_array().unwrap().iter().any(|project| &project["id"] == id));
+        let project = call(&server, "game.update_project", json!({
+            "project_id": id, "stage": "MVP"
+        })).await;
+        assert_eq!(project["stage"], "MVP");
+
+        let (brief, section) = tokio::join!(
+            call(&server, "game.update_brief", json!({"project_id": id, "genre": "Cozy crafting"})),
+            call(&server, "game.create_section", json!({
+                "project_id": id, "title": "First delivery", "content": "Deliver a crate to the pier."
+            })),
+        );
+        assert_eq!(brief["genre"], "Cozy crafting");
+        call(&server, "game.update_design", json!({
+            "project_id": id, "section_id": section["id"], "status": "Review"
+        })).await;
+        let gdd = call(&server, "game.get_design", json!({"project_id": id})).await;
+        assert_eq!(gdd["genre"], "Cozy crafting");
+        assert!(gdd["sections"].as_array().unwrap().iter().any(|item| {
+            item["id"] == section["id"] && item["status"] == "Review"
+                && item["content"] == "Deliver a crate to the pier."
+        }));
+
+        let plan = json!({"project_id": id, "items": [{
+            "name": "Delivery crate", "asset_type": "Prop", "category": "Props",
+            "reason": "First delivery container", "priority": "High", "suggested_style": "Painted oak"
+        }]});
+        let assets = call(&server, "asset.apply_plan", plan.clone()).await;
+        let asset_id = &assets[0]["id"];
+        assert_eq!(call(&server, "asset.apply_plan", plan).await, json!([]));
+        assert!(call(&server, "asset.get_spec", json!({"asset_id": asset_id})).await.is_null());
+
+        let spec = json!({
+            "description": "Stackable painted oak delivery crate",
+            "visual": {"style": "Painted oak", "references": []},
+            "geometry": {"target": "GameReady", "max_triangles": 4000, "manifold_preferred": true},
+            "textures": {"resolution": 1024, "pbr": true},
+            "engine_targets": ["Godot"],
+            "preferred_generation_mode": "ImageTo3D", "reference_image_ids": []
+        });
+        let written = call(&server, "asset.save_spec", json!({"asset_id": asset_id, "spec": spec})).await;
+        assert_eq!(written["revision"], 1);
+        let saved = call(&server, "asset.get_spec", json!({"asset_id": asset_id})).await;
+        assert_eq!(saved["geometry"]["max_triangles"], 4000);
+        let asset = call(&server, "asset.get", json!({"asset_id": asset_id})).await;
+        assert_eq!(asset["status"], "SpecReady");
     }
 
     #[tokio::test]

@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 fn parse_worker_type(worker: &str) -> Result<WorkerType, String> {
     match worker.to_lowercase().as_str() {
-        "trellis" => Ok(WorkerType::Trellis),
+        "geometry" | "direct3d" | "direct3d-v3" => Ok(WorkerType::Geometry),
         "stable_fast_3d" | "sf3d" | "stablefast3d" => Ok(WorkerType::StableFast3D),
         "image_gen" | "imagegen" | "image" => Ok(WorkerType::ImageGen),
         other => Err(format!("Unknown worker type: {}", other)),
@@ -365,10 +365,35 @@ pub async fn check_worker_health(
     worker: String,
 ) -> Result<WorkerHealth, String> {
     let wt = parse_worker_type(&worker)?;
-    // Honors the trellis_url / image_gen_url settings
+    // Honors the geometry_url / image_gen_url settings
     generation_service::worker_bridge(&state)
         .await
         .check_health(wt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn probe_worker_model(
+    worker: String,
+    endpoint: String,
+) -> Result<generation_service::WorkerModelStatus, String> {
+    let multi_view = worker == "multi_view";
+    let kind = if multi_view { WorkerType::ImageGen } else { parse_worker_type(&worker)? };
+    let model = generation_service::probe_worker_model(kind, &endpoint).await.map_err(|e| e.to_string())?;
+    if multi_view && !model.supports_views {
+        return Err("The worker does not advertise six-view generation".into());
+    }
+    Ok(model)
+}
+
+#[tauri::command]
+pub async fn list_llm_models(
+    provider: String,
+    endpoint: String,
+    api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    ludium_api::services::llm_config::discover_models(&provider, &endpoint, api_key.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -385,7 +410,7 @@ fn decode_base64_image(data: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Starts a 3D generation for an asset from one or more reference images (none: the asset's
-/// approved references). The backend runs the whole pipeline (GPU lock, TRELLIS, download,
+/// approved references). The backend runs the whole pipeline (GPU lock, Direct3D-V3, download,
 /// Asset Doctor, new version); poll `list_jobs`.
 #[tauri::command]
 pub async fn generate_asset(
@@ -446,6 +471,52 @@ pub async fn generate_asset_references(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_reference_views(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    reference_id: Uuid,
+    seed: Option<i64>,
+) -> Result<Job, String> {
+    reference_service::start_reference_views(&state, asset_id, reference_id, seed)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn approve_reference_views(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    job_id: Uuid,
+) -> Result<Vec<AssetReference>, String> {
+    reference_service::approve_reference_views(&state, asset_id, job_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn regenerate_reference_view(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    reference_id: Uuid,
+) -> Result<Job, String> {
+    reference_service::start_reference_view_regeneration(&state, asset_id, reference_id, None)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn edit_reference_view(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    reference_id: Uuid,
+    prompts: reference_service::ReferencePrompts,
+) -> Result<Job, String> {
+    reference_service::start_reference_view_regeneration(&state, asset_id, reference_id, Some(prompts))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The prompts reference generation would use for this asset (spec + Art Style Guide).
@@ -709,7 +780,7 @@ pub async fn compile_asset_prompt(
         .map_err(|e| e.to_string())?;
 
     let pt = match target.as_deref() {
-        Some("trellis") => PromptTarget::Trellis,
+        Some("geometry") => PromptTarget::Geometry,
         Some("sf3d") => PromptTarget::StableFast3D,
         Some("reference") => PromptTarget::ReferenceImage,
         _ => PromptTarget::All,
@@ -737,6 +808,17 @@ pub async fn generate_asset_spec(
 }
 
 #[tauri::command]
+pub async fn save_manual_asset_spec(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    input: planner_service::ManualAssetSpec,
+) -> Result<planner_service::SavedAssetSpec, String> {
+    planner_service::save_manual_asset_spec(&state, asset_id, input)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn detect_asset_reuse(
     state: State<'_, AppState>,
     project_id: String,
@@ -760,18 +842,12 @@ pub async fn get_runtime_health(
     state: State<'_, AppState>,
 ) -> Result<ludium_api::services::runtime_manager::RuntimeHealthReport, String> {
     let bridge = generation_service::worker_bridge(&state).await;
-    let trellis = ludium_api::providers::TrellisProvider::new(bridge.clone());
+    let geometry = ludium_api::providers::GeometryProvider::new(bridge.clone());
     let image_gen = ludium_api::providers::ImageGenProvider::new(bridge);
     let llm = ludium_api::services::llm_config::resolve_llm(&state).await;
     let report = state
         .runtime_manager
-        .run_runtime_health_check(
-            llm.provider.as_ref(),
-            &llm.model,
-            &trellis,
-            &image_gen,
-            &state.gpu_scheduler,
-        )
+        .run_runtime_health_check(&state, &llm, &geometry, &image_gen)
         .await;
     Ok(report)
 }
@@ -800,40 +876,28 @@ pub async fn get_ai_memory(
         .map_err(|e| e.to_string())
 }
 
-/// Manually moves the GPU between the LLM and the 3D runtime.
-/// TRELLIS is never kept resident: it is loaded inside each generation job.
+/// Selects an LLM or generation mode through the same GPU lease as normal jobs.
 #[tauri::command]
 pub async fn swap_model(state: State<'_, AppState>, target: String) -> Result<String, String> {
-    use ludium_api::services::gpu_scheduler::VramState;
-    let llm = ludium_api::services::llm_config::resolve_llm(&state).await;
-    let _lease = state
-        .gpu_scheduler
-        .try_acquire()
-        .map_err(|e| e.to_string())?
-        .ok_or("The GPU is busy with a 3D generation; try again when it finishes")?;
+    use ludium_api::services::{gpu_runtime, llm_config};
     match target.to_lowercase().as_str() {
         "llm" | "qwen" => {
-            llm.provider
-                .load_model(&llm.model)
+            let llm = llm_config::resolve_llm(&state).await;
+            llm_config::run_llm(&state, &llm, llm.provider.load_model(&llm.model))
                 .await
                 .map_err(|e| e.to_string())?;
-            state
-                .gpu_scheduler
-                .transition_state(VramState::LlmActive)
-                .await
-                .or_else(|_| Ok::<(), String>(()))?;
             Ok(format!("Loaded LLM: {}", llm.model))
         }
-        "trellis" | "3d" => {
-            llm.provider
-                .unload_model(&llm.model)
-                .await
-                .map_err(|e| e.to_string())?;
-            state.gpu_scheduler.force_reset_to_idle().await;
-            Ok("LLM unloaded from VRAM; TRELLIS loads on demand for each generation job".into())
+        "geometry" | "3d" => {
+            gpu_runtime::stop_local_runtime(&state).await.map_err(|e| e.to_string())?;
+            Ok("Ready for 3D generation. Direct3D-V3 loads with the next job.".into())
+        }
+        "image" | "flux" => {
+            gpu_runtime::stop_local_runtime(&state).await.map_err(|e| e.to_string())?;
+            Ok("Ready for image generation. FLUX loads with the next job.".into())
         }
         other => Err(format!(
-            "Unknown swap target: {other}. Expected 'llm' or 'trellis'."
+            "Unknown swap target: {other}. Expected 'llm', 'image' or 'geometry'."
         )),
     }
 }
@@ -847,14 +911,26 @@ pub async fn export_asset(
     target_engine: Option<String>,
     format: Option<String>,
     destination_dir: Option<String>,
+    include_lods: Option<bool>,
 ) -> Result<doctor_service::ExportAssetResult, String> {
     let a_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
     let eng = parse_enum::<GameEngine>("target_engine", target_engine.as_deref())?;
     let dest = destination_dir.map(PathBuf::from);
 
-    doctor_service::export_asset(&state, a_uuid, eng, format, dest)
+    doctor_service::export_asset_files(&state, a_uuid, eng, format, dest, include_lods.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn optimize_mesh(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    operation: doctor_service::MeshOptimization,
+) -> Result<doctor_service::MeshOptimizationResult, String> {
+    doctor_service::optimize_mesh(&state, asset_id, operation)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1127,6 +1203,15 @@ pub async fn save_app_settings(
     settings: std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     use ludium_core::storage::repository::SettingsRepository;
+    for (key, label) in [
+        ("geometry_url", "Direct3D-V3"),
+        ("image_gen_url", "Reference image worker"),
+        ("multi_view_url", "Six-view worker"),
+    ] {
+        if let Some(endpoint) = settings.get(key).filter(|url| !url.trim().is_empty()) {
+            ludium_api::providers::http_endpoint(endpoint).map_err(|error| format!("{label} — {error}"))?;
+        }
+    }
     SettingsRepository::set_settings(state.storage.as_ref(), &settings)
         .await
         .map_err(|e| e.to_string())?;
@@ -1211,8 +1296,8 @@ mod tests {
 
     #[test]
     fn test_parse_worker_type() {
-        assert_eq!(parse_worker_type("trellis").unwrap(), WorkerType::Trellis);
-        assert_eq!(parse_worker_type("TRELLIS").unwrap(), WorkerType::Trellis);
+        assert_eq!(parse_worker_type("geometry").unwrap(), WorkerType::Geometry);
+        assert_eq!(parse_worker_type("Direct3D-V3").unwrap(), WorkerType::Geometry);
         assert_eq!(parse_worker_type("sf3d").unwrap(), WorkerType::StableFast3D);
         assert_eq!(
             parse_worker_type("stable_fast_3d").unwrap(),

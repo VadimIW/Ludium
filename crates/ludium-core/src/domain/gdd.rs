@@ -14,6 +14,15 @@ pub struct GameDesignDocument {
     pub sections: Vec<GddSection>,
 }
 
+#[derive(Debug, Default)]
+pub struct UpdateGddBrief {
+    pub title: Option<String>,
+    pub tagline: Option<Option<String>>,
+    pub description: Option<Option<String>>,
+    pub genre: Option<Option<String>>,
+    pub style: Option<Option<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GddSection {
     pub id: Uuid,

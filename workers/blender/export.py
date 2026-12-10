@@ -61,7 +61,7 @@ def export_model(filepath):
         except AttributeError:
             bpy.ops.export_scene.obj(filepath=filepath)
     elif ext == ".fbx":
-        bpy.ops.export_scene.fbx(filepath=filepath)
+        bpy.ops.export_scene.fbx(filepath=filepath, path_mode='COPY', embed_textures=True)
     else:
         raise ValueError(f"Unsupported export file extension: {ext}")
 

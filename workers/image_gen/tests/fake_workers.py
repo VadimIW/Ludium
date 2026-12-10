@@ -5,6 +5,12 @@ import time
 
 def ok_worker(model_dir, params, output_paths, result_queue):
     assert os.path.isdir(model_dir)
+    result_queue.put({"type": "timing", "phase": "fake_worker_phase", "duration_ms": 1})
+    result_queue.put({
+        "type": "timing",
+        "phase": "first_png",
+        "duration_ms": round((time.perf_counter() - params["_process_started_at"]) * 1000),
+    })
     for i, path in enumerate(output_paths):
         result_queue.put({"type": "progress", "value": (i + 1) / len(output_paths), "stage": f"image_{i + 1}"})
         # Not a real PNG: the content proves which seed produced which file
@@ -25,4 +31,10 @@ def crash_worker(model_dir, params, output_paths, result_queue):
 
 
 def slow_worker(model_dir, params, output_paths, result_queue):
+    time.sleep(60)
+
+
+def slow_partial_worker(model_dir, params, output_paths, result_queue):
+    with open(output_paths[0], "wb") as image:
+        image.write(b"partial result")
     time.sleep(60)

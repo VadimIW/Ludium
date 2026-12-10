@@ -5,7 +5,6 @@ import { router } from './router';
 // Fonts ship with the app (the CSP blocks third-party font hosts, and the desktop app must
 // render the same offline); each script subset is only fetched when its characters appear
 import '@fontsource-variable/inter';
-import '@fontsource-variable/cinzel';
 import './styles/globals.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

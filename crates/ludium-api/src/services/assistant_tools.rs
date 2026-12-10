@@ -185,7 +185,7 @@ async fn run(state: &AppState, project_id: Uuid, call: &ToolCall) -> Result<(Str
                 if status.as_ref().is_some_and(|s| a.status.to_string().to_lowercase() != *s) {
                     continue;
                 }
-                let approved = reference_service::approved_references(state, a.id).await?.len();
+                let approved = reference_service::approved_image_count(state, a.id).await?;
                 items.push(json!({
                     "id": a.id, "name": a.name, "type": a.asset_type, "category": a.category,
                     "status": a.status, "approved_reference_images": approved,

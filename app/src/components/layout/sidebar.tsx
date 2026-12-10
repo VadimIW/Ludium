@@ -10,12 +10,8 @@ import {
   Settings,
   type LucideIcon,
 } from 'lucide-react';
-import { Laurel } from '@/components/roman/Laurel';
-import { OrnamentRule } from '@/components/roman/ornaments';
-import { RomanScene } from '@/components/roman/RomanScene';
 import { useGenerationStore } from '@/stores/generation';
 import { TERMINAL_JOB_STATUSES } from '@/lib/api';
-import { MOTTO } from '@/lib/roman';
 
 interface NavEntry {
   name: string;
@@ -25,7 +21,7 @@ interface NavEntry {
 
 const SECTIONS: { title: string; items: NavEntry[] }[] = [
   {
-    title: 'Main',
+    title: 'Overview',
     items: [
       { name: 'Home', path: '/', icon: Home },
       { name: 'AI Assistant', path: '/ai-assistant', icon: Sparkles },
@@ -40,10 +36,6 @@ const SECTIONS: { title: string; items: NavEntry[] }[] = [
       { name: 'Generations', path: '/generations', icon: WandSparkles },
     ],
   },
-  {
-    title: 'Manage',
-    items: [{ name: 'Settings', path: '/settings', icon: Settings }],
-  },
 ];
 
 export function Sidebar() {
@@ -52,31 +44,33 @@ export function Sidebar() {
     (s) => s.jobs.filter((j) => !TERMINAL_JOB_STATUSES.includes(j.status)).length
   );
 
+  const settingsActive = pathname.startsWith('/settings');
+
   return (
-    <aside className="relative flex h-full w-[252px] shrink-0 flex-col border-r border-gold/15 bg-gradient-to-b from-obsidian-light via-obsidian to-obsidian shadow-[inset_-1px_0_0_rgba(241,217,138,0.04)]">
+    <aside className="flex h-full w-[220px] shrink-0 flex-col border-r border-white/[0.07] bg-obsidian-light">
       {/* Brand */}
-      <Link to="/" className="group flex flex-col items-center px-6 pt-6 pb-4" aria-label="Ludium home">
-        <div className="flex items-center gap-2.5">
-          <Laurel className="h-10 w-10 transition-transform duration-500 group-hover:rotate-[8deg]" />
-          <span className="font-display text-[30px] font-bold leading-none text-gold-metal">Ludium</span>
-        </div>
-        <span className="engraved mt-2 text-center text-[8.5px] leading-[1.9] tracking-[0.34em] text-stone">
-          AI-native tools
-          <br />
-          for game creators
-        </span>
+      <Link
+        to="/"
+        className="flex h-14 shrink-0 items-center border-b border-white/[0.07] px-4"
+        aria-label="Ludium home"
+      >
+        <img
+          src="/ludium-logo.svg"
+          alt="Ludium"
+          width={477}
+          height={128}
+          className="h-7 w-auto"
+        />
       </Link>
-      <OrnamentRule className="px-6" />
 
       {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 py-4">
+      <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-5">
         {SECTIONS.map((section) => (
-          <div key={section.title} className="mb-5">
-            <h2 className="engraved mb-2 flex items-center gap-2 px-3 text-[9.5px] text-stone">
+          <div key={section.title}>
+            <h2 className="mb-1.5 px-2.5 text-[11px] font-medium text-stone">
               {section.title}
-              <span className="h-px flex-1 bg-gradient-to-r from-stone/30 to-transparent" />
             </h2>
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-0.5">
               {section.items.map((item) => {
                 const isActive = item.path === '/' ? pathname === '/' : pathname.startsWith(item.path);
                 const Icon = item.icon;
@@ -87,23 +81,25 @@ export function Sidebar() {
                     to={item.path}
                     aria-current={isActive ? 'page' : undefined}
                     className={cn(
-                      'group relative flex h-10 items-center gap-3 rounded-sm border px-3 text-[14px] transition-all duration-150',
+                      'group relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors',
                       isActive
-                        ? 'border-gold/35 bg-gradient-to-r from-crimson/80 via-burgundy/70 to-burgundy/30 text-marble shadow-[inset_0_1px_0_rgba(255,220,200,0.08),0_6px_16px_-10px_rgba(155,28,49,0.9)]'
-                        : 'border-transparent text-marble-dim hover:border-gold/10 hover:bg-white/[0.03] hover:text-marble'
+                        ? 'bg-white/[0.07] font-medium text-marble'
+                        : 'text-marble-dim hover:bg-white/[0.04] hover:text-marble'
                     )}
                   >
-                    {isActive && <span className="absolute -left-3 top-1.5 bottom-1.5 w-[3px] rounded-r bg-gold" />}
+                    {isActive && (
+                      <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-gold" />
+                    )}
                     <Icon
                       className={cn(
-                        'h-[18px] w-[18px] transition-colors',
-                        isActive ? 'text-gold-light' : 'text-stone group-hover:text-gold'
+                        'h-4 w-4 shrink-0 transition-colors',
+                        isActive ? 'text-gold' : 'text-stone group-hover:text-marble-dim'
                       )}
-                      strokeWidth={1.6}
+                      strokeWidth={1.75}
                     />
-                    <span className="flex-1">{item.name}</span>
+                    <span className="flex-1 truncate">{item.name}</span>
                     {badge !== null && (
-                      <span className="grid h-5 min-w-5 place-items-center rounded-full border border-gold/40 bg-gold/15 px-1.5 text-[10px] font-semibold text-gold-light animate-glow">
+                      <span className="grid h-5 min-w-5 place-items-center rounded-full bg-gold/15 px-1.5 font-mono text-[10px] font-semibold text-gold-light">
                         {badge}
                       </span>
                     )}
@@ -115,16 +111,30 @@ export function Sidebar() {
         ))}
       </nav>
 
-      {/* Arch vignette with the motto */}
-      <div className="px-4 pb-4 [@media(max-height:780px)]:hidden">
-        <div className="relative h-40 overflow-hidden rounded-t-[999px] rounded-b-md border border-gold/25 shadow-[inset_0_0_0_3px_rgba(11,11,15,0.9),inset_0_0_0_4px_rgba(212,175,55,0.15)]">
-          <RomanScene viewBox="560 150 330 270" align="xMidYMid" className="absolute inset-0 h-full w-full" />
-          <div className="absolute inset-0 bg-gradient-to-t from-obsidian via-obsidian/30 to-transparent" />
-          <div className="absolute inset-x-0 bottom-3 text-center">
-            <p className="engraved text-[10px] leading-relaxed tracking-[0.3em] text-gold-light">{MOTTO}</p>
-            <p className="mt-0.5 text-[10px] italic text-marble-dim">From ideas to legendary worlds</p>
-          </div>
-        </div>
+      {/* Bottom pinned Settings */}
+      <div className="border-t border-white/[0.07] p-2.5">
+        <Link
+          to="/settings"
+          aria-current={settingsActive ? 'page' : undefined}
+          className={cn(
+            'group relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors',
+            settingsActive
+              ? 'bg-white/[0.07] font-medium text-marble'
+              : 'text-marble-dim hover:bg-white/[0.04] hover:text-marble'
+          )}
+        >
+          {settingsActive && (
+            <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-gold" />
+          )}
+          <Settings
+            className={cn(
+              'h-4 w-4 shrink-0 transition-colors',
+              settingsActive ? 'text-gold' : 'text-stone group-hover:text-marble-dim'
+            )}
+            strokeWidth={1.75}
+          />
+          <span className="flex-1 truncate">Settings</span>
+        </Link>
       </div>
     </aside>
   );

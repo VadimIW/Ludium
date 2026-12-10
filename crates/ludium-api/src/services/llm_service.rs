@@ -608,6 +608,8 @@ Here is what I suggest:
                     r#"{"message":{"role":"assistant","content":"(script exhausted)"},"done":true}"#.into()
                 });
                 (200, "application/x-ndjson", answer.into_bytes())
+            } else if req.starts_with("GET /api/ps ") {
+                (200, "application/json", br#"{"models":[]}"#.to_vec())
             } else {
                 (200, "application/json", b"{}".to_vec())
             }

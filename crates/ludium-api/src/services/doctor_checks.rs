@@ -30,6 +30,8 @@ pub struct PbrMaps {
     pub roughness: bool,
     #[serde(default)]
     pub metallic: bool,
+    #[serde(default)]
+    pub ambient_occlusion: bool,
 }
 
 /// Measurements of a model file. `None` = not measured.

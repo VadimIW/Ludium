@@ -1,5 +1,6 @@
-use crate::providers::{GenerationProvider, LLMProvider};
-use crate::services::gpu_scheduler::GpuScheduler;
+use crate::providers::GenerationProvider;
+use crate::services::llm_config::{self, ResolvedLlm};
+use crate::AppState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
@@ -233,16 +234,15 @@ impl AIRuntimeManager {
     /// Section 34 Full Runtime Health Checks (8 steps), plus the reference image worker
     pub async fn run_runtime_health_check(
         &self,
-        llm: &dyn LLMProvider,
-        llm_model: &str,
-        trellis: &dyn GenerationProvider,
+        state: &AppState,
+        llm: &ResolvedLlm,
+        geometry: &dyn GenerationProvider,
         image_gen: &dyn GenerationProvider,
-        scheduler: &GpuScheduler,
     ) -> RuntimeHealthReport {
         let mut steps = Vec::new();
 
         // 1. NVIDIA GPU available?
-        let vram = scheduler.query_actual_vram().await;
+        let vram = state.gpu_scheduler.query_actual_vram().await;
         steps.push(HealthStepResult {
             step_name: "1. NVIDIA GPU Available".into(),
             is_healthy: self.hardware.is_cuda_available || vram.is_hardware_reported,
@@ -268,7 +268,7 @@ impl AIRuntimeManager {
         });
 
         // 3. Ollama reachable?
-        let llm_status = llm.get_status().await;
+        let llm_status = llm.provider.get_status().await;
         let ollama_ok = llm_status.as_ref().map(|s| s.is_available).unwrap_or(false);
         let llm_status_error = llm_status.as_ref().err().map(|e| e.to_string());
         steps.push(HealthStepResult {
@@ -283,7 +283,7 @@ impl AIRuntimeManager {
 
         // 4. Qwen available?
         let profile = self.active_profile().await;
-        let target_model = llm_model.to_lowercase();
+        let target_model = llm.model.to_lowercase();
         let model_present = llm_status
             .as_ref()
             .map(|s| {
@@ -297,44 +297,47 @@ impl AIRuntimeManager {
             step_name: "4. Qwen Model Available".into(),
             is_healthy: ollama_ok && model_present,
             details: if !ollama_ok {
-                format!("Target model: {llm_model} (Ollama unreachable)")
+                format!("Target model: {} (Ollama unreachable)", llm.model)
             } else if model_present {
-                format!("Target model: {llm_model} is pulled")
+                format!("Target model: {} is pulled", llm.model)
             } else {
-                format!("Target model: {llm_model} is not pulled (run: ollama pull {llm_model})")
+                format!(
+                    "Target model: {} is not pulled (run: ollama pull {})",
+                    llm.model, llm.model
+                )
             },
         });
 
-        // 5. TRELLIS container reachable?
-        let trellis_health = trellis.health().await;
-        let trellis_container_ok = trellis_health.is_ok();
-        let trellis_error = trellis_health.as_ref().err().map(|e| e.to_string());
+        // 5. Direct3D-V3 container reachable?
+        let geometry_health = geometry.health().await;
+        let geometry_container_ok = geometry_health.is_ok();
+        let geometry_error = geometry_health.as_ref().err().map(|e| e.to_string());
         steps.push(HealthStepResult {
-            step_name: "5. TRELLIS Container Reachable".into(),
-            is_healthy: trellis_container_ok,
-            details: if trellis_container_ok {
+            step_name: "5. Direct3D-V3 Container Reachable".into(),
+            is_healthy: geometry_container_ok,
+            details: if geometry_container_ok {
                 "Port 8001 connected".into()
             } else {
-                trellis_error
+                geometry_error
                     .clone()
                     .unwrap_or_else(|| "Port 8001 unreachable".into())
             },
         });
 
-        // 6. TRELLIS API healthy?
-        let trellis_api_ok = trellis_health
+        // 6. Direct3D-V3 API healthy?
+        let geometry_api_ok = geometry_health
             .as_ref()
             .map(|h| h.status == "ok")
             .unwrap_or(false);
         steps.push(HealthStepResult {
-            step_name: "6. TRELLIS API Healthy".into(),
-            is_healthy: trellis_api_ok,
-            details: if trellis_api_ok {
-                "TRELLIS supervisor API healthy (lazy load confirmed)".into()
+            step_name: "6. Direct3D-V3 API Healthy".into(),
+            is_healthy: geometry_api_ok,
+            details: if geometry_api_ok {
+                "Direct3D-V3 supervisor API healthy (lazy load confirmed)".into()
             } else {
-                match &trellis_health {
-                    Ok(h) => format!("TRELLIS reported status '{}'", h.status),
-                    Err(_) => "TRELLIS API unreachable".into(),
+                match &geometry_health {
+                    Ok(h) => format!("Direct3D-V3 reported status '{}'", h.status),
+                    Err(_) => "Direct3D-V3 API unreachable".into(),
                 }
             },
         });
@@ -360,7 +363,7 @@ impl AIRuntimeManager {
             max_tokens: Some(4),
             temperature: Some(0.1),
         };
-        let test_res = llm.generate(&test_req).await;
+        let test_res = llm_config::run_llm(state, llm, llm.provider.generate(&test_req)).await;
         steps.push(HealthStepResult {
             step_name: "8. Inference Test Successful".into(),
             is_healthy: test_res.is_ok(),
@@ -383,7 +386,7 @@ impl AIRuntimeManager {
                 ),
                 Err(e) => format!(
                     "{e}. Reference images can still be uploaded; start the generator with \
-                     docker compose -f docker/docker-compose.yml up -d image_gen"
+                     docker compose -f docker/docker-compose.yml up -d flux2_klein"
                 ),
             },
         });
@@ -415,7 +418,92 @@ impl AIRuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{DockerBridge, ImageGenProvider, MockLLMProvider, TrellisProvider};
+    use crate::providers::{
+        DockerBridge, LLMProvider, MockLLMProvider, WorkerHealth, WorkerJobResponse, WorkerType,
+    };
+    use crate::services::{
+        context_manager::ContextManager,
+        gpu_scheduler::{GpuScheduler, VramMetrics},
+        llm_config,
+    };
+    use async_trait::async_trait;
+    use ludium_core::{
+        error::{LudiumError, Result},
+        storage::sqlite::SqliteStorage,
+    };
+    use std::sync::Arc;
+
+    struct TestGenerationProvider(WorkerType);
+
+    #[async_trait]
+    impl GenerationProvider for TestGenerationProvider {
+        fn name(&self) -> &'static str {
+            "TestGenerationProvider"
+        }
+
+        fn worker_type(&self) -> WorkerType {
+            self.0
+        }
+
+        async fn health(&self) -> Result<WorkerHealth> {
+            Ok(WorkerHealth {
+                status: "ok".into(),
+                model_loaded: false,
+                gpu_available: true,
+                vram_total_mb: 16_384.0,
+                vram_used_mb: 0.0,
+            })
+        }
+
+        async fn get_job_status(&self, _job_id: &str) -> Result<WorkerJobResponse> {
+            Err(LudiumError::Provider("not used by runtime health check".into()))
+        }
+
+        async fn download_result(&self, _job_id: &str) -> Result<Vec<u8>> {
+            Err(LudiumError::Provider("not used by runtime health check".into()))
+        }
+
+        async fn cancel_job(&self, _job_id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_hardware() -> HardwareInfo {
+        HardwareInfo {
+            gpu_name: "Test GPU".into(),
+            total_vram_mb: 16_384,
+            system_ram_mb: 32_768,
+            cpu_cores: 16,
+            is_cuda_available: true,
+            is_docker_available: true,
+            is_wsl2_environment: false,
+        }
+    }
+
+    async fn test_state(
+        llm_provider: Arc<dyn LLMProvider>,
+        runtime_manager: Arc<AIRuntimeManager>,
+    ) -> AppState {
+        let state = AppState::with_all(
+            Arc::new(SqliteStorage::new(":memory:").await.unwrap()),
+            Arc::new(DockerBridge::default_bridge()),
+            llm_provider,
+            Arc::new(GpuScheduler::default_scheduler()),
+            Arc::new(ContextManager::default_manager()),
+            runtime_manager,
+        );
+        state
+            .gpu_scheduler
+            .set_simulated_vram(Some(VramMetrics {
+                total_mb: 16_384,
+                used_mb: 4_096,
+                free_mb: 12_288,
+                queried_at: chrono::Utc::now(),
+                is_hardware_reported: true,
+            }))
+            .await;
+        state
+    }
 
     #[test]
     fn test_rtx_4080_balanced_profile_specs() {
@@ -430,35 +518,44 @@ mod tests {
 
     #[tokio::test]
     async fn test_runtime_health_check_runs_all_steps() {
-        let manager = AIRuntimeManager::new();
-        let llm = MockLLMProvider::default();
-        let trellis = TrellisProvider::new(DockerBridge::default_bridge());
-        let image_gen = ImageGenProvider::new(DockerBridge::default_bridge());
-        let scheduler = GpuScheduler::default_scheduler();
-        scheduler
-            .set_simulated_vram(Some(crate::services::gpu_scheduler::VramMetrics {
-                total_mb: 16384,
-                used_mb: 4096,
-                free_mb: 12288,
-                queried_at: chrono::Utc::now(),
-                is_hardware_reported: true,
-            }))
-            .await;
+        let manager = Arc::new(AIRuntimeManager::from_hardware(test_hardware()));
+        let state = test_state(Arc::new(MockLLMProvider::default()), manager.clone()).await;
+        let llm = llm_config::resolve_llm(&state).await;
+        let geometry = TestGenerationProvider(WorkerType::Geometry);
+        let image_gen = TestGenerationProvider(WorkerType::ImageGen);
 
         let report = manager
-            .run_runtime_health_check(&llm, "qwen3.5:9b", &trellis, &image_gen, &scheduler)
+            .run_runtime_health_check(&state, &llm, &geometry, &image_gen)
             .await;
 
         assert_eq!(report.steps.len(), 9);
         assert_eq!(report.steps[8].step_name, "9. Image Worker Reachable");
         assert_eq!(report.steps[0].step_name, "1. NVIDIA GPU Available");
         assert_eq!(report.steps[7].step_name, "8. Inference Test Successful");
+        assert!(report.steps[7].is_healthy);
         assert_eq!(report.active_profile.context_size, 262_144);
     }
 
     #[tokio::test]
+    async fn test_runtime_health_inference_is_skipped_when_gpu_is_busy() {
+        let manager = Arc::new(AIRuntimeManager::from_hardware(test_hardware()));
+        let state = test_state(Arc::new(MockLLMProvider::default()), manager.clone()).await;
+        let llm = llm_config::resolve_llm(&state).await;
+        let geometry = TestGenerationProvider(WorkerType::Geometry);
+        let image_gen = TestGenerationProvider(WorkerType::ImageGen);
+        let _gpu_lease = state.gpu_scheduler.try_acquire().unwrap().unwrap();
+
+        let report = manager
+            .run_runtime_health_check(&state, &llm, &geometry, &image_gen)
+            .await;
+
+        assert!(!report.steps[7].is_healthy);
+        assert!(report.steps[7].details.contains("GPU is busy"));
+    }
+
+    #[tokio::test]
     async fn test_telemetry_recording() {
-        let manager = AIRuntimeManager::new();
+        let manager = AIRuntimeManager::from_hardware(test_hardware());
         let record = TelemetryRecord {
             timestamp: Utc::now(),
             task_type: "LLM_INFERENCE".into(),

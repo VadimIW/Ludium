@@ -11,13 +11,17 @@ use ludium_api::{
 use ludium_core::domain::{
     asset::{AssetCategory, AssetSource, AssetStatus, AssetType},
     gdd::SectionStatus,
+    project::GameEngine,
 };
 use serde_json::{Value, json};
 use std::str::FromStr;
 use uuid::Uuid;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
-    vec![
+    let mut tools = crate::project_tools::definitions();
+    tools.extend(crate::design_tools::definitions());
+    tools.extend(crate::asset_workflow_tools::definitions());
+    tools.extend([
         // Game Design & Project Tools
         ToolDefinition {
             name: "game.get_project".into(),
@@ -141,13 +145,13 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.generate".into(),
-            description: "Generate a 3D model for an existing asset from reference image(s) with local TRELLIS. Without image arguments the asset's approved references are used (see asset.generate_reference / asset.review_reference); images passed here are stored as approved references. Runs in the background: returns a job; poll jobs.get. On success the GLB becomes the asset's current version (with provenance) and the asset moves to Review.".into(),
+            description: "Generate a GLB from one reference image using VecShape and Direct3D-V3. Supply an image or approve a concept with asset.review_reference. An approved view set contributes its front image. Returns a background job for jobs.get. On success the asset has a new version with provenance and moves to Review.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "asset_id": { "type": "string", "description": "UUID of the asset to generate (create it with asset.create first)." },
                     "image_path": { "type": "string", "description": "Path to a reference image on disk." },
-                    "image_paths": { "type": "array", "items": { "type": "string" }, "description": "Several reference images (multi-view) on disk." },
+                    "image_paths": { "type": "array", "items": { "type": "string" }, "description": "Images to save as approved references. The first is used for this generation." },
                     "image_base64": { "type": "string", "description": "Base64-encoded reference image." },
                     "seed": { "type": "integer", "description": "Optional deterministic seed (the used seed is always recorded)." }
                 },
@@ -218,6 +222,31 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "asset.generate_views".into(),
+            description: "Generate front, back, left, right, top and bottom as one set for the selected concept. The default workflow renders one mesh orthographically and uses FLUX for its colors. It uses a matching GLB or builds a coarse VecShape guide. Poll jobs.get and review the images before calling asset.approve_views.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "reference_id": {"type": "string", "format": "uuid"},
+                    "seed": {"type": "integer"}
+                },
+                "required": ["asset_id", "reference_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.approve_views".into(),
+            description: "Approve one complete set of six reference views. For 3D generation, asset.generate uses the front image from that set.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "job_id": {"type": "string", "format": "uuid"}
+                },
+                "required": ["asset_id", "job_id"]
+            }),
+        },
+        ToolDefinition {
             name: "asset.list_references".into(),
             description: "List an asset's reference images (generated candidates and uploads) with status Candidate / Approved / Rejected, file path, prompt, seed and model. Approved references are what asset.generate uses.".into(),
             input_schema: json!({
@@ -266,15 +295,69 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.export".into(),
-            description: "Export an approved asset into game-ready 3D formats (GLB, OBJ, FBX) and update its status to Exported.".into(),
+            description: "Export the current asset model, or export its already generated LOD levels together with a manifest. Run asset.lod on the current version before including LODs.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "asset_id": { "type": "string", "description": "UUID of the asset to export (or use 'id')." },
                     "id": { "type": "string", "description": "Alternative asset UUID parameter." },
-                    "format": { "type": "string", "enum": ["glb", "obj", "fbx"], "description": "Target export format (default: glb)." },
-                    "target_path": { "type": "string", "description": "Optional target folder path." }
+                    "format": { "type": "string", "enum": ["glb", "obj", "fbx"], "description": "Target format. Defaults to GLB for a single model; an LOD bundle uses the engine's default (GLB or FBX)." },
+                    "target_engine": { "type": "string", "enum": ["Godot", "Unity", "Unreal", "Custom"], "description": "Defaults to the asset project's engine." },
+                    "target_path": { "type": "string", "description": "Optional target folder path." },
+                    "include_lods": { "type": "boolean", "description": "Export a separate bundle containing the current version's LOD0 through the final level. Supports GLB or FBX." }
                 }
+            }),
+        },
+        ToolDefinition {
+            name: "asset.retopology".into(),
+            description: "Rebuild the current static mesh with Blender QuadriFlow, preparing a fresh UV atlas. Saves a new GLB version and an editable Blender quad mesh. Run asset.bake to project the source materials onto it.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "target_triangles": {"type": "integer", "minimum": 32, "maximum": 200000, "description": "Approximate triangle target after export. Defaults to the asset spec or 4000."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.bake".into(),
+            description: "Bake base color, tangent-space normal, ambient occlusion, roughness, and metallic from a high-poly static mesh version onto the current version. Saves a new GLB version with embedded textures.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "source_version_id": {"type": "string", "format": "uuid", "description": "Optional high-poly source version of the same asset. Defaults to the version before retopology or decimation, or the source of the previous bake."},
+                    "resolution": {"type": "integer", "enum": [64, 128, 256, 512, 1024, 2048, 4096], "description": "Map size in pixels. Defaults to the asset spec or 1024."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.texture_with_flux".into(),
+            description: "Paint a base-color texture on the current static GLB with the configured FLUX image worker. Saves a new asset version. Uses the selected approved reference by default.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid", "description": "UUID of the asset to texture."},
+                    "prompt": {"type": "string", "maxLength": 1600, "description": "Optional surface appearance. Defaults to the asset spec."},
+                    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Optional unsigned 32-bit generation seed."},
+                    "resolution": {"type": "integer", "enum": [512, 1024], "description": "Optional texture resolution in pixels."},
+                    "reference_id": {"type": "string", "format": "uuid", "description": "Optional UUID of an approved reference. Defaults to the selected approved reference."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.resize_textures".into(),
+            description: "Downscale embedded material textures of the current mesh version, preserving aspect ratio. Saves a new GLB version only when at least one texture is reduced.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "max_size": {"type": "integer", "minimum": 4, "maximum": 8192, "description": "Maximum allowed width or height. Defaults to the asset spec or 512."}
+                },
+                "required": ["asset_id"]
             }),
         },
         ToolDefinition {
@@ -376,7 +459,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "jobs.cancel".into(),
-            description: "Cancel a queued or running job (also stops the TRELLIS worker process).".into(),
+            description: "Cancel a queued or running job (also stops the Direct3D-V3 worker process).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -413,7 +496,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "runtime.get_health".into(),
-            description: "Run the full runtime health check (GPU, Docker, Ollama, Qwen, TRELLIS supervisor, metrics, inference test, reference image worker).".into(),
+            description: "Run the full runtime health check (GPU, Docker, Ollama, Qwen, Direct3D-V3 supervisor, metrics, inference test, reference image worker).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -437,11 +520,21 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 }
             }),
         },
-    ]
+    ]);
+    tools
 }
 
 pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> ToolCallResult {
     match tool_name {
+        "game.list_projects" | "game.create_project" | "game.update_project" => {
+            crate::project_tools::call(state, tool_name, arguments).await
+        }
+        "game.create_section" | "game.update_brief" => {
+            crate::design_tools::call(state, tool_name, arguments).await
+        }
+        "asset.get_spec" | "asset.save_spec" | "asset.apply_plan" | "asset.upload_references" => {
+            crate::asset_workflow_tools::call(state, tool_name, arguments).await
+        }
         // --- game.get_project ---
         "game.get_project" => {
             let proj = if let Some(s) = arguments
@@ -970,6 +1063,28 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             }
         }
 
+        "asset.generate_views" | "asset.approve_views" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            let generate = tool_name == "asset.generate_views";
+            let key = if generate { "reference_id" } else { "job_id" };
+            let Some(id) = arguments.get(key).and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) else {
+                return ToolCallResult::error(format!("{key} must be a UUID"));
+            };
+            let result = if generate {
+                let seed = arguments.get("seed").and_then(Value::as_i64);
+                reference_service::start_reference_views(state, asset_id, id, seed).await.map(|job| json!(job))
+            } else {
+                reference_service::approve_reference_views(state, asset_id, id).await.map(|refs| json!(refs))
+            };
+            match result {
+                Ok(value) => ToolCallResult::text(value.to_string()),
+                Err(error) => ToolCallResult::error(error.to_string()),
+            }
+        }
+
         // --- asset.list_references ---
         "asset.list_references" => {
             let asset_id = match get_uuid_id_or_asset_id(arguments) {
@@ -1085,11 +1200,20 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                 Ok(id) => id,
                 Err(e) => return ToolCallResult::error(e),
             };
-            let format = arguments
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("glb")
-                .to_string();
+            let include_lods = match arguments.get("include_lods") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return ToolCallResult::error("include_lods must be a boolean"),
+            };
+            let format = arguments.get("format").and_then(Value::as_str).map(str::to_string)
+                .or_else(|| (!include_lods).then(|| "glb".into()));
+            let target_engine = match arguments.get("target_engine").and_then(Value::as_str) {
+                Some(engine) => match GameEngine::from_str(engine) {
+                    Ok(engine) => Some(engine),
+                    Err(_) => return ToolCallResult::error(format!("Unknown target engine: {engine}")),
+                },
+                None => None,
+            };
             let target_path = arguments.get("target_path").and_then(|v| v.as_str());
 
             let dest_dir = if let Some(tp) = target_path {
@@ -1101,9 +1225,26 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                 None
             };
 
-            match doctor_service::export_asset(state, asset_id, None, Some(format), dest_dir).await {
+            match doctor_service::export_asset_files(state, asset_id, target_engine, format, dest_dir, include_lods).await {
                 Ok(res) => ToolCallResult::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
                 Err(e) => ToolCallResult::error(e.to_string()),
+            }
+        }
+
+        "asset.retopology" | "asset.bake" | "asset.resize_textures" | "asset.texture_with_flux" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            let mut input = arguments.clone();
+            input["operation"] = json!(tool_name.trim_start_matches("asset."));
+            let operation = match serde_json::from_value::<doctor_service::MeshOptimization>(input) {
+                Ok(operation) => operation,
+                Err(error) => return ToolCallResult::error(format!("Invalid mesh optimization options: {error}")),
+            };
+            match doctor_service::optimize_mesh(state, asset_id, operation).await {
+                Ok(result) => ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap_or_default()),
+                Err(error) => ToolCallResult::error(error.to_string()),
             }
         }
 
@@ -1322,18 +1463,12 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
         // --- runtime.get_health ---
         "runtime.get_health" => {
             let bridge = generation_service::worker_bridge(state).await;
-            let trellis = ludium_api::providers::TrellisProvider::new(bridge.clone());
+            let geometry = ludium_api::providers::GeometryProvider::new(bridge.clone());
             let image_gen = ludium_api::providers::ImageGenProvider::new(bridge);
             let llm = ludium_api::services::llm_config::resolve_llm(state).await;
             let report = state
                 .runtime_manager
-                .run_runtime_health_check(
-                    llm.provider.as_ref(),
-                    &llm.model,
-                    &trellis,
-                    &image_gen,
-                    &state.gpu_scheduler,
-                )
+                .run_runtime_health_check(state, &llm, &geometry, &image_gen)
                 .await;
             ToolCallResult::text(serde_json::to_string_pretty(&report).unwrap_or_default())
         }

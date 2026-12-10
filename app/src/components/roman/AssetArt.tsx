@@ -15,47 +15,42 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-const ART: Record<string, { icon: LucideIcon; glow: string; base: string }> = {
-  characters: { icon: UserRound, glow: '#c2334b', base: '#2a0f16' },
-  weapons: { icon: Swords, glow: '#d4af37', base: '#241a0c' },
-  environment: { icon: Trees, glow: '#5daa74', base: '#0f1d14' },
-  props: { icon: Amphora, glow: '#e3a33b', base: '#26170c' },
-  vehicles: { icon: Ship, glow: '#6f7fd0', base: '#121528' },
-  architecture: { icon: Landmark, glow: '#f1d98a', base: '#1f1a12' },
-  buildings: { icon: Castle, glow: '#c29a62', base: '#1e170f' },
-  textures: { icon: Layers, glow: '#a48fe0', base: '#1a1428' },
-  audio: { icon: Music, glow: '#a48fe0', base: '#1a1428' },
-  ui: { icon: LayoutDashboard, glow: '#8e877b', base: '#18171b' },
-  vfx: { icon: Flame, glow: '#e05a6f', base: '#2a0f16' },
-  effects: { icon: Sparkles, glow: '#f1d98a', base: '#1f1a12' },
+const ART: Record<string, { icon: LucideIcon; accent: string }> = {
+  characters: { icon: UserRound, accent: 'text-crimson-light/70' },
+  weapons: { icon: Swords, accent: 'text-gold/75' },
+  environment: { icon: Trees, accent: 'text-laurel/75' },
+  props: { icon: Amphora, accent: 'text-amber/75' },
+  vehicles: { icon: Ship, accent: 'text-midnight/80' },
+  architecture: { icon: Landmark, accent: 'text-gold/70' },
+  buildings: { icon: Castle, accent: 'text-bronze-light/80' },
+  textures: { icon: Layers, accent: 'text-purple/75' },
+  audio: { icon: Music, accent: 'text-purple/75' },
+  ui: { icon: LayoutDashboard, accent: 'text-marble-dim/70' },
+  vfx: { icon: Flame, accent: 'text-crimson-light/75' },
+  effects: { icon: Sparkles, accent: 'text-gold/75' },
 };
 
-/**
- * Placeholder artwork for an asset without a rendered thumbnail: the category's emblem in
- * gold under an arch, lit in the category's hue.
- */
-export function AssetArt({ category, className }: { category?: string; className?: string }) {
+export function AssetArt({ category, className, image }: {
+  category?: string;
+  className?: string;
+  image?: string;
+}) {
   const art = ART[(category || '').toLowerCase()] ?? ART.props;
   const Icon = art.icon;
   return (
     <div
-      className={cn('relative overflow-hidden', className)}
-      style={{
-        background: `radial-gradient(120% 90% at 50% 100%, ${art.glow}33, transparent 60%), linear-gradient(180deg, ${art.base}, #0b0b0f)`,
-      }}
+      className={cn(
+        'relative grid place-items-center overflow-hidden bg-obsidian-lighter border-b border-white/[0.06]',
+        className
+      )}
     >
-      <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 h-full w-full" aria-hidden="true">
-        <path d="M22 100V44a28 28 0 0 1 56 0v56" fill="none" stroke="#d4af37" strokeOpacity="0.22" strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
-        <path d="M14 100V40a36 36 0 0 1 72 0v60" fill="none" stroke="#d4af37" strokeOpacity="0.1" strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
-      </svg>
-      <div className="absolute inset-0 grid place-items-center">
-        <Icon
-          className="h-1/3 w-1/3 max-h-16 max-w-16 text-gold-light"
-          strokeWidth={1.1}
-          style={{ filter: `drop-shadow(0 0 14px ${art.glow}aa)` }}
-        />
-      </div>
-      <div className="absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-obsidian/80 to-transparent" />
+      {image ? (
+        <img src={image} alt="" className="absolute inset-0 h-full w-full object-contain" draggable={false} />
+      ) : (
+        <div className="grid h-12 w-12 place-items-center rounded-lg border border-white/[0.06] bg-obsidian/70">
+          <Icon className={cn('h-6 w-6', art.accent)} strokeWidth={1.5} aria-hidden="true" />
+        </div>
+      )}
     </div>
   );
 }

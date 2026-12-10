@@ -152,6 +152,9 @@ def repair_mesh(merge_dist=0.0001, normalize_pivot=True):
     }
 
     for obj in mesh_objects:
+        if obj.data.users > 1:
+            obj.data = obj.data.copy()
+
         # 1. Transform normalization (rotation and scale baked into the mesh)
         loc, rot, scale = obj.matrix_world.decompose()
         if rot.angle > 1e-6 or any(abs(s - 1.0) > 1e-6 for s in scale):
@@ -240,15 +243,20 @@ def repair_mesh(merge_dist=0.0001, normalize_pivot=True):
 
     # 6. Pivot at the bottom center of the whole model (game engines place props by their base)
     if normalize_pivot and mesh_objects:
+        bpy.context.view_layer.update()
         points = [obj.matrix_world @ v.co for obj in mesh_objects for v in obj.data.vertices]
         if points:
             lo = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
             hi = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
             base = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
             if base.length > 1e-6:
+                roots = set()
                 for obj in mesh_objects:
-                    if obj.parent is None:
-                        obj.location -= base
+                    while obj.parent is not None:
+                        obj = obj.parent
+                    roots.add(obj)
+                for root in roots:
+                    root.location -= base
                 summary["pivot_offset_removed"] = base.length
 
     return summary

@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
 import { Sidebar } from './components/layout/sidebar';
 import { Topbar } from './components/layout/topbar';
-import { Footer } from './components/layout/footer';
 import { Outlet, useLocation } from 'react-router-dom';
 import { useProjectStore } from './stores/project';
 import { useChatDrawer } from './stores/chatDrawer';
@@ -17,21 +16,19 @@ export default function App() {
   useEffect(() => {
     loadProjects();
   }, [loadProjects]);
+
   return (
-    <div className="flex h-screen w-full flex-col overflow-hidden text-marble">
-      <div className="flex min-h-0 flex-1">
-        <Sidebar />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <Topbar />
-          <div className="flex min-h-0 flex-1">
-            <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-              <Outlet />
-            </main>
-            {showChat && <ChatDrawer />}
-          </div>
+    <div className="flex h-screen w-full overflow-hidden bg-obsidian text-marble">
+      <Sidebar />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Topbar />
+        <div className="flex min-h-0 flex-1">
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <Outlet />
+          </main>
+          {showChat && <ChatDrawer />}
         </div>
       </div>
-      <Footer />
     </div>
   );
 }

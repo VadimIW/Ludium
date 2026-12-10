@@ -1,0 +1,40 @@
+--- a/direct3d/pipeline.py
++++ b/direct3d/pipeline.py
+@@ -195,6 +195,7 @@
+         target_faces: int | None = DEFAULT_TARGET_FACES,
+         background_removed: bool = False,
+         on_sampling_step=None,
++        discard_image_encoder: bool = False,
+     ) -> trimesh.Trimesh:
+         """Generate a mesh. on_sampling_step(stage, completed, total) reports diffusion progress."""
+         if coarse_mesh is None:
+@@ -233,11 +234,15 @@
+                 if on_sampling_step is not None:
+                     on_sampling_step(stage, 0, sampling["steps"])
+                 vertices, faces = self._generate_stage(
+-                    vertices, faces, pixels, stage, sampling, generator, mc_threshold, max_tokens, on_sampling_step
++                    vertices, faces, pixels, stage, sampling, generator, mc_threshold, max_tokens, on_sampling_step,
++                    discard_image_encoder=discard_image_encoder and stage == resolution,
+                 )
+             return export_mesh(vertices, faces, target_faces)
+ 
+-    def _generate_stage(self, vertices, faces, pixels, stage, sampling, generator, threshold, max_tokens, on_sampling_step):
++    def _generate_stage(
++        self, vertices, faces, pixels, stage, sampling, generator, threshold, max_tokens, on_sampling_step,
++        *, discard_image_encoder=False,
++    ):
+         from .utils.sparse_mc import sparse_mc_infer
+         from .utils.voxelization import mesh_patches
+ 
+@@ -249,7 +254,10 @@
+             with torch.autocast("cuda", dtype=self.dtype):
+                 context = self._encoder(pixels, config["image_size"])
+         finally:
+-            self._encoder.cpu()
++            if discard_image_encoder:
++                self._encoder.to_empty(device="meta")
++            else:
++                self._encoder.cpu()
+         with torch.autocast("cuda", dtype=self.dtype):
+             sdf = sample_x0(
+                 denoiser, coords.int(), context, generator, patch_size=patch_size, resolution=stage,

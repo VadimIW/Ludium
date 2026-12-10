@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!sdpa_attention.py
+!vecshape_checkpoint.py
+!vecshape-single-use.patch
+!direct3d-single-use.patch
+!app/
+!app/**

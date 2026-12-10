@@ -1,0 +1,62 @@
+--- a/vecshape/pipeline.py
++++ b/vecshape/pipeline.py
+@@ -16,13 +16,16 @@
+ 
+ 
+ @contextmanager
+-def _active(module, device):
++def _active(module, device, discard_weights=False):
+     try:
+         module.to(device)
+         with torch.autocast("cuda", torch.float16, cache_enabled=False):
+             yield
+     finally:
+-        module.cpu()
++        if discard_weights:
++            module.to_empty(device="meta")
++        else:
++            module.cpu()
+         torch.cuda.empty_cache()
+ 
+ 
+@@ -99,7 +102,7 @@
+     @torch.no_grad()
+     def __call__(
+         self, image, *, num_latents=None, num_inference_steps=None, guidance_scale=None, seed=None,
+-        target_faces=None,
++        target_faces=None, discard_weights=False, on_compute_start=None,
+     ) -> Mesh:
+         if num_latents is None:
+             num_latents = self.sampling["num_latents"]
+@@ -123,18 +126,26 @@
+         if seed is not None:
+             generator = torch.Generator(device=self.device).manual_seed(seed)
+         pixels = prepare_image(image, self.device, self.vision, self.remove_background)
+-        with _active(self.image_encoder, self.device):
++        with _active(self.image_encoder, self.device, discard_weights):
++            if on_compute_start is not None:
++                on_compute_start("image_encode")
+             cond = self.image_encoder(pixels)
+         shape = (1, num_latents, self.dit.latent_dim)
+         latents = torch.randn(shape, device=self.device, dtype=torch.float32, generator=generator)
+-        with _active(self.dit, self.device):
++        with _active(self.dit, self.device, discard_weights):
++            if on_compute_start is not None:
++                on_compute_start("denoise")
+             latents = sample_velocity(
+                 self.dit, latents, cond, steps=num_inference_steps, guidance_scale=guidance_scale,
+                 training_timesteps=self.sampling["training_timesteps"],
+             )
+-        with _active(self.decoder, self.device):
++        with _active(self.decoder, self.device, discard_weights):
+             shape_features = self.decoder((1.0 / self.latent_scale) * latents + self.latent_shift)
+-        with _active(self.decoder.field, self.device):
+-            volume = self.grid.sample(self.decoder.field, shape_features)
++            field = self.decoder.field
++            if discard_weights:
++                # Keep the field on CUDA for sampling while freeing the decoder trunk.
++                del self.decoder.field
++        with _active(field, self.device, discard_weights):
++            volume = self.grid.sample(field, shape_features)
+         mesh = self.grid.extract(volume)
+         return mesh.clean(target_faces)

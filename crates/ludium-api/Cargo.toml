@@ -16,3 +16,4 @@ uuid = { workspace = true }
 reqwest = { workspace = true }
 async-trait = "0.1"
 futures-util = "0.3"
+tempfile = "3"

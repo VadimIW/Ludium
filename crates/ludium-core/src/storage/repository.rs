@@ -4,7 +4,7 @@ use crate::domain::{
     asset_spec::{AssetSpec, AssetSpecRevision},
     asset_version::{AssetLod, AssetVersion, Provenance},
     conversation::ConversationMessage,
-    gdd::{DesignGap, GameDesignDocument},
+    gdd::{DesignGap, GameDesignDocument, GddSection, SectionStatus, UpdateGddBrief},
     health::AssetHealthReport,
     job::Job,
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
@@ -30,6 +30,16 @@ pub trait ProjectRepository: Send + Sync {
 pub trait GddRepository: Send + Sync {
     async fn get_for_project(&self, project_id: Uuid) -> Result<Option<GameDesignDocument>>;
     async fn save(&self, gdd: &GameDesignDocument) -> Result<()>;
+    async fn patch_brief(&self, project_id: Uuid, update: UpdateGddBrief) -> Result<()>;
+    async fn append_section(&self, section: &GddSection) -> Result<i32>;
+    async fn patch_section(
+        &self,
+        project_id: Uuid,
+        section_id: Uuid,
+        title: Option<String>,
+        content: Option<String>,
+        status: Option<SectionStatus>,
+    ) -> Result<()>;
 }
 
 #[async_trait]
@@ -44,7 +54,8 @@ pub trait AssetRepository: Send + Sync {
 pub trait JobRepository: Send + Sync {
     async fn get(&self, id: Uuid) -> Result<Option<Job>>;
     async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Job>>;
-    async fn save(&self, job: &Job) -> Result<()>;
+    /// Returns whether the row was written. Terminal jobs reject later updates.
+    async fn save(&self, job: &Job) -> Result<bool>;
     /// Marks non-terminal jobs whose heartbeat is older than `cutoff` (or that never sent one
     /// and were created before it) as failed. Returns how many jobs were updated.
     async fn fail_stale_jobs(&self, cutoff: DateTime<Utc>, reason: &str) -> Result<u64>;
@@ -54,7 +65,7 @@ pub trait JobRepository: Send + Sync {
 pub trait AssetSpecRepository: Send + Sync {
     async fn get_for_asset(&self, asset_id: Uuid) -> Result<Option<AssetSpec>>;
     /// Inserts or replaces the current spec of `spec.asset_id` and records it as a new
-    /// revision. Returns the revision number.
+    /// revision. Advances Planned and NeedsSpec assets to SpecReady and returns the revision number.
     async fn save_spec(&self, spec: &AssetSpec) -> Result<u32>;
     /// Revision number of the current spec (0 when the asset has none)
     async fn current_spec_version(&self, asset_id: Uuid) -> Result<u32>;
@@ -123,7 +134,6 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_all_settings(&self) -> Result<HashMap<String, String>>;
 }
 
-
 #[async_trait]
 pub trait ProjectMemoryRepository: Send + Sync {
     async fn save_decision(&self, decision: &Decision) -> Result<()>;
@@ -132,7 +142,11 @@ pub trait ProjectMemoryRepository: Send + Sync {
     async fn delete_decision(&self, id: Uuid) -> Result<()>;
     async fn save_tool_execution(&self, execution: &ToolExecution) -> Result<()>;
     /// Newest first, at most `limit`
-    async fn list_tool_executions(&self, project_id: Uuid, limit: u32) -> Result<Vec<ToolExecution>>;
+    async fn list_tool_executions(
+        &self,
+        project_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<ToolExecution>>;
 }
 
 #[async_trait]
@@ -141,5 +155,20 @@ pub trait ReferenceRepository: Send + Sync {
     /// Oldest first
     async fn list_references_for_asset(&self, asset_id: Uuid) -> Result<Vec<AssetReference>>;
     async fn save_reference(&self, reference: &AssetReference) -> Result<()>;
+    /// Atomically inserts one complete six-view set. Every member shares its asset and job id.
+    async fn save_reference_set(&self, references: &[AssetReference]) -> Result<()>;
+    /// Commits a single camera's new image if its slot and generation job are still current.
+    async fn replace_reference_view(
+        &self,
+        previous_path: &str,
+        replacement: &AssetReference,
+        generation_job_id: Uuid,
+    ) -> Result<bool>;
+    /// Atomically validates and approves all six view roles from one reference-generation job.
+    async fn approve_reference_set(
+        &self,
+        asset_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<Vec<AssetReference>>;
     async fn delete_reference(&self, id: Uuid) -> Result<()>;
 }

@@ -71,7 +71,8 @@ impl McpServer {
                     "serverInfo": {
                         "name": "ludium-mcp",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": "Ludium tools persist game projects, GDD sections, art direction, asset specifications and decisions in the desktop workspace. Use game.list_projects to resolve the requested project and pass its ID for writes. For content authored in this conversation, use the direct save or update tools. Read the stored record back to verify a write."
                 });
                 Some(JsonRpcResponse::success(request.id, result))
             }
