@@ -4,3 +4,9 @@ Pillow==10.4.0
 pydantic==2.9.0
 pytest==8.3.5
 python-multipart==0.0.34
+numpy==1.26.4
+scipy==1.14.1
+scikit-image==0.25.2
+trimesh==4.7.4
+xatlas==0.0.11
+numba==0.68.1

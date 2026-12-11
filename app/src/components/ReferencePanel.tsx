@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Check, ImagePlus, RefreshCw, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { Box, Check, ImagePlus, Pencil, RefreshCw, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RegenerateViewDialog } from "@/components/RegenerateViewDialog";
 import {
@@ -15,6 +15,10 @@ import {
 } from "@/lib/api";
 
 const CANDIDATE_COUNT = 1;
+const FRONT_GUIDE_PREFIX = "Prepared orthographic front anchor from concept reference ";
+const RELATIVE_LABELS: Record<ReferenceView, string> = {
+  front: "Reference angle", back: "Opposite angle", left: "Left turn", right: "Right turn", top: "Above", bottom: "Below",
+};
 
 interface ReferencePanelProps {
   asset: Asset;
@@ -29,10 +33,14 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
   const [busyId, setBusyId] = useState<string | null>(null);
   const [isStarting, setIsStarting] = useState(false);
   const [regenerating, setRegenerating] = useState<{ referenceId: string; jobId?: string } | null>(null);
-  const [viewEditor, setViewEditor] = useState<{ referenceId: string; view: ReferenceView } | null>(null);
+  const [viewEditor, setViewEditor] = useState<AssetReference | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
   const [showPrompt, setShowPrompt] = useState(false);
+  const [viewSource, setViewSource] = useState<"object" | "guided" | "predicted" | "flux">("object");
+  const [frontLandmark, setFrontLandmark] = useState("");
+  const [sourcePose, setSourcePose] = useState("auto");
+  const [showHistory, setShowHistory] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [negativePrompt, setNegativePrompt] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
@@ -57,6 +65,9 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
     setImages({});
     setError(null);
     setShowPrompt(false);
+    setFrontLandmark("");
+    setSourcePose("auto");
+    setShowHistory(false);
     load();
   }, [asset.id, load]);
 
@@ -78,25 +89,6 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
     }
   }, [jobs, regenerating]);
 
-  useEffect(() => {
-    let cancelled = false;
-    for (const ref of references) {
-      if (images[ref.id]?.path === ref.file_path) continue;
-      api.references
-        .getImageData(ref.id)
-        .then((data) => {
-          if (!cancelled && data) {
-            setImages((prev) => ({ ...prev, [ref.id]: { path: ref.file_path, data } }));
-          }
-        })
-        .catch(() => {});
-    }
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [references]);
-
   const viewSets = useMemo(() => {
     const sets = new Map<string, AssetReference[]>();
     for (const reference of references) {
@@ -107,13 +99,38 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
     }
     return [...sets.entries()].reverse();
   }, [references]);
+  const recentSets = useMemo(() => {
+    const newest = viewSets[0];
+    if (!newest) return [];
+    const selected = viewSets.find(([, members]) =>
+      members.length === REFERENCE_VIEWS.length && members.every((r) => r.status === "Approved"));
+    return selected && selected !== newest ? [selected, newest] : [newest];
+  }, [viewSets]);
+  const displayedSets = showHistory ? viewSets : recentSets;
   const approvedFront = references.find((r) => r.status === "Approved" && r.view === "front");
   const approvedReference = approvedFront ?? references.find((r) => r.status === "Approved" && !r.view);
   const approvedCount = approvedReference ? 1 : 0;
   useEffect(() => onApprovedCountChange(approvedCount), [approvedCount, onApprovedCountChange]);
 
-  const visible = references.filter((r) => !r.view && (showRejected || r.status !== "Rejected"));
-  const rejectedCount = references.filter((r) => !r.view && r.status === "Rejected").length;
+  const concepts = useMemo(() => references.filter((r) => !r.view && !r.prompt.startsWith(FRONT_GUIDE_PREFIX)), [references]);
+  const visible = useMemo(() => concepts.filter((r) => showRejected || r.status !== "Rejected"), [concepts, showRejected]);
+  const rejectedCount = concepts.filter((r) => r.status === "Rejected").length;
+  const onScreen = useMemo(() => [...visible, ...displayedSets.flatMap(([, refs]) => refs)], [visible, displayedSets]);
+
+  useEffect(() => {
+    let cancelled = false;
+    for (const ref of onScreen) {
+      if (images[ref.id]?.path === ref.file_path) continue;
+      api.references.getImageData(ref.id).then((data) => {
+        if (!cancelled && data) {
+          setImages((prev) => ({ ...prev, [ref.id]: { path: ref.file_path, data } }));
+        }
+      }).catch(() => {});
+    }
+    return () => { cancelled = true; };
+    // Image reads are keyed by both ID and file path. Opening history loads older cameras on demand.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onScreen]);
 
   const openPromptEditor = async () => {
     if (!showPrompt && !prompt) {
@@ -164,7 +181,7 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
     setIsStarting(true);
     setError(null);
     try {
-      await api.references.generateViews(asset.id, source.id);
+      await api.references.generateViews(asset.id, source.id, viewSource, viewSource === "object" ? frontLandmark.trim() || undefined : undefined, sourcePose);
       onChanged();
       await load();
     } catch (error) {
@@ -188,11 +205,11 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
     }
   };
 
-  const regenerateView = async (referenceId: string, prompts: ReferencePrompts) => {
+  const regenerateView = async (referenceId: string, prompts?: ReferencePrompts) => {
     setRegenerating({ referenceId });
     setError(null);
     try {
-      const job = prompts.prompt || prompts.negative_prompt
+      const job = prompts && (prompts.prompt || prompts.negative_prompt)
         ? await api.references.editView(asset.id, referenceId, prompts)
         : await api.references.regenerateView(asset.id, referenceId);
       setRegenerating({ referenceId, jobId: job.id });
@@ -263,6 +280,39 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
           />
         </div>
       )}
+      {concepts.some((ref) => ref.status !== "Rejected") && (
+        <div className="space-y-2">
+        <label className="flex items-center justify-between gap-2 text-xs text-marble-dim">
+          Six-view source
+          <select className="field max-w-52 text-xs" value={viewSource}
+            onChange={(event) => setViewSource(event.target.value as typeof viewSource)}>
+            <option value="object">Object views from concept</option>
+            <option value="flux">FLUX only (experimental)</option>
+            <option value="guided">Render a mesh guide</option>
+            <option value="predicted">Reference-relative CRM views</option>
+          </select>
+        </label>
+        {viewSource === "object" && (
+          <div className="space-y-2">
+          <label className="block space-y-1 text-xs text-marble-dim">
+            <span>Front landmark override (optional)</span>
+            <input className="field text-xs" value={frontLandmark} maxLength={1000}
+              placeholder="Automatic from the concept and specification"
+              onChange={(event) => setFrontLandmark(event.target.value)} />
+          </label>
+          <label className="flex items-center justify-between gap-2 text-xs text-marble-dim">
+            Concept angle
+            <select className="field max-w-52 text-xs" value={sourcePose} onChange={(e) => setSourcePose(e.target.value)}>
+              <option value="auto">Detect from concept</option>
+              <option value="front_left">Front and left side visible</option>
+              <option value="front_right">Front and right side visible</option>
+              <option value="straight_on">Straight on</option>
+            </select>
+          </label>
+          </div>
+        )}
+        </div>
+      )}
 
       <Button
         variant="secondary"
@@ -306,7 +356,7 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
       )}
 
       {visible.length > 0 ? (
-        <div className="grid grid-cols-2 gap-2">
+        <div className={visible.length === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
           {visible.map((ref) => {
             const approved = ref.status === "Approved";
             const rejected = ref.status === "Rejected";
@@ -320,8 +370,8 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
                 {images[ref.id] ? (
                   <img
                     src={images[ref.id].data}
-                    alt={ref.source === "Uploaded" ? "Uploaded reference" : `Candidate, seed ${ref.seed ?? "?"}`}
-                    className="aspect-square w-full object-contain"
+                    alt={approved ? "Selected concept" : ref.source === "Uploaded" ? "Uploaded reference" : `Concept candidate, seed ${ref.seed ?? "?"}`}
+                    className="aspect-square max-h-96 w-full object-contain"
                   />
                 ) : (
                   <div className="flex aspect-square w-full items-center justify-center text-[10px] text-stone">
@@ -333,7 +383,7 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
                     className={`truncate ${approved ? "font-medium text-gold-light" : "text-marble-dim"}`}
                     title={ref.seed != null ? `Seed ${ref.seed}` : undefined}
                   >
-                    {approved ? "Approved" : rejected ? "Rejected" : ref.source === "Uploaded" ? "Upload" : `#${ref.seed ?? "?"}`}
+                    {approved ? "Selected concept" : rejected ? "Rejected" : ref.source === "Uploaded" ? "Upload" : `#${ref.seed ?? "?"}`}
                   </span>
                   <span className="flex items-center gap-0.5">
                     {!rejected && (
@@ -397,22 +447,29 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
         )
       )}
 
-      {viewSets.map(([jobId, views]) => {
+      {displayedSets.map(([jobId, views]) => {
         const complete = REFERENCE_VIEWS.every((view) => views.some((r) => r.view === view && r.status !== "Rejected"));
         const approved = complete && views.every((r) => r.status === "Approved");
         const orthographic = views.every((r) => r.prompt.includes("\nOrthographic cameras follow one geometry guide."));
-        const setName = orthographic ? "Orthographic views" : "Six-view set";
+        const fromConcept = views.some((r) => r.prompt.includes("\nObject camera projection: "));
+        const directFlux = views.some((r) =>
+          r.prompt.includes("\nDirect FLUX views from concept.") ||
+          (r.model.startsWith("black-forest-labs/FLUX.2") && r.prompt.includes("\nReference-relative only;"))
+        );
+        const relative = !fromConcept && !orthographic && !directFlux;
+        const setName = fromConcept ? "Object views from concept" : orthographic ? "Mesh camera views"
+          : directFlux ? "FLUX only · uncalibrated views" : "Views relative to the reference";
         return (
           <section key={jobId} className="space-y-2 border-t border-white/[0.08] pt-3" aria-label={setName}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-marble">
-                {approved ? "Front view selected for 3D" : setName}
+                {setName}{approved ? " · Selected for 3D" : ""}
               </span>
               {!approved && (
                 <Button type="button" size="sm" variant="secondary" disabled={!complete || busyId !== null || generationBusy}
                   onClick={() => selectViews(jobId)}>
                   <Check className="h-3.5 w-3.5" />
-                  Use front for 3D
+                  Use six views for 3D
                 </Button>
               )}
             </div>
@@ -423,21 +480,33 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
                 const isRegenerating = ref && ref.id === regenerating?.referenceId;
                 return (
                   <figure key={view} className="min-w-0 overflow-hidden rounded border border-white/10 bg-obsidian-light">
-                    {src ? <img src={src} alt={view + " view"} className="aspect-square w-full object-contain" />
+                    {src ? <img src={src} alt={relative ? RELATIVE_LABELS[view] : view + " view"} className="aspect-square w-full object-contain" />
                       : <div className="aspect-square" />}
                     <figcaption className="flex items-center justify-between gap-1 py-0.5 pl-2 pr-1 text-[10px] text-marble-dim">
-                      <span className="capitalize">{view}</span>
+                      <span className="capitalize">{relative ? RELATIVE_LABELS[view] : view}</span>
                       {ref && (
-                        <button
-                          type="button"
-                          aria-label={isRegenerating ? `Regenerating ${view} view` : `Regenerate ${view} view`}
-                          title={isRegenerating ? `Regenerating ${view} view` : `Regenerate ${view} view`}
-                          disabled={generationBusy || busyId !== null}
-                          onClick={() => setViewEditor({ referenceId: ref.id, view })}
-                          className="rounded p-1.5 text-gold-light hover:bg-gold/15 disabled:opacity-40"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${isRegenerating ? "animate-spin" : ""}`} />
-                        </button>
+                        <span className="flex items-center">
+                          <button
+                            type="button"
+                            aria-label={`Edit ${view} view`}
+                            title={`Edit ${view} view with FLUX`}
+                            disabled={generationBusy || busyId !== null}
+                            onClick={() => setViewEditor(ref)}
+                            className="rounded p-1.5 hover:bg-white/10 disabled:opacity-40"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={isRegenerating ? `Regenerating ${view} view` : `Regenerate ${view} view`}
+                            title={fromConcept ? `Render the saved ${view} camera` : `Regenerate ${view} view`}
+                            disabled={generationBusy || busyId !== null}
+                            onClick={() => regenerateView(ref.id).catch((e) => setError(e instanceof Error ? e.message : String(e)))}
+                            className="rounded p-1.5 text-gold-light hover:bg-gold/15 disabled:opacity-40"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${isRegenerating ? "animate-spin" : ""}`} />
+                          </button>
+                        </span>
                       )}
                     </figcaption>
                   </figure>
@@ -447,6 +516,11 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
           </section>
         );
       })}
+      {viewSets.length > recentSets.length && (
+        <button type="button" aria-expanded={showHistory} className="mr-3 text-[11px] text-stone hover:text-marble" onClick={() => setShowHistory((v) => !v)}>
+          {showHistory ? "Hide earlier view sets" : "Show earlier view sets"}
+        </button>
+      )}
 
       {rejectedCount > 0 && (
         <button
@@ -483,18 +557,23 @@ export function ReferencePanel({ asset, jobs, onChanged, onApprovedCountChange }
 
       <p className="text-[11px] leading-relaxed text-stone">
         {approvedFront
-          ? "The front view is the reference for 3D generation."
+          ? "The selected six views guide the 3D geometry."
           : approvedReference
             ? "The approved reference is ready for 3D generation."
             : "Approve a reference image to generate a 3D model."}
       </p>
 
       {error && <p role="alert" className="break-words font-mono text-xs text-crimson-light">{error}</p>}
-      {viewEditor && (
+      {viewEditor?.view && (
         <RegenerateViewDialog
           view={viewEditor.view}
-          image={images[viewEditor.referenceId]?.data}
-          onRegenerate={(prompts) => regenerateView(viewEditor.referenceId, prompts)}
+          image={images[viewEditor.id]?.data}
+          camera={viewEditor.prompt.split("\n").find((line) => line.startsWith("Camera instruction: "))?.slice("Camera instruction: ".length)}
+          previousEdit={viewEditor.prompt.includes("\nFLUX edit of the previous view image.") ? {
+            prompt: viewEditor.prompt.split("\nFLUX edit of the previous view image.").at(-1)?.split("\nCamera instruction: ")[0].trim() ?? "",
+            negative_prompt: viewEditor.negative_prompt,
+          } : undefined}
+          onRegenerate={(prompts) => regenerateView(viewEditor.id, prompts)}
           onClose={() => setViewEditor(null)}
         />
       )}

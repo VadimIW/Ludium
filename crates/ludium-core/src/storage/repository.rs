@@ -1,12 +1,12 @@
 use crate::domain::{
     art_style::ArtStyleGuide,
-    asset::Asset,
+    asset::{Asset, AssetStatus},
     asset_spec::{AssetSpec, AssetSpecRevision},
     asset_version::{AssetLod, AssetVersion, Provenance},
     conversation::ConversationMessage,
     gdd::{DesignGap, GameDesignDocument, GddSection, SectionStatus, UpdateGddBrief},
     health::AssetHealthReport,
-    job::Job,
+    job::{Job, JobStatus},
     project::{CreateProjectRequest, Project, UpdateProjectRequest},
     project_memory::{Decision, ToolExecution},
     reference::AssetReference,
@@ -56,6 +56,10 @@ pub trait JobRepository: Send + Sync {
     async fn list_for_project(&self, project_id: Uuid) -> Result<Vec<Job>>;
     /// Returns whether the row was written. Terminal jobs reject later updates.
     async fn save(&self, job: &Job) -> Result<bool>;
+    /// Atomically reserve the asset before uploads or GPU work can begin.
+    async fn reserve_geometry(&self, job: &Job) -> Result<bool>;
+    /// Publish the final job and asset statuses together, respecting cancellation and a newer runner.
+    async fn finish_geometry(&self, job_id: Uuid, status: JobStatus, error: Option<&str>, previous: AssetStatus) -> Result<JobStatus>;
     /// Marks non-terminal jobs whose heartbeat is older than `cutoff` (or that never sent one
     /// and were created before it) as failed. Returns how many jobs were updated.
     async fn fail_stale_jobs(&self, cutoff: DateTime<Utc>, reason: &str) -> Result<u64>;
@@ -170,5 +174,12 @@ pub trait ReferenceRepository: Send + Sync {
         asset_id: Uuid,
         job_id: Uuid,
     ) -> Result<Vec<AssetReference>>;
+    /// Atomically selects a concept image and clears only specified unrelated view sets.
+    /// The operation updates reference statuses only.
+    async fn approve_reference(
+        &self,
+        id: Uuid,
+        view_sets_to_clear: &[Uuid],
+    ) -> Result<AssetReference>;
     async fn delete_reference(&self, id: Uuid) -> Result<()>;
 }

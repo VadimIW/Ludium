@@ -6,13 +6,15 @@ import type { ReferencePrompts, ReferenceView } from "@/lib/api";
 interface RegenerateViewDialogProps {
   view: ReferenceView;
   image?: string;
+  camera?: string;
+  previousEdit?: ReferencePrompts;
   onRegenerate: (prompts: ReferencePrompts) => Promise<void>;
   onClose: () => void;
 }
 
 const VIEW_PROMPT_LIMIT = 1000;
 
-export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: RegenerateViewDialogProps) {
+export function RegenerateViewDialog({ view, image, camera, previousEdit, onRegenerate, onClose }: RegenerateViewDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,12 +28,14 @@ export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: Reg
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const prompt = String(form.get("prompt") ?? "").trim();
+    const negative_prompt = String(form.get("negative_prompt") ?? "").trim();
+    if (!prompt && !negative_prompt) { setError("Enter the appearance change to apply."); return; }
     setSubmitting(true);
     setError(null);
     try {
       await onRegenerate({
-        prompt: String(form.get("prompt") ?? "").trim(),
-        negative_prompt: String(form.get("negative_prompt") ?? "").trim(),
+        prompt, negative_prompt,
       });
       onClose();
     } catch (error) {
@@ -60,9 +64,9 @@ export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: Reg
           />
         )}
         <div className="space-y-1">
-          <h2 id="regenerate-view-title" className="text-sm font-semibold">Regenerate {view} view</h2>
+          <h2 id="regenerate-view-title" className="text-sm font-semibold">Edit {view} view</h2>
           <p id="regenerate-view-description" className="text-xs leading-relaxed text-marble-dim">
-            FLUX edits this image when you add a prompt. Leave both fields empty for the standard view.
+            {camera ? `Base camera · ${camera}` : "Describe the change FLUX should apply to this view."}
           </p>
         </div>
       </header>
@@ -72,9 +76,10 @@ export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: Reg
             <span className="text-xs font-medium text-marble">Positive prompt</span>
             <textarea
               name="prompt"
+              defaultValue={previousEdit?.prompt ?? ""}
               rows={3}
               maxLength={VIEW_PROMPT_LIMIT}
-              placeholder="Deep green glaze, remove the buckle, camera 20° higher"
+              placeholder="e.g. Change the painted surface to deep green"
               className="field block resize-y text-sm"
               autoFocus
             />
@@ -83,6 +88,7 @@ export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: Reg
             <span className="text-xs font-medium text-marble">Negative prompt</span>
             <textarea
               name="negative_prompt"
+              defaultValue={previousEdit?.negative_prompt ?? ""}
               rows={2}
               maxLength={VIEW_PROMPT_LIMIT}
               placeholder="Logos, extra accessories, wide-angle distortion"
@@ -97,7 +103,7 @@ export function RegenerateViewDialog({ view, image, onRegenerate, onClose }: Reg
           </Button>
           <Button type="submit" size="sm" disabled={submitting}>
             <RefreshCw className={`size-3.5 ${submitting ? "animate-spin" : ""}`} />
-            {submitting ? "Starting…" : "Regenerate"}
+            {submitting ? "Starting…" : "Apply edit"}
           </Button>
         </footer>
       </form>

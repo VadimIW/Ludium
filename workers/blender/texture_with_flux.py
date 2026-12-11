@@ -77,12 +77,14 @@ def unwrap(objects, resolution):
     return name
 
 
-def save_png(path, rgb):
+def save_png(path, rgb, alpha=None):
     height, width = rgb.shape[:2]
-    image = bpy.data.images.new(path.stem, width, height, alpha=False)
+    image = bpy.data.images.new(path.stem, width, height, alpha=alpha is not None)
     try:
         pixels = np.ones((height, width, 4), dtype=np.float32)
         pixels[:, :, :3] = rgb
+        if alpha is not None:
+            pixels[:, :, 3] = alpha
         image.pixels.foreach_set(pixels.ravel())
         image.filepath_raw = str(path)
         image.file_format = "PNG"
@@ -132,8 +134,10 @@ def attach_base_color(objects, uv_name, path):
         tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
 
 
-def edit_view(folder, name, guide, mask):
-    save_png(folder / "view.png", guide)
+def edit_view(folder, name, guide, mask, visible_pixels):
+    silhouette = np.zeros(mask.shape, dtype=bool)
+    silhouette[visible_pixels] = True
+    save_png(folder / "view.png", guide, silhouette)
     save_png(folder / "mask.png", mask[:, :, None])
     print(f"LUDIUM_PAINT_VIEW {name}", flush=True)
     if sys.stdin.readline().strip() != "ready":
@@ -154,7 +158,7 @@ def paint(args):
         raise ValueError("FLUX texturing supports static assets only")
     uv_name = unwrap(objects, args.size)
     atlas = SurfaceAtlas(objects, uv_name, args.size, 512)
-    coverage = atlas.paint(lambda name, guide, mask, index: edit_view(args.work, name, guide, mask))
+    coverage = atlas.paint(lambda name, guide, mask, i: edit_view(args.work, name, guide, mask, atlas.views[i][1]))
     path = args.work / (ATLAS_NAME + ".png")
     save_png(path, atlas.color)
     attach_base_color(objects, uv_name, path)

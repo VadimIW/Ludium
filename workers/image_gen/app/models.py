@@ -28,6 +28,10 @@ class StatusResponse(BaseModel):
     supports_guided_views: bool = False
     supports_view_edits: bool = False
     supports_texture_views: bool = False
+    supports_raw_texture_views: bool = False
+    supports_material_guidance: bool = False
+    supports_polar_material_guides: bool = False
+    supports_white_clay: bool = False
 
 
 class ModelActionResponse(BaseModel):

@@ -45,13 +45,18 @@ pub struct MeshMetrics {
     pub split_vertices: Option<u64>,
     pub duplicate_vertices: Option<u64>,
     pub non_manifold_edges: Option<u64>,
-    /// Boundary loops
+    /// Boundary patches, retained for worker and report compatibility.
     pub holes: Option<u64>,
+    pub boundary_edges: Option<u64>,
+    pub boundary_loops: Option<u64>,
+    pub boundary_chains: Option<u64>,
+    pub connected_components: Option<u64>,
     pub degenerate_faces: Option<u64>,
     pub loose_vertices: Option<u64>,
     pub loose_edges: Option<u64>,
     /// Pairs of faces that cross each other (None: mesh too large to test)
     pub self_intersections: Option<u64>,
+    pub self_intersection_check_complete: Option<bool>,
     pub inconsistent_normal_edges: Option<u64>,
     pub has_normals: Option<bool>,
     pub closed: Option<bool>,
@@ -88,6 +93,8 @@ pub struct DoctorBudget {
     pub height_m: Option<f32>,
     pub texture_resolution: Option<u32>,
     pub pbr: bool,
+    /// Whether the asset specification explicitly prefers closed geometry.
+    pub manifold_preferred: Option<bool>,
 }
 
 impl DoctorBudget {
@@ -103,6 +110,7 @@ impl DoctorBudget {
             height_m: dims.and_then(|d| d.height_m),
             texture_resolution: Some(spec.textures.resolution).filter(|r| *r > 0),
             pbr: spec.textures.pbr,
+            manifold_preferred: Some(spec.geometry.manifold_preferred),
         }
     }
 }
@@ -128,7 +136,7 @@ fn pct(x: f64) -> String {
     format!("{:.1}%", x * 100.0)
 }
 
-fn geometry(m: &MeshMetrics) -> HealthCheck {
+fn geometry(m: &MeshMetrics, b: &DoctorBudget) -> HealthCheck {
     let Some(tris) = m.triangle_count else {
         return HealthCheck::not_checked();
     };
@@ -137,19 +145,50 @@ fn geometry(m: &MeshMetrics) -> HealthCheck {
     }
     let counts = format!("{} vertices, {} triangles.", m.vertex_count.unwrap_or(0), tris);
     let Some(non_manifold) = m.non_manifold_edges else {
-        return check(HealthStatus::NotChecked, format!("{counts} Topology needs Blender."));
+        return check(
+            HealthStatus::NotChecked,
+            format!("{counts} Topology not checked. Blender is required before release."),
+        );
     };
     let edges = m.edge_count.unwrap_or(tris * 3 / 2).max(1);
     let faces = m.face_count.unwrap_or(tris).max(1);
     let verts = m.vertex_count.unwrap_or(1).max(1);
     let mut issues = Vec::new();
+    let mut observations = Vec::new();
     let mut fail = false;
     if non_manifold > 0 {
         issues.push(format!("{non_manifold} non-manifold edges"));
         fail |= non_manifold * 100 > edges;
     }
-    if let Some(h) = m.holes.filter(|h| *h > 0) {
-        issues.push(format!("{h} holes"));
+
+    let boundary_classification_complete = m.boundary_edges.is_some()
+        && m.boundary_loops.is_some()
+        && m.boundary_chains.is_some();
+    if let (Some(loops), Some(chains)) = (m.boundary_loops, m.boundary_chains) {
+        if loops > 0 {
+            let label = if loops == 1 { "open boundary loop" } else { "open boundary loops" };
+            if b.manifold_preferred == Some(false) {
+                observations.push(format!("{loops} {label} allowed by the asset specification"));
+            } else {
+                issues.push(format!("{loops} {label}"));
+            }
+        }
+        if chains > 0 {
+            let label = if chains == 1 { "open boundary chain" } else { "open boundary chains" };
+            issues.push(format!("{chains} {label}"));
+        }
+        if let Some(boundary_edges) = m.boundary_edges
+            && boundary_edges > 0
+            && loops == 0
+            && chains == 0
+        {
+            issues.push(format!("{boundary_edges} boundary edges without a loop or chain classification"));
+        }
+    } else if let Some(h) = m.holes.filter(|h| *h > 0) {
+        issues.push(format!("{h} boundary patches (loop and chain types unavailable)"));
+    }
+    if !boundary_classification_complete || m.connected_components.is_none() {
+        issues.push("topology classification is incomplete".into());
     }
     if let Some(d) = m.duplicate_vertices.filter(|d| *d > 0) {
         issues.push(format!("{d} duplicate vertices"));
@@ -166,15 +205,27 @@ fn geometry(m: &MeshMetrics) -> HealthCheck {
     match m.self_intersections {
         Some(n) if n > 0 => issues.push(format!("{n} self-intersecting face pairs")),
         Some(_) => {}
-        None => {}
+        None => issues.push("self-intersection test has no result".into()),
+    }
+    if m.self_intersection_check_complete != Some(true) {
+        issues.push("self-intersection check incomplete".into());
+    }
+    if let Some(components) = m.connected_components {
+        let label = if components == 1 { "connected component" } else { "connected components" };
+        observations.push(format!("{components} {label}"));
     }
     let mut details = if issues.is_empty() {
-        format!("{counts} Manifold, no duplicate, degenerate or loose geometry.")
+        let surface = if m.boundary_edges.is_some_and(|edges| edges > 0) {
+            "Open surface accepted by the asset specification."
+        } else {
+            "Manifold."
+        };
+        format!("{counts} {surface} No duplicate, degenerate or loose geometry.")
     } else {
         format!("{counts} {}.", issues.join(", "))
     };
-    if m.self_intersections.is_none() {
-        details.push_str(" Self-intersections not checked (mesh too large).");
+    if !observations.is_empty() {
+        details.push_str(&format!(" {}.", observations.join(", ")));
     }
     check(status_of(fail, &issues), details)
 }
@@ -408,7 +459,18 @@ pub fn rescore(report: &mut AssetHealthReport) {
         &report.materials,
         &report.polycount,
     ]);
-    report.overall_score = if report.geometry.status == HealthStatus::NotChecked {
+    let topology_is_fully_checked = [
+        "non_manifold_edges",
+        "boundary_edges",
+        "boundary_loops",
+        "boundary_chains",
+        "connected_components",
+        "self_intersections",
+    ]
+    .into_iter()
+    .all(|metric| report.metrics[metric].as_u64().is_some())
+        && report.metrics["self_intersection_check_complete"].as_bool() == Some(true);
+    report.overall_score = if report.geometry.status == HealthStatus::NotChecked || !topology_is_fully_checked {
         s.min(UNCHECKED_TOPOLOGY_CAP)
     } else {
         s
@@ -421,7 +483,7 @@ pub fn build_report(asset_id: Uuid, m: &MeshMetrics, budget: &DoctorBudget) -> A
         asset_id,
         version_id: Uuid::nil(),
         overall_score: 0,
-        geometry: geometry(m),
+        geometry: geometry(m, budget),
         normals: normals(m),
         uv: uv(m),
         materials: materials(m, budget),
@@ -448,10 +510,15 @@ mod tests {
             duplicate_vertices: Some(0),
             non_manifold_edges: Some(0),
             holes: Some(0),
+            boundary_edges: Some(0),
+            boundary_loops: Some(0),
+            boundary_chains: Some(0),
+            connected_components: Some(1),
             degenerate_faces: Some(0),
             loose_vertices: Some(0),
             loose_edges: Some(0),
             self_intersections: Some(0),
+            self_intersection_check_complete: Some(true),
             inconsistent_normal_edges: Some(0),
             has_normals: Some(true),
             closed: Some(true),
@@ -499,6 +566,7 @@ mod tests {
     fn test_defects_map_to_statuses() {
         let mut m = clean();
         m.holes = Some(1);
+        m.boundary_loops = Some(1);
         m.inverted_normals = Some(true);
         m.unapplied_transforms = Some(vec!["Cube".into()]);
         m.dimensions = Some(Dimensions { x: 1.0, y: 1.0, z: 3.0 });
@@ -507,7 +575,7 @@ mod tests {
         m.triangle_count = Some(400);
         let r = build_report(Uuid::nil(), &m, &budget());
         assert_eq!(r.geometry.status, HealthStatus::Warning);
-        assert!(r.geometry.details.contains("1 holes"));
+        assert!(r.geometry.details.contains("1 open boundary loop"));
         assert_eq!(r.normals.status, HealthStatus::Fail);
         assert_eq!(r.transform.status, HealthStatus::Warning);
         assert!(r.transform.details.contains("height 3.00 m, spec 1.00 m"), "{}", r.transform.details);
@@ -528,6 +596,88 @@ mod tests {
         let mut m = clean();
         m.triangle_count = Some(140); // within 150%
         assert_eq!(build_report(Uuid::nil(), &m, &budget()).polycount.status, HealthStatus::Warning);
+    }
+
+    #[test]
+    fn test_sheet_boundary_loop_is_allowed_only_by_explicit_false_spec() {
+        let mut m = clean();
+        m.holes = Some(1);
+        m.boundary_edges = Some(4);
+        m.boundary_loops = Some(1);
+        m.closed = Some(false);
+
+        let unspecified = build_report(Uuid::nil(), &m, &budget());
+        assert_eq!(unspecified.geometry.status, HealthStatus::Warning);
+        assert!(unspecified.geometry.details.contains("1 open boundary loop"));
+
+        let mut open_surface_budget = budget();
+        open_surface_budget.manifold_preferred = Some(false);
+        let allowed = build_report(Uuid::nil(), &m, &open_surface_budget);
+        assert_eq!(allowed.geometry.status, HealthStatus::Ok, "{}", allowed.geometry.details);
+        assert!(allowed.geometry.details.contains("allowed by the asset specification"));
+        assert!(allowed.geometry.details.contains("Open surface accepted"));
+
+        open_surface_budget.manifold_preferred = Some(true);
+        let preferred_closed = build_report(Uuid::nil(), &m, &open_surface_budget);
+        assert_eq!(preferred_closed.geometry.status, HealthStatus::Warning);
+    }
+
+    #[test]
+    fn test_open_boundary_chains_remain_warning_even_when_false() {
+        let mut m = clean();
+        m.holes = Some(1);
+        m.boundary_edges = Some(4);
+        m.boundary_chains = Some(1);
+        m.closed = Some(false);
+        let mut open_surface_budget = budget();
+        open_surface_budget.manifold_preferred = Some(false);
+
+        let report = build_report(Uuid::nil(), &m, &open_surface_budget);
+        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        assert!(report.geometry.details.contains("1 open boundary chain"));
+    }
+
+    #[test]
+    fn test_boundary_loops_are_reported_separately_from_open_chains() {
+        let mut m = clean();
+        m.holes = Some(2);
+        m.boundary_edges = Some(8);
+        m.boundary_loops = Some(1);
+        m.boundary_chains = Some(1);
+
+        let report = build_report(Uuid::nil(), &m, &budget());
+        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        assert!(report.geometry.details.contains("1 open boundary loop"));
+        assert!(report.geometry.details.contains("1 open boundary chain"));
+    }
+
+    #[test]
+    fn test_unverified_topology_and_intersection_checks_remain_warning() {
+        let mut m = clean();
+        m.self_intersection_check_complete = Some(false);
+
+        let incomplete_intersections = build_report(Uuid::nil(), &m, &budget());
+        assert_eq!(incomplete_intersections.geometry.status, HealthStatus::Warning);
+        assert!(incomplete_intersections.geometry.details.contains("self-intersection check incomplete"));
+        assert!(incomplete_intersections.overall_score <= UNCHECKED_TOPOLOGY_CAP);
+
+        m.boundary_chains = None;
+        let incomplete_boundaries = build_report(Uuid::nil(), &m, &budget());
+        assert_eq!(incomplete_boundaries.geometry.status, HealthStatus::Warning);
+        assert!(incomplete_boundaries.geometry.details.contains("topology classification is incomplete"));
+    }
+
+    #[test]
+    fn test_legacy_holes_are_kept_as_unclassified_boundary_patches() {
+        let mut m = clean();
+        m.boundary_edges = None;
+        m.boundary_loops = None;
+        m.boundary_chains = None;
+        m.holes = Some(1);
+
+        let report = build_report(Uuid::nil(), &m, &budget());
+        assert_eq!(report.geometry.status, HealthStatus::Warning);
+        assert!(report.geometry.details.contains("1 boundary patches"));
     }
 
     #[test]
@@ -558,7 +708,7 @@ mod tests {
         assert_eq!(r.polycount.status, HealthStatus::NotChecked);
         assert_eq!(r.normals.status, HealthStatus::Warning);
         assert!(r.normals.details.contains("Winding not checked"));
-        // normals 15 * 0.5 + uv 20 + materials 15 = 42.5 of 50
+        assert!(r.geometry.details.contains("Topology not checked"));
         assert_eq!(r.overall_score, 85);
         // Without the topology a model never scores as perfect
         let mut perfect = m.clone();

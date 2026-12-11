@@ -16,6 +16,7 @@ use ludium_core::{
     },
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,10 +25,19 @@ use uuid::Uuid;
 
 #[path = "doctor_optimization.rs"]
 mod optimization;
-pub use optimization::{MeshOptimization, MeshOptimizationResult, optimize_mesh};
+#[path = "doctor_generated.rs"]
+mod generated;
+pub(crate) use generated::{generated_budget, prepare_generated_mesh};
+pub use optimization::{MeshOptimization, MeshOptimizationResult, ScaleAxis, optimize_mesh, scale_target};
 #[path = "doctor_lod_export.rs"]
 mod lod_export;
 pub use lod_export::ExportedLod;
+#[path = "doctor_collision.rs"]
+mod collision;
+pub use collision::{
+    CollisionInfo, CollisionMethod, ExportedCollision, delete_collision, generate_collision,
+    get_collision,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportAssetResult {
@@ -46,6 +56,9 @@ pub struct ExportAssetResult {
     pub exported_lods: Vec<ExportedLod>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exported_textures: Vec<String>,
+    /// Collision hulls exported with the model (built with asset.collision)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision: Option<ExportedCollision>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,6 +115,9 @@ pub struct BlenderRepairSummary {
     pub uv_unwrapped: Option<u64>,
     pub custom_normals_cleared: Option<u64>,
     pub pivot_offset_removed: Option<f64>,
+    pub extra_faces_removed: Option<u64>,
+    pub boundary_loops_filled: Option<u64>,
+    pub topology_edits_rejected: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -172,11 +188,24 @@ pub fn find_blender_binary() -> Option<PathBuf> {
     None
 }
 
+static BUNDLED_WORKERS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Desktop supplies its installed resource directory. Standalone MCP also checks beside its binary.
+pub fn set_bundled_workers_dir(dir: PathBuf) {
+    let _ = BUNDLED_WORKERS.set(dir);
+}
+
 /// Resolves path to a Blender worker script in `workers/blender/`
 pub fn get_blender_script_path(script_name: &str) -> PathBuf {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("LUDIUM_WORKERS_DIR") {
         roots.push(PathBuf::from(dir));
+    }
+    if let Some(dir) = BUNDLED_WORKERS.get() {
+        roots.push(dir.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() && let Some(parent) = exe.parent() {
+        roots.push(parent.join("workers"));
     }
     roots.push(PathBuf::from("workers"));
     roots.push(PathBuf::from("../workers"));
@@ -739,7 +768,7 @@ pub async fn store_health_report(
     HealthReportRepository::save_health_report(state.storage.as_ref(), report).await
 }
 
-async fn analyze_model(
+pub(crate) async fn analyze_model(
     state: &AppState,
     asset_id: Uuid,
     target_path: &Path,
@@ -758,6 +787,34 @@ async fn analyze_model(
     let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
     let budget = DoctorBudget::from_spec(spec.as_ref());
     Ok(doctor_checks::build_report(asset_id, &metrics, &budget))
+}
+
+/// A same-size replacement of our own final Base Color PNG leaves every geometric,
+/// UV and material-layout measurement intact. Rescore them against the current spec.
+pub(crate) async fn inspect_paint_result(
+    state: &AppState,
+    asset_id: Uuid,
+    parent: Uuid,
+    output: &Path,
+    image_only: bool,
+    native_only: bool,
+) -> Result<AssetHealthReport> {
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
+    let budget = DoctorBudget::from_spec(spec.as_ref());
+    if image_only
+        && let Some(previous) =
+            HealthReportRepository::latest_health_report(state.storage.as_ref(), parent).await?
+        && let Ok(metrics) = metrics_from_report(&previous)
+    {
+        let mut report = doctor_checks::build_report(asset_id, &metrics, &budget);
+        report.metrics["unchanged_layout_inspection_version_id"] = serde_json::json!(parent);
+        return Ok(report);
+    }
+    if native_only {
+        let metrics = measure_model(output, None).await?;
+        return Ok(doctor_checks::build_report(asset_id, &metrics, &budget));
+    }
+    analyze_model(state, asset_id, output).await
 }
 
 async fn measure_model(target_path: &Path, blender: Option<&Path>) -> Result<MeshMetrics> {
@@ -863,23 +920,97 @@ pub struct RepairStats {
     pub uv_unwrapped: u64,
     #[serde(default)]
     pub pivot_offset_removed: f64,
+    #[serde(default)]
+    pub extra_faces_removed: u64,
+    #[serde(default)]
+    pub boundary_loops_filled: u64,
+    #[serde(default)]
+    pub topology_edits_rejected: u64,
+    #[serde(default)]
+    pub cleanup_attempts_rejected: u32,
+    #[serde(default)]
+    pub weld_distance: Option<f64>,
+    #[serde(default)]
+    pub source_retained: bool,
+}
+
+fn repair_script_args(input: &Path, output: &Path, manifold_preferred: Option<bool>) -> Vec<OsString> {
+    let mut args = vec![
+        "--input".into(),
+        input.as_os_str().to_owned(),
+        "--output".into(),
+        output.as_os_str().to_owned(),
+    ];
+    if manifold_preferred == Some(true) {
+        args.push("--closed-surface".into());
+    }
+    args
+}
+
+fn metrics_from_report(report: &AssetHealthReport) -> Result<MeshMetrics> {
+    serde_json::from_value(report.metrics.clone())
+        .map_err(|error| LudiumError::Parse(format!("Unexpected Asset Doctor metrics in report: {error}")))
+}
+
+fn local_topology_verified(before: &MeshMetrics, after: &MeshMetrics) -> bool {
+    before.connected_components.is_some()
+        && before.connected_components == after.connected_components
+        && before.self_intersection_check_complete == Some(true)
+        && after.self_intersection_check_complete == Some(true)
+        && after.self_intersections == Some(0)
+        && before.boundary_edges.zip(after.boundary_edges).is_some_and(|(b, a)| a <= b)
+        && before.non_manifold_edges.zip(after.non_manifold_edges).is_some_and(|(b, a)| a <= b)
+}
+
+fn cleanup_regressed(before: &MeshMetrics, after: &MeshMetrics) -> bool {
+    let increased = |old: Option<u64>, new: Option<u64>| {
+        old.zip(new).is_some_and(|(old, new)| new > old)
+    };
+    before.connected_components.zip(after.connected_components).is_some_and(|(b, a)| a != b)
+        || increased(before.boundary_edges, after.boundary_edges)
+        || increased(before.non_manifold_edges, after.non_manifold_edges)
+        || increased(before.degenerate_faces, after.degenerate_faces)
+        || increased(before.inconsistent_normal_edges, after.inconsistent_normal_edges)
+        || (before.self_intersection_check_complete == Some(true)
+            && (after.self_intersection_check_complete != Some(true)
+                || increased(before.self_intersections, after.self_intersections)))
+}
+
+async fn repair_and_measure(
+    state: &AppState, asset_id: Uuid, input: &Path, output: &Path,
+    closed: Option<bool>, weld_distance: Option<f64>,
+) -> Result<(RepairStats, AssetHealthReport)> {
+    let stats = repair_file_with_options(state, input, output, closed, weld_distance).await?;
+    invalidate_inspections(output);
+    let report = analyze_model(state, asset_id, output).await?;
+    Ok((stats, report))
 }
 
 /// Repairs `input` into `output` with Blender (any supported format) or, without Blender, the
 /// built-in OBJ cleaner. `input` is left untouched.
 pub async fn repair_file(state: &AppState, input: &Path, output: &Path) -> Result<RepairStats> {
+    repair_file_with_options(state, input, output, None, None).await
+}
+
+async fn repair_file_with_options(
+    state: &AppState,
+    input: &Path,
+    output: &Path,
+    manifold_preferred: Option<bool>,
+    weld_distance: Option<f64>,
+) -> Result<RepairStats> {
     let ext = extension_of(input);
     if let Some(blender_bin) = find_blender_binary_with_state(state).await {
+        let mut owned_args = repair_script_args(input, output, manifold_preferred);
+        if let Some(distance) = weld_distance {
+            owned_args.extend(["--dist".into(), distance.to_string().into()]);
+        }
+        let args = owned_args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
         let value = run_blender_script(
             &blender_bin,
             "repair.py",
             "REPAIR",
-            &[
-                "--input".as_ref(),
-                input.as_os_str(),
-                "--output".as_ref(),
-                output.as_os_str(),
-            ],
+            &args,
         )
         .await?;
         let parsed: BlenderRepairJson = serde_json::from_value(value)
@@ -899,6 +1030,11 @@ pub async fn repair_file(state: &AppState, input: &Path, output: &Path) -> Resul
             transforms_applied: summary.transforms_applied.unwrap_or(0),
             uv_unwrapped: summary.uv_unwrapped.unwrap_or(0),
             pivot_offset_removed: summary.pivot_offset_removed.unwrap_or(0.0),
+            extra_faces_removed: summary.extra_faces_removed.unwrap_or(0),
+            boundary_loops_filled: summary.boundary_loops_filled.unwrap_or(0),
+            topology_edits_rejected: summary.topology_edits_rejected.unwrap_or(0),
+            weld_distance: Some(weld_distance.unwrap_or(0.0001)),
+            ..Default::default()
         })
     } else if ext == "obj" {
         tokio::fs::copy(input, output).await?;
@@ -930,12 +1066,59 @@ pub async fn repair_asset(
     file_path: Option<PathBuf>,
 ) -> Result<AssetHealthReport> {
     let source = resolve_model_source(state, asset_id, file_path).await?;
+    let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
+    let manifold_preferred = spec.as_ref().map(|spec| spec.geometry.manifold_preferred);
     let ext = extension_of(&source.path);
     let output = processing_output(state, asset_id, &source, "repaired", &ext).await?;
-    let stats = repair_file(state, &source.path, &output).await?;
-
-    invalidate_inspections(&output);
-    let mut report = inspect_asset(state, asset_id, Some(output.clone())).await?;
+    let (mut stats, mut report) = repair_and_measure(
+        state, asset_id, &source.path, &output, manifold_preferred, None,
+    ).await?;
+    let mut closed_surface_pass_rolled_back = false;
+    let registered_glb = source.version.as_ref().filter(|_| ext == "glb");
+    let local_edits = stats.extra_faces_removed + stats.boundary_loops_filled;
+    if registered_glb.is_some() || local_edits > 0 {
+        let mut original = analyze_model(state, asset_id, &source.path).await?;
+        let original_metrics = metrics_from_report(&original)?;
+        let repaired_metrics = metrics_from_report(&report)?;
+        closed_surface_pass_rolled_back = local_edits > 0
+            && !local_topology_verified(&original_metrics, &repaired_metrics);
+        if closed_surface_pass_rolled_back || (registered_glb.is_some() && cleanup_regressed(&original_metrics, &repaired_metrics)) {
+            // Tight clusters on generated meshes can fold over at the default welding radius.
+            // Retry from the original, using the distance used by the welded topology inspector.
+            let retry_closed = if closed_surface_pass_rolled_back { Some(false) } else { manifold_preferred };
+            (stats, report) = repair_and_measure(
+                state, asset_id, &source.path, &output, retry_closed, Some(0.00001),
+            ).await?;
+            stats.cleanup_attempts_rejected = 1;
+            if closed_surface_pass_rolled_back {
+                stats.topology_edits_rejected += local_edits;
+            }
+            if let Some(parent) = registered_glb {
+                let retry = metrics_from_report(&report)?;
+                let local_unverified = stats.extra_faces_removed + stats.boundary_loops_filled > 0
+                    && !local_topology_verified(&original_metrics, &retry);
+                if local_unverified || cleanup_regressed(&original_metrics, &retry) {
+                    // This is a new, uniquely named output of this call. No version owns it.
+                    tokio::fs::remove_file(&output).await?;
+                    invalidate_inspections(&output);
+                    let retained = RepairStats {
+                        cleanup_attempts_rejected: 2,
+                        topology_edits_rejected: stats.topology_edits_rejected
+                            + stats.extra_faces_removed + stats.boundary_loops_filled,
+                        source_retained: true,
+                        ..Default::default()
+                    };
+                    original.metrics["repair_summary"] = serde_json::to_value(retained).unwrap_or_default();
+                    original.geometry.details = format!(
+                        "Kept the source mesh. Both cleanup attempts failed topology verification. {}",
+                        original.geometry.details
+                    );
+                    store_health_report(state, &mut original, parent.id).await?;
+                    return Ok(original);
+                }
+            }
+        }
+    }
     let mut changes = Vec::new();
     if stats.transforms_applied > 0 {
         changes.push("rotation/scale applied".to_string());
@@ -958,6 +1141,21 @@ pub async fn repair_asset(
     if stats.uv_unwrapped > 0 {
         changes.push("UVs unwrapped".to_string());
     }
+    if stats.extra_faces_removed > 0 {
+        changes.push(format!("{} extra faces removed", stats.extra_faces_removed));
+    }
+    if stats.boundary_loops_filled > 0 {
+        changes.push(format!("{} boundary loops filled", stats.boundary_loops_filled));
+    }
+    if stats.topology_edits_rejected > 0 {
+        changes.push(format!("{} topology edits rejected", stats.topology_edits_rejected));
+    }
+    if closed_surface_pass_rolled_back {
+        changes.push("closed-surface pass rolled back after geometry verification".to_string());
+    }
+    if stats.cleanup_attempts_rejected > 0 {
+        changes.push("retried from the source with a smaller weld distance".to_string());
+    }
     let summary = if changes.is_empty() {
         "nothing to change".to_string()
     } else {
@@ -973,8 +1171,12 @@ pub async fn repair_asset(
     };
     fixed(
         &mut report.geometry,
-        stats.doubles_removed + stats.degenerate_dissolved + stats.loose_removed > 0,
-        "duplicate, degenerate and loose geometry cleaned up",
+        stats.topology_edits_rejected == 0 && (stats.doubles_removed > 0
+            || stats.degenerate_dissolved > 0
+            || stats.loose_removed > 0
+            || stats.extra_faces_removed > 0
+            || stats.boundary_loops_filled > 0),
+        "geometry repair applied",
     );
     fixed(&mut report.normals, stats.normals_recalculated > 0, "winding recalculated");
     fixed(
@@ -983,6 +1185,22 @@ pub async fn repair_asset(
         "transforms applied and pivot centered",
     );
     fixed(&mut report.uv, stats.uv_unwrapped > 0, "UVs unwrapped");
+    if stats.topology_edits_rejected > 0 {
+        if report.geometry.status == HealthStatus::Ok {
+            report.geometry.status = HealthStatus::Warning;
+        }
+        report.geometry.details = format!(
+            "{} proposed topology edits were rejected by repair validation. {}",
+            stats.topology_edits_rejected,
+            report.geometry.details
+        );
+    }
+    if let Some(metrics) = report.metrics.as_object_mut() {
+        metrics.insert(
+            "repair_summary".into(),
+            serde_json::to_value(stats).unwrap_or_default(),
+        );
+    }
     doctor_checks::rescore(&mut report);
 
     if let Some(parent) = &source.version {
@@ -1045,6 +1263,14 @@ pub async fn export_asset_files(
         .await?
         .ok_or_else(|| LudiumError::NotFound(format!("Project {} not found", asset.project_id)))?;
 
+    // Export is the step after a human approved the model (PRD §46); re-exports stay allowed.
+    if !matches!(asset.status, AssetStatus::Approved | AssetStatus::Exported) {
+        return Err(LudiumError::InvalidState(format!(
+            "Approve '{}' before exporting it (current status: {})",
+            asset.name, asset.status
+        )));
+    }
+
     let engine = target_engine.unwrap_or(project.engine);
     let out_format = format
         .unwrap_or_else(|| match engine {
@@ -1077,13 +1303,40 @@ pub async fn export_asset_files(
         return lod_export::export_lods(state, &asset, engine, &out_format, &dest_dir, &sanitized_name).await;
     }
 
-    let source_path = resolve_asset_path(state, asset_id, None).await;
+    // The current version is what was reviewed and approved: never substitute another file
+    // (an older version, or a stray assets/<id>.glb) when its own file is missing.
+    let current = match asset.current_version_id {
+        Some(id) => AssetVersionRepository::get(state.storage.as_ref(), id)
+            .await?
+            .filter(|version| version.asset_id == asset_id),
+        None => None,
+    };
+    let source_path = match &current {
+        Some(version) => PathBuf::from(&version.file_path),
+        None => resolve_asset_path(state, asset_id, None).await,
+    };
     require_model_file(asset_id, &source_path)?;
     let dest_dir = resolve_destination()?;
     tokio::fs::create_dir_all(&dest_dir).await?;
     let target_file_name = format!("{}.{}", sanitized_name, out_format);
     let target_file_path = dest_dir.join(&target_file_name);
-    export_model_file(state, &source_path, &target_file_path).await?;
+    let stored_collision = match &current {
+        Some(version) => collision::collision_for_export(state, asset_id, version.id).await,
+        None => None,
+    };
+    let exported_collision = collision::write_model(
+        state,
+        &source_path,
+        &dest_dir,
+        &target_file_name,
+        stored_collision.as_ref(),
+        engine,
+        &out_format,
+        &sanitized_name,
+        &format!("{sanitized_name}_collision.{out_format}"),
+    )
+    .await?;
+    let embedded_collision = exported_collision.as_ref().is_some_and(|c| c.embedded_in.is_some());
 
     // Engine-specific metadata. Godot generates its own .import files on first scan.
     let metadata_path = match engine {
@@ -1117,7 +1370,8 @@ ModelImporter:
                 "asset_name": asset.name,
                 "engine": "UnrealEngine",
                 "import_type": "StaticMesh",
-                "generate_collision": true,
+                "generate_collision": !embedded_collision,
+                "custom_collision": embedded_collision,
                 "recompute_normals": false,
                 "source_format": out_format,
                 "exported_at": Utc::now().to_rfc3339()
@@ -1150,13 +1404,25 @@ ModelImporter:
         metadata_path,
         engine: engine.to_string(),
         format: out_format,
-        message: format!("Asset '{}' exported to {}", asset.name, target_path_str),
+        message: match &exported_collision {
+            Some(c) => format!(
+                "Asset '{}' exported to {} with {} collision hull{}",
+                asset.name,
+                target_path_str,
+                c.hulls,
+                if c.hulls == 1 { "" } else { "s" }
+            ),
+            None => format!("Asset '{}' exported to {}", asset.name, target_path_str),
+        },
         source_file: source_path.to_string_lossy().into_owned(),
         destination_dir: dest_dir.to_string_lossy().into_owned(),
-        exported_files: vec![target_file_name],
+        exported_files: std::iter::once(target_file_name)
+            .chain(exported_collision.as_ref().and_then(|c| c.file.clone()))
+            .collect(),
         metadata_created,
         exported_lods: vec![],
         exported_textures: vec![],
+        collision: exported_collision,
     })
 }
 
@@ -1454,6 +1720,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repair_script_requests_closed_surface_only_for_explicit_true() {
+        let input = Path::new("bell.glb");
+        let output = Path::new("bell.repaired.glb");
+        let has_closed_surface = |preference| {
+            repair_script_args(input, output, preference)
+                .iter()
+                .any(|arg| arg == std::ffi::OsStr::new("--closed-surface"))
+        };
+
+        assert!(has_closed_surface(Some(true)));
+        assert!(!has_closed_surface(Some(false)));
+        assert!(!has_closed_surface(None));
+    }
+
+    #[test]
+    fn cleanup_preserves_measured_topology_even_without_a_hole_patch() {
+        let before = MeshMetrics {
+            connected_components: Some(1), self_intersections: Some(0),
+            self_intersection_check_complete: Some(true), degenerate_faces: Some(12),
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.degenerate_faces = Some(1);
+        after.self_intersections = Some(2);
+        assert!(cleanup_regressed(&before, &after));
+        after.degenerate_faces = Some(4);
+        after.self_intersections = Some(0);
+        assert!(!cleanup_regressed(&before, &after));
+        after.connected_components = Some(2);
+        assert!(cleanup_regressed(&before, &after));
+    }
+
+    #[test]
+    fn local_topology_requires_complete_checks_and_preserved_connectivity() {
+        let before = MeshMetrics {
+            connected_components: Some(1),
+            self_intersections: Some(0),
+            self_intersection_check_complete: Some(true),
+            boundary_edges: Some(4),
+            non_manifold_edges: Some(2),
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.boundary_edges = Some(0);
+        after.non_manifold_edges = Some(0);
+        assert!(local_topology_verified(&before, &after));
+        after.connected_components = Some(2);
+        assert!(!local_topology_verified(&before, &after));
+        assert!(!local_topology_verified(&after, &before));
+        after.connected_components = Some(1);
+        after.self_intersections = Some(1);
+        assert!(!local_topology_verified(&before, &after));
+        after.self_intersections = Some(0);
+        after.self_intersection_check_complete = Some(false);
+        assert!(!local_topology_verified(&before, &after));
+        assert!(!local_topology_verified(&before, &MeshMetrics::default()));
+    }
+
+    #[test]
+    fn repair_summary_accepts_new_counts_and_older_payloads() {
+        let old: BlenderRepairSummary = serde_json::from_value(serde_json::json!({
+            "doubles_removed": 3
+        }))
+        .unwrap();
+        assert_eq!(old.doubles_removed, Some(3));
+        assert_eq!(old.boundary_loops_filled, None);
+
+        let current: BlenderRepairSummary = serde_json::from_value(serde_json::json!({
+            "extra_faces_removed": 2,
+            "boundary_loops_filled": 1,
+            "topology_edits_rejected": 4
+        }))
+        .unwrap();
+        assert_eq!(current.extra_faces_removed, Some(2));
+        assert_eq!(current.boundary_loops_filled, Some(1));
+        assert_eq!(current.topology_edits_rejected, Some(4));
+    }
+
+    #[test]
     fn test_find_blender_binary_runs() {
         let _ = find_blender_binary();
     }
@@ -1485,8 +1830,9 @@ f 1/1/1 3/3/1 4/4/1
         let (report, json) = analyze_fallback(&obj_path).unwrap();
         let _ = std::fs::remove_file(&obj_path);
 
-        // Topology, transforms and materials are not checked without Blender
+        // Topology, transforms and materials are not checked without Blender.
         assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert!(report.geometry.details.contains("Blender is required before release"));
         assert_eq!(report.transform.status, HealthStatus::NotChecked);
         assert_eq!(report.normals.status, HealthStatus::Ok);
         assert_eq!(report.uv.status, HealthStatus::Ok);
@@ -1587,6 +1933,7 @@ f 1 3 2
 
         assert_eq!(report.overall_score, 90);
         assert_eq!(report.geometry.status, HealthStatus::NotChecked);
+        assert!(report.geometry.details.contains("Blender is required before release"));
         assert_eq!(json.analyzer.as_deref(), Some("gltf"));
         assert_eq!(json.vertex_count, Some(12));
         assert_eq!(json.triangle_count, Some(6));
@@ -1861,6 +2208,16 @@ f -3 -2 -1
         )
         .await
         .unwrap();
+
+        // Export waits for a human approval
+        let error = export_asset(&state, asset.id, Some(GameEngine::Godot), None, Some(dest_dir.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Approve"), "{error}");
+        assert!(!dest_dir.exists());
+        let mut approved = AssetRepository::get(state.storage.as_ref(), asset.id).await.unwrap().unwrap();
+        approved.status = AssetStatus::Approved;
+        AssetRepository::save(state.storage.as_ref(), &approved).await.unwrap();
 
         let lod_export = || export_asset_files(
             &state, asset.id, Some(GameEngine::Godot), None, Some(dest_dir.clone()), true,
@@ -2220,7 +2577,7 @@ f -3 -2 -1
         assert_eq!(clean.materials.status, HealthStatus::Warning, "no material on the plain cube");
 
         let hole = inspect("hole.glb").await;
-        assert!(hole.geometry.details.contains("1 holes"), "{}", hole.geometry.details);
+        assert!(hole.geometry.details.contains("1 open boundary loop"), "{}", hole.geometry.details);
         assert_eq!(inspect("inverted.glb").await.normals.status, HealthStatus::Fail);
         let flipped = inspect("flipped_face.glb").await;
         assert_eq!(flipped.normals.status, HealthStatus::Warning);

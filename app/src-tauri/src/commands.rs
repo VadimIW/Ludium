@@ -404,9 +404,16 @@ fn decode_base64_image(data: &str) -> Result<Vec<u8>, String> {
         Some(idx) => &data[idx + 8..],
         None => data,
     };
-    BASE64_STANDARD
-        .decode(clean.trim())
-        .map_err(|e| format!("Invalid base64 image data: {}", e))
+    let encoded = clean.trim();
+    let limit = generation_service::MAX_REFERENCE_BYTES;
+    if encoded.len() > limit.div_ceil(3) * 4 {
+        return Err("The reference image exceeds 20 MiB".into());
+    }
+    let decoded = BASE64_STANDARD.decode(encoded).map_err(|e| format!("Invalid base64 image data: {e}"))?;
+    if decoded.is_empty() || decoded.len() > limit {
+        return Err("A reference image must be between 1 byte and 20 MiB".into());
+    }
+    Ok(decoded)
 }
 
 /// Starts a 3D generation for an asset from one or more reference images (none: the asset's
@@ -419,8 +426,12 @@ pub async fn generate_asset(
     images_base64: Vec<String>,
     filenames: Option<Vec<String>>,
     seed: Option<i64>,
+    surface_reference: Option<generation_service::SurfaceReference>,
 ) -> Result<Job, String> {
     let asset_uuid = Uuid::parse_str(&asset_id).map_err(|e| e.to_string())?;
+    if images_base64.len() > generation_service::MAX_REFERENCE_IMAGES {
+        return Err(format!("At most {} reference images are supported", generation_service::MAX_REFERENCE_IMAGES));
+    }
     let filenames = filenames.unwrap_or_default();
     let images = images_base64
         .iter()
@@ -433,13 +444,16 @@ pub async fn generate_asset(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    generation_service::start_generation(
+    generation_service::start_generation_with_surface(
         &state,
         generation_service::GenerateAssetRequest {
             asset_id: asset_uuid,
             images,
             seed,
         },
+        generation_service::GeometryMode::Auto,
+        None,
+        surface_reference.unwrap_or_default(),
     )
     .await
     .map_err(|e| e.to_string())
@@ -474,15 +488,31 @@ pub async fn generate_asset_references(
 }
 
 #[tauri::command]
+pub async fn prepare_front_reference(
+    state: State<'_, AppState>, asset_id: Uuid, reference_id: Uuid, front_landmark: String, seed: Option<i64>,
+) -> Result<Job, String> {
+    reference_service::start_front_reference(&state, asset_id, reference_id, front_landmark, seed)
+        .await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn generate_reference_views(
     state: State<'_, AppState>,
     asset_id: Uuid,
     reference_id: Uuid,
     seed: Option<i64>,
+    source: Option<String>,
+    front_landmark: Option<String>,
+    source_pose: Option<String>,
+    camera_seed: Option<i64>,
 ) -> Result<Job, String> {
-    reference_service::start_reference_views(&state, asset_id, reference_id, seed)
-        .await
-        .map_err(|error| error.to_string())
+    match source.as_deref().unwrap_or("object") {
+        "object" => reference_service::start_object_reference_views(&state, asset_id, reference_id, front_landmark, source_pose, seed, camera_seed).await,
+        "predicted" => reference_service::start_predicted_reference_views(&state, asset_id, reference_id, seed).await,
+        "flux" => reference_service::start_flux_reference_views(&state, asset_id, reference_id, seed).await,
+        "guided" => reference_service::start_reference_views(&state, asset_id, reference_id, seed).await,
+        _ => return Err("Six-view source must be object, guided, flux or predicted".into()),
+    }.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -923,12 +953,59 @@ pub async fn export_asset(
 }
 
 #[tauri::command]
+pub async fn mesh_paint(state: State<'_, AppState>, request: ludium_api::services::mesh_paint::PaintCommand) -> Result<serde_json::Value,String> {
+    ludium_api::services::mesh_paint::run(&state,request).await.map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+pub async fn mesh_paint_artifact(state: State<'_,AppState>,asset_id:Uuid,version_id:Uuid,session_id:Uuid,kind:String,view:Option<String>) -> Result<tauri::ipc::Response,String>{
+    ludium_api::services::mesh_paint::artifact(&state,asset_id,version_id,session_id,&kind,view.as_deref()).await
+        .map(tauri::ipc::Response::new).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
 pub async fn optimize_mesh(
     state: State<'_, AppState>,
     asset_id: Uuid,
     operation: doctor_service::MeshOptimization,
 ) -> Result<doctor_service::MeshOptimizationResult, String> {
     doctor_service::optimize_mesh(&state, asset_id, operation)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Builds convex collision hulls for the asset's current version.
+#[tauri::command]
+pub async fn generate_collision(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    method: Option<doctor_service::CollisionMethod>,
+    max_hulls: Option<u32>,
+) -> Result<doctor_service::CollisionInfo, String> {
+    doctor_service::generate_collision(&state, asset_id, method, max_hulls)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The stored collision of the current version (or `version_id`), if any.
+#[tauri::command]
+pub async fn get_collision(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    version_id: Option<Uuid>,
+) -> Result<Option<doctor_service::CollisionInfo>, String> {
+    doctor_service::get_collision(&state, asset_id, version_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_collision(
+    state: State<'_, AppState>,
+    asset_id: Uuid,
+    version_id: Option<Uuid>,
+) -> Result<bool, String> {
+    doctor_service::delete_collision(&state, asset_id, version_id)
         .await
         .map_err(|error| error.to_string())
 }

@@ -36,6 +36,8 @@ import { ReferencePanel } from "@/components/ReferencePanel";
 import { AssetSpecForm } from "@/components/AssetSpecForm";
 import { HealthReportCard } from "@/components/HealthReportCard";
 import { MeshOptimizationPanel } from "@/components/MeshOptimizationPanel";
+import { CollisionPanel } from "@/components/CollisionPanel";
+import { MeshPaintPanel } from "@/components/MeshPaintPanel";
 import { cn, statusLabel } from "@/lib/utils";
 import {
   api,
@@ -44,6 +46,8 @@ import {
   type DecimateResult,
   type LodGenerationResult,
   type MeshOptimization,
+  type CollisionInfo,
+  type CollisionMethod,
   type AssetVersionWithProvenance,
   type GameEngine,
   type AssetPlanItem,
@@ -104,7 +108,8 @@ export function Assets() {
 
   const [versions, setVersions] = useState<AssetVersionWithProvenance[]>([]);
   const [isLoadingVersions, setIsLoadingVersions] = useState(false);
-  const [approvedReferenceCount, setApprovedReferenceCount] = useState(0);
+  const [referenceApproval, setReferenceApproval] = useState<{ assetId: string; count: number } | null>(null);
+  const [clayAssetId, setClayAssetId] = useState<string | null>(null);
   const [referenceChanges, setReferenceChanges] = useState<Record<string, number>>({});
 
   const [isPlanOpen, setIsPlanOpen] = useState(false);
@@ -129,6 +134,11 @@ export function Assets() {
   const [isRepairing, setIsRepairing] = useState(false);
   const [meshOperation, setMeshOperation] = useState<MeshOptimization["operation"] | null>(null);
   const [meshFeedback, setMeshFeedback] = useState<{ assetId: string; text: string; error?: boolean } | null>(null);
+  const [collision, setCollision] = useState<CollisionInfo | null>(null);
+  const [collisionModel, setCollisionModel] = useState<ArrayBuffer | null>(null);
+  const [showCollision, setShowCollision] = useState(true);
+  const [isBuildingCollision, setIsBuildingCollision] = useState(false);
+  const [collisionRevision, setCollisionRevision] = useState(0);
 
   const handleInspect = useCallback(async (assetId: string) => {
     setIsInspecting(true);
@@ -238,18 +248,31 @@ export function Assets() {
   }, [assets, activeCategory, searchQuery, statusFilter, sortBy, matchesCategory]);
 
   const activePreviewAsset = selectedAsset || filteredAssets[0];
+  const activeAssetId = activePreviewAsset?.id;
+  const activeAssetName = activePreviewAsset?.name;
+  const previewAssetRef = useRef(activeAssetId);
+  previewAssetRef.current = activeAssetId;
+  const versionRequest = useRef(0);
+  const approvedReferenceCount = referenceApproval?.assetId === activeAssetId ? referenceApproval?.count ?? 0 : 0;
+  const recordReferenceApproval = useCallback((count: number) => {
+    if (activeAssetId) setReferenceApproval({ assetId: activeAssetId, count });
+  }, [activeAssetId]);
+  const validGeometrySeed = variationSeed === undefined ||
+    (Number.isInteger(variationSeed) && variationSeed >= 0 && variationSeed <= 0xffffffff);
   const specReady = !!activePreviewAsset && specLoadedFor === activePreviewAsset.id;
   const hasCurrentLods = Boolean(activePreviewAsset?.current_version_id
     && lodResult?.asset_id === activePreviewAsset.id
     && lodResult.version_id === activePreviewAsset.current_version_id
     && lodResult.lods.length);
-  const doctorBusy = meshOperation !== null || isRepairing || isDecimating || isGeneratingLods || switchingVersionId !== null;
+  const canExport = activePreviewAsset?.status === "Approved" || activePreviewAsset?.status === "Exported";
+  const exportHint = canExport ? undefined : "Approve the asset before exporting it";
+  const doctorBusy = meshOperation !== null || isBuildingCollision || isRepairing || isDecimating || isGeneratingLods || switchingVersionId !== null;
 
   useEffect(() => {
-    if (activePreviewAsset) {
-      setVariationPrompt(`An ornate ${activePreviewAsset.name}, high-detail game-ready prop.`);
+    if (activeAssetName) {
+      setVariationPrompt(`An ornate ${activeAssetName}, high-detail game-ready prop.`);
     }
-  }, [activePreviewAsset?.id, activePreviewAsset?.name]);
+  }, [activeAssetId, activeAssetName]);
 
   useEffect(() => {
     let cancelled = false;
@@ -267,19 +290,43 @@ export function Assets() {
     return () => { cancelled = true; };
   }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id]);
 
+  // Collision belongs to one version: reload it whenever the current version changes
+  useEffect(() => {
+    let cancelled = false;
+    setCollision(null);
+    setCollisionModel(null);
+    const assetId = activePreviewAsset?.id;
+    if (assetId && activePreviewAsset?.current_version_id) {
+      api.doctor.getCollision(assetId)
+        .then(async (info) => {
+          if (cancelled) return;
+          setCollision(info);
+          if (info) {
+            const data = await api.assets.getModelData({ filePath: info.file_path });
+            if (!cancelled) setCollisionModel(data);
+          }
+        })
+        .catch((error) => console.warn("Failed to load collision:", error));
+    }
+    return () => { cancelled = true; };
+  }, [activePreviewAsset?.id, activePreviewAsset?.current_version_id, collisionRevision]);
+
   const loadAssetVersions = useCallback(async (assetId: string) => {
+    if (previewAssetRef.current !== assetId) return;
+    const request = ++versionRequest.current;
     setIsLoadingVersions(true);
     try {
       const v = await api.assets.listVersions(assetId);
-      setVersions(v);
+      if (previewAssetRef.current === assetId && request === versionRequest.current) setVersions(v);
     } catch (e) {
       console.warn("Failed to load asset versions:", e);
     } finally {
-      setIsLoadingVersions(false);
+      if (request === versionRequest.current) setIsLoadingVersions(false);
     }
   }, []);
 
   useEffect(() => {
+    setVersions([]);
     if (activePreviewAsset?.id) {
       loadAssetVersions(activePreviewAsset.id);
     }
@@ -343,8 +390,12 @@ export function Assets() {
     setMeshFeedback(null);
     try {
       const result = await api.doctor.optimizeMesh(assetId, operation);
+      const size = Array.isArray(result.details.after_m) ? (result.details.after_m as number[]) : null;
       const text = result.changed
         ? {
+          scale_to_spec: size
+            ? `Scaled to ${size[0].toFixed(2)} × ${size[1].toFixed(2)} × ${size[2].toFixed(2)} m (W × D × H) as a new version.`
+            : "Scaled to the spec size as a new version.",
           retopology: "Retopology saved as a new version. Bake maps to restore the surface materials.",
           bake: "Baked maps saved as a new version.",
           resize_textures: "Resized textures saved as a new version.",
@@ -352,7 +403,9 @@ export function Assets() {
             ? `FLUX base color saved as a new version. Cameras covered ${Math.round(result.details.visible_uv_fraction * 100)}% of the UV surface.`
             : "FLUX base color saved as a new version.",
         }[operation.operation]
-        : "The textures already fit the size limit.";
+        : operation.operation === "scale_to_spec"
+          ? "The model already matches the spec size."
+          : "The textures already fit the size limit.";
       setMeshFeedback({ assetId, text });
       if (useProjectStore.getState().currentProject?.id === currentProject.id) {
         if (useAssetStore.getState().selectedAsset?.id === assetId) setHealthReport(result.health);
@@ -362,6 +415,35 @@ export function Assets() {
       setMeshFeedback({ assetId, text: error instanceof Error ? error.message : String(error), error: true });
     } finally {
       setMeshOperation(null);
+    }
+  };
+
+  const handleBuildCollision = async (method: CollisionMethod, maxHulls?: number) => {
+    if (!activePreviewAsset || doctorBusy) return;
+    const assetId = activePreviewAsset.id;
+    setIsBuildingCollision(true);
+    setMeshFeedback(null);
+    try {
+      const info = await api.doctor.generateCollision(assetId, method, maxHulls);
+      const note = typeof info.details.note === "string" ? ` ${info.details.note}.` : "";
+      setMeshFeedback({ assetId, text: `Collision built for v${info.version_number}: ${info.hulls} convex hull${info.hulls === 1 ? "" : "s"}.${note}` });
+      setShowCollision(true);
+      setCollisionRevision((revision) => revision + 1);
+    } catch (error) {
+      setMeshFeedback({ assetId, text: error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setIsBuildingCollision(false);
+    }
+  };
+
+  const handleRemoveCollision = async () => {
+    if (!activePreviewAsset || doctorBusy) return;
+    const assetId = activePreviewAsset.id;
+    try {
+      await api.doctor.deleteCollision(assetId);
+      setCollisionRevision((revision) => revision + 1);
+    } catch (error) {
+      setMeshFeedback({ assetId, text: error instanceof Error ? error.message : String(error), error: true });
     }
   };
 
@@ -419,7 +501,7 @@ export function Assets() {
   };
 
   const handleGenerateVersion = async () => {
-    if (!activePreviewAsset || !currentProject) return;
+    if (!activePreviewAsset || !currentProject || !validGeometrySeed) return;
     if (approvedReferenceCount === 0) {
       setFeedbackMessage("Approve a reference image to generate a 3D model.");
       return;
@@ -432,6 +514,7 @@ export function Assets() {
         projectId: currentProject.id,
         imagesBase64: [],
         seed: variationSeed,
+        surfaceReference: clayAssetId === activePreviewAsset.id ? 'flux_white_clay' : 'rgb',
       });
       setFeedbackMessage(`Generation queued (${job.id.slice(0, 8)}…). Model appears when finished.`);
     } catch (err: any) {
@@ -462,10 +545,15 @@ export function Assets() {
 
   useEffect(() => {
     if (!currentProject || !anyJobActive) return;
-    const timer = setInterval(() => {
-      if (document.hidden) return;
-      loadJobs(currentProject.id);
-      loadAssets(currentProject.id);
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (document.hidden || polling) return;
+      polling = true;
+      try {
+        await Promise.all([loadJobs(currentProject.id), loadAssets(currentProject.id)]);
+      } finally {
+        polling = false;
+      }
     }, 3000);
     return () => clearInterval(timer);
   }, [currentProject, anyJobActive, loadJobs, loadAssets]);
@@ -474,16 +562,9 @@ export function Assets() {
     activeAssetJob && TERMINAL_JOB_STATUSES.includes(activeAssetJob.status) ? activeAssetJob.id : null;
   useEffect(() => {
     if (!finishedJobId || !activeAssetJob || !activePreviewAsset) return;
-    if (activeAssetJob.status === "Ready") {
-      api.assets
-        .getModelData({ assetId: activePreviewAsset.id })
-        .then((data) => setActiveModel(data))
-        .catch(() => setActiveModel(null));
-      loadAssetVersions(activePreviewAsset.id);
-      api.doctor
-        .getLatestReport(activePreviewAsset.id)
-        .then(setHealthReport)
-        .catch(() => {});
+    if (activeAssetJob.status === "Ready" && currentProject) {
+      // Refresh the version id once. The existing version effect fetches its GLB and reports.
+      void loadAssets(currentProject.id);
     } else if (activeAssetJob.status === "Failed") {
       setFeedbackMessage(`Generation failed: ${activeAssetJob.error || "unknown error"}`);
     }
@@ -561,7 +642,7 @@ export function Assets() {
       .catch((error) => {
         if (specRequest.current === request) setSpecError(String(error));
       });
-    return () => { ++specRequest.current; };
+    return () => { specRequest.current = request + 1; };
   }, [activePreviewAsset?.id]);
 
   useEffect(() => {
@@ -960,6 +1041,7 @@ export function Assets() {
         <AssetPreviewViewport>
           <LazyModelViewer3D
             modelData={activeModel}
+            overlayData={showCollision ? collisionModel : null}
             assetName={activePreviewAsset?.name}
             className="h-full w-full"
             emptyMessage={
@@ -984,7 +1066,8 @@ export function Assets() {
               variant="primary"
               size="sm"
               onClick={() => openExport(false)}
-              disabled={!activePreviewAsset || doctorBusy}
+              disabled={!activePreviewAsset || doctorBusy || !canExport}
+              title={exportHint}
               className="flex-1"
             >
               <Share2 className="h-3.5 w-3.5" />
@@ -1077,21 +1160,38 @@ export function Assets() {
                     loadJobs(currentProject.id);
                     loadAssets(currentProject.id);
                   }}
-                  onApprovedCountChange={setApprovedReferenceCount}
+                  onApprovedCountChange={recordReferenceApproval}
                 />
               )}
 
+              <label className="flex items-center justify-between gap-2 text-xs text-marble-dim">
+                Референс рельефа
+                <select
+                  className="field h-8 max-w-[70%] py-0 text-xs"
+                  value={activePreviewAsset && clayAssetId === activePreviewAsset.id ? 'flux_white_clay' : 'rgb'}
+                  onChange={(event) => setClayAssetId(event.target.value === 'flux_white_clay' ? activePreviewAsset?.id ?? null : null)}
+                  disabled={!activePreviewAsset || isGeneratingVersion || !!(activeAssetJob && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status))}
+                >
+                  <option value="rgb">RGB</option>
+                  <option value="flux_white_clay">Белая глина через FLUX</option>
+                </select>
+              </label>
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs text-marble-dim">Seed (optional)</label>
+                <label htmlFor="geometry-seed" className="text-xs text-marble-dim">Seed (optional)</label>
                 <input
+                  id="geometry-seed"
                   type="number"
+                  min={0}
+                  max={4294967295}
                   placeholder="Random"
                   value={variationSeed ?? ''}
-                  onChange={(e) => setVariationSeed(e.target.value ? parseInt(e.target.value) : undefined)}
+                  aria-invalid={!validGeometrySeed}
+                  onChange={(e) => setVariationSeed(e.target.value === '' ? undefined : e.target.valueAsNumber)}
                   className="field h-8 w-28 py-0 font-mono text-xs"
                 />
               </div>
 
+              {!validGeometrySeed && <p role="alert" className="text-xs text-crimson-light">Seed должен быть целым числом от 0 до 4 294 967 295.</p>}
               {activeAssetJob && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status) && (
                 <div className="space-y-2 rounded-md border border-gold/30 bg-obsidian p-3">
                   <div className="flex justify-between font-mono text-xs">
@@ -1119,6 +1219,7 @@ export function Assets() {
                 onClick={handleGenerateVersion}
                 disabled={
                   isGeneratingVersion ||
+                  !validGeometrySeed ||
                   !activePreviewAsset ||
                   approvedReferenceCount === 0 ||
                   (activeAssetJob !== undefined && !TERMINAL_JOB_STATUSES.includes(activeAssetJob.status))
@@ -1228,6 +1329,15 @@ export function Assets() {
                 )}
               </div>
 
+              {activePreviewAsset?.current_version_id && <MeshPaintPanel
+                key={activePreviewAsset.current_version_id}
+                assetId={activePreviewAsset.id} versionId={activePreviewAsset.current_version_id}
+                disabled={isInspecting || doctorBusy}
+                onPublished={() => {
+                  if (currentProject) void loadAssets(currentProject.id);
+                  void loadAssetVersions(activePreviewAsset.id);
+                }}
+              />}
               <MeshOptimizationPanel
                 key={activePreviewAsset?.id}
                 disabled={isInspecting || doctorBusy || !activePreviewAsset?.current_version_id}
@@ -1243,6 +1353,16 @@ export function Assets() {
                   {meshFeedback.text}
                 </p>
               )}
+
+              <CollisionPanel
+                disabled={isInspecting || doctorBusy || !activePreviewAsset?.current_version_id}
+                running={isBuildingCollision}
+                collision={collision}
+                showInViewer={showCollision}
+                onShowInViewer={setShowCollision}
+                onBuild={handleBuildCollision}
+                onRemove={handleRemoveCollision}
+              />
 
               <div className="space-y-3 border-t border-white/[0.07] pt-4">
                 <h4 className="flex items-center gap-1.5 text-xs font-semibold text-marble">
@@ -1290,7 +1410,7 @@ export function Assets() {
                         </button>
                       ))}
                     </div>
-                    <Button variant="secondary" size="sm" disabled={doctorBusy}
+                    <Button variant="secondary" size="sm" disabled={doctorBusy || !canExport} title={exportHint}
                       onClick={() => openExport(true)} className="w-full">
                       <Download className="h-3.5 w-3.5" />
                       Export LOD bundle
@@ -1381,6 +1501,7 @@ export function Assets() {
                         </div>
                         <div className="text-[10px] text-stone">
                           {ver.provenance?.model || (ver.worker ? ver.worker.toUpperCase() : "external file")}
+                          {ver.provenance?.generation_parameters?.surface_reference === "flux_white_clay" && " · Белая глина через FLUX"}
                           {ver.seed != null && ` · seed ${ver.seed}`}
                           {ver.provenance && ver.provenance.asset_spec_version > 0 && ` · spec rev ${ver.provenance.asset_spec_version}`}
                         </div>
@@ -1607,6 +1728,16 @@ export function Assets() {
                   <div className="space-y-0.5 text-[11px] text-marble-dim">
                     <div>Destination: <span className="font-mono text-marble">{exportResult.destination_dir || 'Default'}</span></div>
                     <div>Files: <span className="font-mono text-marble-dim">{exportResult.exported_files?.join(', ') || 'None'}</span></div>
+                    {exportResult.collision && (
+                      <div>
+                        Collision: <span className="text-marble">{exportResult.collision.hulls} hull{exportResult.collision.hulls === 1 ? "" : "s"}</span>
+                        {" "}<span className="font-mono text-marble-dim">
+                          {exportResult.collision.embedded_in
+                            ? `in ${exportResult.collision.embedded_in} as ${exportResult.collision.naming}`
+                            : `${exportResult.collision.file} · ${exportResult.collision.naming}`}
+                        </span>
+                      </div>
+                    )}
                     {Boolean(exportResult.exported_textures?.length) && (
                       <div>PBR texture files: <span className="font-mono text-marble-dim">{exportResult.exported_textures?.length}</span></div>
                     )}

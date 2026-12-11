@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import sys
 import zipfile
+from collections import deque
 
 from .config import config
 from .views import CANONICAL_VIEWS
@@ -22,6 +23,88 @@ def ordered_cameras(camera_indices, reference_position):
     return [cameras.index(CRM_CAMERAS.index(view)) for view in CANONICAL_VIEWS]
 
 
+def _dilate_8(mask):
+    import numpy as np
+
+    height, width = mask.shape
+    padded = np.pad(mask, 1, mode="constant")
+    expanded = np.zeros_like(mask)
+    for y_offset in range(3):
+        for x_offset in range(3):
+            expanded |= padded[y_offset:y_offset + height, x_offset:x_offset + width]
+    return expanded
+
+
+def _restore_connected_colored_pixels(rgb, alpha):
+    """Recover saturated detail connected to U2NetP on a flat studio background."""
+    import numpy as np
+
+    rgb = np.asarray(rgb, dtype=np.uint8)
+    alpha = np.asarray(alpha, dtype=np.uint8)
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or alpha.shape != rgb.shape[:2]:
+        raise ValueError("RGB and alpha foreground inputs must have matching image dimensions")
+
+    rgb16 = rgb.astype(np.int16)
+    border = np.concatenate((rgb16[0], rgb16[-1], rgb16[:, 0], rgb16[:, -1]), axis=0)
+    background = np.median(border, axis=0)
+    border_spread = np.max(np.abs(border - background), axis=1)
+    if float(np.percentile(border_spread, 95)) > 16:
+        return alpha.copy(), 0, False
+
+    channel_max = rgb16.max(axis=2)
+    channel_min = rgb16.min(axis=2)
+    color_distance = np.max(np.abs(rgb16 - background), axis=2)
+    saturated = channel_max - channel_min >= 18
+    distinctive = (color_distance >= 18) & saturated
+    if not distinctive.any():
+        return alpha.copy(), 0, True
+
+    trusted = alpha >= 128
+    searchable = _dilate_8(distinctive)
+    foreground_neighbors = _dilate_8(trusted)
+    seeds = np.flatnonzero(searchable & foreground_neighbors)
+    if seeds.size == 0:
+        return alpha.copy(), 0, True
+
+    height, width = alpha.shape
+    flat_searchable = searchable.reshape(-1)
+    flat_distinctive = distinctive.reshape(-1)
+    flat_touchable = foreground_neighbors.reshape(-1)
+    visited = np.zeros(height * width, dtype=bool)
+    recovered = np.zeros(height * width, dtype=bool)
+    for seed in seeds:
+        seed = int(seed)
+        if visited[seed]:
+            continue
+        pending = deque([seed])
+        visited[seed] = True
+        component = []
+        contact_pixels = 0
+        while pending:
+            current = pending.popleft()
+            if flat_distinctive[current]:
+                component.append(current)
+            if flat_touchable[current]:
+                contact_pixels += 1
+            y, x = divmod(current, width)
+            for next_y in range(max(0, y - 1), min(height, y + 2)):
+                for next_x in range(max(0, x - 1), min(width, x + 2)):
+                    neighbor = next_y * width + next_x
+                    if flat_searchable[neighbor] and not visited[neighbor]:
+                        visited[neighbor] = True
+                        pending.append(neighbor)
+        if contact_pixels >= 2 and len(component) >= 3:
+            recovered[component] = True
+
+    recovered = recovered.reshape((height, width))
+    added = int(np.count_nonzero(recovered & ~trusted))
+    if not added:
+        return alpha.copy(), 0, True
+    result = alpha.copy()
+    result[recovered] = 255
+    return result, added, True
+
+
 def _anchor_image(data, size):
     from PIL import Image, ImageOps
 
@@ -31,8 +114,16 @@ def _anchor_image(data, size):
         image = ImageOps.exif_transpose(original).convert("RGBA")
     image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     if image.getchannel("A").getextrema()[0] == 255:
+        import numpy as np
         from rembg import new_session, remove
-        image = remove(image, session=new_session("u2netp", providers=["CPUExecutionProvider"]))
+        session = new_session("u2netp", providers=["CPUExecutionProvider"])
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        image = remove(image, session=session).convert("RGBA")
+        recovered_alpha, _, _ = _restore_connected_colored_pixels(
+            rgb,
+            np.asarray(image.getchannel("A"), dtype=np.uint8),
+        )
+        image.putalpha(Image.fromarray(recovered_alpha))
     bounds = image.getchannel("A").getbbox()
     if not bounds:
         raise ValueError("The source image has no visible subject")

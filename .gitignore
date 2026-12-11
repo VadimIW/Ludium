@@ -24,6 +24,7 @@ venv/
 .ruff_cache/
 
 # --- Local data & secrets ---
+/debug.log
 *.db
 *.db-journal
 *.db-shm

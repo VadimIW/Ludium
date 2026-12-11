@@ -8,6 +8,7 @@ export interface GenerateAssetParams {
   imagesBase64: string[];
   filenames?: string[];
   seed?: number;
+  surfaceReference?: 'rgb' | 'flux_white_clay';
 }
 
 interface GenerationState {

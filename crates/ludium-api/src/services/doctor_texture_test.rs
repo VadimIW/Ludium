@@ -16,6 +16,7 @@ use ludium_core::{
         asset::{AssetCategory, AssetType},
         asset_version::VersionSource,
         project::{GameEngine, ProjectStage},
+        reference::{AssetReference, ReferenceSource, ReferenceStatus, ReferenceView},
     },
     storage::{repository::SettingsRepository, sqlite::SqliteStorage},
 };
@@ -29,6 +30,113 @@ use std::{
 };
 use uuid::Uuid;
 
+#[test]
+fn texture_view_reference_selection_uses_matching_roles_and_primary_material_fallback() {
+    use super::PaintReferences;
+
+    let dir = tempfile::tempdir().unwrap();
+    let asset_id = Uuid::new_v4();
+    let job_id = Uuid::new_v4();
+    let other_job_id = Uuid::new_v4();
+    let path = |name: &str, exists: bool| {
+        let path = dir.path().join(name);
+        if exists {
+            fs::write(&path, b"reference").unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    };
+    let reference = |view, job_id, status, file_path: String| AssetReference {
+        id: Uuid::new_v4(),
+        asset_id,
+        project_id: Uuid::new_v4(),
+        file_path,
+        source: ReferenceSource::Uploaded,
+        status,
+        prompt: String::new(),
+        negative_prompt: String::new(),
+        seed: None,
+        model: String::new(),
+        model_version: String::new(),
+        job_id,
+        view,
+        created_at: Utc::now(),
+    };
+
+    let primary = reference(
+        Some(ReferenceView::Left),
+        Some(job_id),
+        ReferenceStatus::Approved,
+        path("left.png", true),
+    );
+    let front = reference(
+        Some(ReferenceView::Front),
+        Some(job_id),
+        ReferenceStatus::Approved,
+        path("front.png", true),
+    );
+    let unlabeled_sibling = reference(
+        None,
+        Some(job_id),
+        ReferenceStatus::Approved,
+        path("unlabeled-sibling.png", true),
+    );
+    let candidate = reference(
+        Some(ReferenceView::Right),
+        Some(job_id),
+        ReferenceStatus::Candidate,
+        path("candidate.png", true),
+    );
+    let foreign_job = reference(
+        Some(ReferenceView::Back),
+        Some(other_job_id),
+        ReferenceStatus::Approved,
+        path("foreign.png", true),
+    );
+    let missing = reference(
+        Some(ReferenceView::Top),
+        Some(job_id),
+        ReferenceStatus::Approved,
+        path("missing.png", false),
+    );
+    let selected = PaintReferences::assemble(
+        primary.clone(),
+        vec![
+            primary.clone(),
+            unlabeled_sibling,
+            front.clone(),
+            candidate,
+            foreign_job,
+            missing,
+        ],
+    )
+    .unwrap();
+
+    let (left, left_mode) = selected.for_view(ReferenceView::Left);
+    assert_eq!(left.id, primary.id);
+    assert_eq!(left_mode, "view");
+    let (front_selected, front_mode) = selected.for_view(ReferenceView::Front);
+    assert_eq!(front_selected.id, front.id);
+    assert_eq!(front_mode, "view");
+    let (back_fallback, back_mode) = selected.for_view(ReferenceView::Back);
+    assert_eq!(back_fallback.id, primary.id);
+    assert_eq!(back_mode, "material");
+
+    // An ordinary explicitly selected image stays isolated from any other generated set.
+    let ordinary = reference(
+        None,
+        None,
+        ReferenceStatus::Approved,
+        path("ordinary.png", true),
+    );
+    let isolated = PaintReferences::assemble(ordinary.clone(), vec![front]).unwrap();
+    let (ordinary_front, ordinary_front_mode) = isolated.for_view(ReferenceView::Front);
+    assert_eq!(ordinary_front.id, ordinary.id);
+    assert_eq!(ordinary_front_mode, "view");
+    let (ordinary_back, ordinary_back_mode) = isolated.for_view(ReferenceView::Back);
+    assert_eq!(ordinary_back.id, ordinary.id);
+    assert_eq!(ordinary_back_mode, "material");
+}
+
 #[tokio::test]
 #[ignore = "CPU integration with a real Blender executable, LUDIUM_TEST_MESH, LUDIUM_TEST_REF and a 512px LUDIUM_TEST_PAINT PNG"]
 async fn texture_with_flux_cpu_round_trip() {
@@ -41,7 +149,7 @@ async fn texture_with_flux_cpu_round_trip() {
         let line = request.lines().next().unwrap();
         let json = "application/json";
         if line.starts_with("GET /status ") {
-            return (200, json, br#"{"supports_texture_views":true,"model_loaded":false}"#.to_vec());
+            return (200, json, br#"{"supports_texture_views":true,"supports_material_guidance":true,"model_loaded":false}"#.to_vec());
         }
         if line.starts_with("POST /model/unload ") {
             return (200, json, br#"{"model_loaded":false,"active_jobs":0}"#.to_vec());
@@ -50,8 +158,10 @@ async fn texture_with_flux_cpu_round_trip() {
             if request.contains("test worker failure") {
                 return (502, json, br#"{"detail":"test worker failure"}"#.to_vec());
             }
-            let fields = ["image", "reference", "mask", "prompt", "seed"];
-            if !fields.iter().all(|f| request.contains(&format!("name=\"{f}\""))) || !request.contains("cobalt enamel") {
+            let fields = ["image", "reference", "mask", "prompt", "seed", "view", "reference_mode"];
+            if !fields.iter().all(|f| request.contains(&format!("name=\"{f}\"")))
+                || !(request.contains("cobalt enamel") || request.contains("visible surface"))
+            {
                 return (422, json, b"missing texture inputs".to_vec());
             }
             count.fetch_add(1, Ordering::SeqCst);
@@ -60,7 +170,7 @@ async fn texture_with_flux_cpu_round_trip() {
         if line.starts_with("GET /jobs/") {
             if line.contains("/result/0 ") { return (200, "image/png", paint.clone()); }
             let id = line.split_whitespace().nth(1).unwrap().trim_start_matches("/jobs/");
-            return (200, json, format!(r#"{{"job_id":"{id}","status":"completed","progress":1.0,"model_name":"test","model_revision":"fixture"}}"#).into_bytes());
+            return (200, json, format!(r#"{{"job_id":"{id}","status":"completed","progress":1.0,"model_name":"test","model_revision":"fixture","generation_parameters":{{"reference_mode":"material_sample","silhouette_iou":0.91,"aspect_agreement":0.84}}}}"#).into_bytes());
         }
         (404, json, vec![])
     })).await;
@@ -139,6 +249,24 @@ async fn texture_with_flux_cpu_round_trip() {
     assert!(coverage > 0. && coverage <= 1. && !jobs.is_empty());
     assert_eq!(jobs.len(), posts.load(Ordering::SeqCst));
     assert_eq!(details["reference_id"], refs[0].id.to_string());
+    assert!(
+        jobs.iter()
+            .all(|job| job["reference_id"].as_str().is_some())
+    );
+    assert!(jobs.iter().all(|job| {
+        matches!(job["reference_mode"].as_str(), Some("view" | "material"))
+            && job["accepted_reference_mode"].as_str() == Some("material_sample")
+            && job["silhouette_iou"].as_f64().is_some()
+            && job["aspect_agreement"].as_f64().is_some()
+            && job.get("generation_parameters").is_none()
+    }));
+    let front_job = jobs.iter().find(|job| job["view"] == "front").unwrap();
+    assert_eq!(front_job["reference_mode"], "view");
+    assert!(
+        jobs.iter()
+            .filter(|job| job["view"] != "front")
+            .all(|job| job["reference_mode"] == "material")
+    );
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_ne!(first.id, result.version_id);
     let versions = asset_service::list_asset_versions(&state, asset.id)

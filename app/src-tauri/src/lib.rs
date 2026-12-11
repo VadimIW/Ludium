@@ -16,6 +16,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+            if let Ok(resources) = app.path().resource_dir() {
+                ludium_api::services::doctor_service::set_bundled_workers_dir(resources.join("workers"));
+            }
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -83,6 +86,7 @@ pub fn run() {
             generate_asset,
             generate_asset_references,
             generate_reference_views,
+            prepare_front_reference,
             regenerate_reference_view,
             edit_reference_view,
             approve_reference_views,
@@ -103,6 +107,11 @@ pub fn run() {
             swap_model,
             export_asset,
             optimize_mesh,
+            generate_collision,
+            get_collision,
+            delete_collision,
+            mesh_paint,
+            mesh_paint_artifact,
             decimate_asset,
             generate_lods,
             list_version_lods,

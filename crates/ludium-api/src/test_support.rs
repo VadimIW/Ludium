@@ -133,7 +133,7 @@ done
 case "$script" in
   analyze.py)
     echo '---LUDIUM_ANALYSIS_BEGIN---'
-    echo '{"vertex_count":24,"triangle_count":12,"face_count":6,"edge_count":12,"split_vertices":16,"duplicate_vertices":0,"non_manifold_edges":0,"holes":0,"degenerate_faces":0,"loose_vertices":0,"loose_edges":0,"self_intersections":0,"inconsistent_normal_edges":0,"has_normals":true,"closed":true,"inverted_normals":false,"unapplied_transforms":[],"dimensions":{"x":1.0,"y":1.0,"z":1.0},"pivot_offset_relative":0.0,"has_uv":true,"uv_islands":6,"uv_coverage":0.5,"uv_overlap":0.0,"uv_out_of_bounds":0.0,"texel_density":512.0,"material_count":1,"texture_count":1,"max_texture_resolution":1024,"pbr_maps":{"base_color":true,"normal":false,"roughness":false,"metallic":false}}'
+    echo '{"vertex_count":24,"triangle_count":12,"face_count":6,"edge_count":12,"split_vertices":16,"duplicate_vertices":0,"non_manifold_edges":0,"holes":0,"boundary_edges":0,"boundary_loops":0,"boundary_chains":0,"connected_components":1,"degenerate_faces":0,"loose_vertices":0,"loose_edges":0,"self_intersections":0,"self_intersection_check_complete":true,"inconsistent_normal_edges":0,"has_normals":true,"closed":true,"inverted_normals":false,"unapplied_transforms":[],"dimensions":{"x":1.0,"y":1.0,"z":1.0},"pivot_offset_relative":0.0,"has_uv":true,"uv_islands":6,"uv_coverage":0.5,"uv_overlap":0.0,"uv_out_of_bounds":0.0,"texel_density":512.0,"material_count":1,"texture_count":1,"max_texture_resolution":1024,"pbr_maps":{"base_color":true,"normal":false,"roughness":false,"metallic":false}}'
     echo '---LUDIUM_ANALYSIS_END---';;
   repair.py)
     cp "$in" "$out" && printf 'REPAIRED' >> "$out"

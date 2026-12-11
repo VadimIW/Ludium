@@ -21,6 +21,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     let mut tools = crate::project_tools::definitions();
     tools.extend(crate::design_tools::definitions());
     tools.extend(crate::asset_workflow_tools::definitions());
+    tools.push(ToolDefinition {
+        name: "asset.paint_mesh".into(),
+        description: "Paint an explicit static GLB version. Prepare its neutral cameras, style and review each view, preview projected UV coverage, then publish the confirmed GLB. Accept requires the reviewed frame_sha256 and publish requires preview_sha256.".into(),
+        input_schema: json!({"type":"object","required":["action","asset_id","version_id"],"properties":{
+            "action":{"enum":["prepare","latest","get","style","accept","exclude","preview","publish","cancel"]},
+            "asset_id":{"type":"string"},"version_id":{"type":"string"},"session_id":{"type":"string"},
+            "view":{"enum":["front","right","back","left","top","bottom"]},"prompt":{"type":"string"},
+            "reference_id":{"type":"string"},"atlas_size":{"enum":[512,1024,2048]},"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
+            "preview_sha256":{"type":"string"},"frame_sha256":{"type":"string"}
+        }})
+    });
     tools.extend([
         // Game Design & Project Tools
         ToolDefinition {
@@ -145,11 +156,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.generate".into(),
-            description: "Generate a GLB from one reference image using VecShape and Direct3D-V3. Supply an image or approve a concept with asset.review_reference. An approved view set contributes its front image. Returns a background job for jobs.get. On success the asset has a new version with provenance and moves to Review.".into(),
+            description: "Generate a GLB and run the Asset Doctor. Auto uses one concept with VecShape or reconstructs a coarse mesh from every camera of a complete approved six-view set before Direct3D-V3 refinement. Multiview explicitly requires all six views. Returns a background job for jobs.get and records the actual inputs in provenance.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "asset_id": { "type": "string", "description": "UUID of the asset to generate (create it with asset.create first)." },
+                    "geometry_mode": {"enum":["auto","single","multiview"],"description":"Choose the geometry conditioning path (default auto)."},
+                    "surface_reference": {"enum":["rgb","flux_white_clay"],"description":"Image used for surface refinement (default rgb). FLUX white clay emphasizes relief."},
+                    "view_set_id": {"type":"string","format":"uuid","description":"The specific approved six-view job to use for multiview geometry."},
                     "image_path": { "type": "string", "description": "Path to a reference image on disk." },
                     "image_paths": { "type": "array", "items": { "type": "string" }, "description": "Images to save as approved references. The first is used for this generation." },
                     "image_base64": { "type": "string", "description": "Base64-encoded reference image." },
@@ -222,21 +236,45 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "asset.prepare_front".into(),
+            description: "Prepare a separate frontal diagnostic image using FLUX. For a production camera set, use asset.generate_views with source=object and the original three-quarter concept.".into(),
+            input_schema: json!({"type":"object","properties":{
+                "asset_id":{"type":"string","format":"uuid"},"reference_id":{"type":"string","format":"uuid"},
+                "front_landmark":{"type":"string","minLength":1},"seed":{"type":"integer"}
+            },"required":["asset_id","reference_id","front_landmark"]}),
+        },
+        ToolDefinition {
             name: "asset.generate_views".into(),
-            description: "Generate front, back, left, right, top and bottom as one set for the selected concept. The default workflow renders one mesh orthographically and uses FLUX for its colors. It uses a matching GLB or builds a coarse VecShape guide. Poll jobs.get and review the images before calling asset.approve_views.".into(),
+            description: "Generate six camera views from the original three-quarter concept. In object mode, describe the front landmark and which side owns any distinguishing details. Predicted gives CRM views relative to the reference camera. Guided renders a mesh guide. Poll jobs.get and inspect the six images before asset.approve_views.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "asset_id": {"type": "string", "format": "uuid"},
                     "reference_id": {"type": "string", "format": "uuid"},
+                    "source":{"enum":["object","guided","predicted","flux"],"description":"object (default) retains the full original artwork for every camera. flux requests six uncalibrated views directly from FLUX.2."},
+                    "front_landmark":{"type":"string","maxLength":1000},
+                    "source_pose":{"enum":["auto","three_quarter","front_left","front_right","straight_on"]},
+                    "camera_seed":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Optional seed of the joint camera prediction stage for reproducing a reviewed set."},
                     "seed": {"type": "integer"}
                 },
                 "required": ["asset_id", "reference_id"]
             }),
         },
         ToolDefinition {
+            name: "asset.regenerate_reference_view".into(),
+            description: "Re-render this slot using the parent set's saved camera and scene. For an object-view set this is a deterministic CPU render. Legacy sets use the original set recipe. Returns a background job; poll jobs.get.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "reference_id": {"type": "string", "format": "uuid"}
+                },
+                "required": ["asset_id", "reference_id"]
+            }),
+        },
+        ToolDefinition {
             name: "asset.approve_views".into(),
-            description: "Approve one complete set of six reference views. For 3D generation, asset.generate uses the front image from that set.".into(),
+            description: "Select one six-camera set and its source concept. Multiview 3D generation consumes all six labelled images.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -271,7 +309,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.optimize".into(),
-            description: "Run the Asset Doctor repair (merge duplicate vertices, dissolve degenerate faces, recalculate normals) on the asset's current version. The repaired mesh becomes a new current version with provenance (report.version_id); the previous version stays available. With file_path outside the asset's versions, a '<name>.repaired.<ext>' copy is written instead.".into(),
+            description: "Repair and reinspect the current mesh. For static models whose spec prefers a closed surface, Asset Doctor also removes verified extra triangles and fills simple planar triangular or quadrilateral openings. Returns remaining defects and the verified version ID. A registered GLB keeps its source version if both cleanup attempts worsen topology. An external file is repaired into a sibling copy.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -295,7 +333,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "asset.export".into(),
-            description: "Export the current asset model, or export its already generated LOD levels together with a manifest. Run asset.lod on the current version before including LODs.".into(),
+            description: "Export the current asset model, or export its already generated LOD levels together with a manifest. Run asset.lod on the current version before including LODs. Collision built with asset.collision for the current version is included automatically (see the result's collision field).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -356,6 +394,43 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "asset_id": {"type": "string", "format": "uuid"},
                     "max_size": {"type": "integer", "minimum": 4, "maximum": 8192, "description": "Maximum allowed width or height. Defaults to the asset spec or 512."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.scale_to_spec".into(),
+            description: "Scale the current mesh uniformly about its pivot so it matches the real-world size in the asset spec (dimensions.height_m, width_m or depth_m, in meters). Saves a new version unless the size already matches within 0.5%. Generation does this automatically after repair when the spec has dimensions. Run it before asset.collision.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "axis": {"type": "string", "enum": ["height", "width", "depth"], "description": "Spec dimension to match. Defaults to the first of height, width and depth that the spec sets."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.collision".into(),
+            description: "Build convex collision hulls for the current version with Blender and store them with that version (not in the model file). asset.export then embeds them as UCX_<name>_NN (Unreal) or <name>_col_NN-convcolonly (Godot), or writes a separate <name>_collision file (Unity, Custom, OBJ). A new version needs its own collision, so scale and optimize first.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "method": {"type": "string", "enum": ["decomposed", "convex", "box"], "description": "decomposed (default): several hulls that follow concave shapes; convex: one hull; box: one axis-aligned box."},
+                    "max_hulls": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Hull budget for decomposed collision. Default 8."}
+                },
+                "required": ["asset_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "asset.get_collision".into(),
+            description: "Read the stored collision of the current version (or version_id): method, hull count and vertices per hull. Returns null when the version has none.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "asset_id": {"type": "string", "format": "uuid"},
+                    "version_id": {"type": "string", "format": "uuid"}
                 },
                 "required": ["asset_id"]
             }),
@@ -903,13 +978,34 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                 }
             }
 
-            match generation_service::start_generation(
+            let mode = match arguments.get("geometry_mode") {
+                None => generation_service::GeometryMode::Auto,
+                Some(value) => match serde_json::from_value(value.clone()) {
+                    Ok(mode) => mode,
+                    Err(_) => return ToolCallResult::error("geometry_mode must be auto, single or multiview"),
+                },
+            };
+            let set_id = match arguments.get("view_set_id") {
+                None => None,
+                Some(value) => match value.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+                    Some(id) => Some(id),
+                    None => return ToolCallResult::error("view_set_id must be a UUID"),
+                },
+            };
+            let surface = match arguments.get("surface_reference").cloned().map(serde_json::from_value).transpose() {
+                Ok(surface) => surface.unwrap_or_default(),
+                Err(_) => return ToolCallResult::error("surface_reference must be rgb or flux_white_clay"),
+            };
+            match generation_service::start_generation_with_surface(
                 state,
                 generation_service::GenerateAssetRequest {
                     asset_id,
                     images,
                     seed,
                 },
+                mode,
+                set_id,
+                surface,
             )
             .await
             {
@@ -1063,6 +1159,47 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             }
         }
 
+        "asset.regenerate_reference_view" => {
+            let asset_id = match get_required_uuid(arguments, "asset_id") {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            let reference_id = match get_required_uuid(arguments, "reference_id") {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            match reference_service::start_reference_view_regeneration(
+                state,
+                asset_id,
+                reference_id,
+                None,
+            )
+            .await
+            {
+                Ok(job) => {
+                    ToolCallResult::text(serde_json::to_string_pretty(&job).unwrap_or_default())
+                }
+                Err(error) => ToolCallResult::error(error.to_string()),
+            }
+        }
+
+        "asset.prepare_front" => {
+            let aid = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id, Err(error) => return ToolCallResult::error(error),
+            };
+            let Some(reference) = arguments.get("reference_id").and_then(Value::as_str).and_then(|v| Uuid::parse_str(v).ok()) else {
+                return ToolCallResult::error("reference_id must be a UUID");
+            };
+            let Some(landmark) = arguments.get("front_landmark").and_then(Value::as_str) else {
+                return ToolCallResult::error("Describe which face or feature should face the camera");
+            };
+            match reference_service::start_front_reference(
+                state, aid, reference, landmark.to_string(), arguments.get("seed").and_then(Value::as_i64),
+            ).await {
+                Ok(job) => ToolCallResult::text(json!(job).to_string()),
+                Err(error) => ToolCallResult::error(error.to_string()),
+            }
+        }
         "asset.generate_views" | "asset.approve_views" => {
             let asset_id = match get_uuid_id_or_asset_id(arguments) {
                 Ok(id) => id,
@@ -1075,7 +1212,13 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             };
             let result = if generate {
                 let seed = arguments.get("seed").and_then(Value::as_i64);
-                reference_service::start_reference_views(state, asset_id, id, seed).await.map(|job| json!(job))
+                match arguments.get("source").and_then(Value::as_str).unwrap_or("object") {
+                    "object" => reference_service::start_object_reference_views(state, asset_id, id, arguments.get("front_landmark").and_then(Value::as_str).map(str::to_owned), arguments.get("source_pose").and_then(Value::as_str).map(str::to_owned), seed, arguments.get("camera_seed").and_then(Value::as_i64)).await,
+                    "predicted" => reference_service::start_predicted_reference_views(state, asset_id, id, seed).await,
+                    "flux" => reference_service::start_flux_reference_views(state, asset_id, id, seed).await,
+                    "guided" => reference_service::start_reference_views(state, asset_id, id, seed).await,
+                    _ => return ToolCallResult::error("source must be object, guided, flux or predicted"),
+                }.map(|job| json!(job))
             } else {
                 reference_service::approve_reference_views(state, asset_id, id).await.map(|refs| json!(refs))
             };
@@ -1231,7 +1374,16 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
             }
         }
 
-        "asset.retopology" | "asset.bake" | "asset.resize_textures" | "asset.texture_with_flux" => {
+        "asset.paint_mesh" => {
+            let request=match serde_json::from_value(arguments.clone()) {
+                Ok(q)=>q, Err(e)=>return ToolCallResult::error(format!("Invalid paint request: {e}")),
+            };
+            match ludium_api::services::mesh_paint::run(state,request).await {
+                Ok(value)=>ToolCallResult::text(value.to_string()),Err(e)=>ToolCallResult::error(e.to_string()),
+            }
+        }
+        "asset.retopology" | "asset.bake" | "asset.resize_textures" | "asset.texture_with_flux"
+        | "asset.scale_to_spec" => {
             let asset_id = match get_uuid_id_or_asset_id(arguments) {
                 Ok(id) => id,
                 Err(error) => return ToolCallResult::error(error),
@@ -1243,6 +1395,49 @@ pub async fn call_tool(state: &AppState, tool_name: &str, arguments: &Value) -> 
                 Err(error) => return ToolCallResult::error(format!("Invalid mesh optimization options: {error}")),
             };
             match doctor_service::optimize_mesh(state, asset_id, operation).await {
+                Ok(result) => ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap_or_default()),
+                Err(error) => ToolCallResult::error(error.to_string()),
+            }
+        }
+
+        "asset.collision" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            let method = match arguments.get("method") {
+                None | Some(Value::Null) => None,
+                Some(value) => match serde_json::from_value::<doctor_service::CollisionMethod>(value.clone()) {
+                    Ok(method) => Some(method),
+                    Err(_) => return ToolCallResult::error("method must be decomposed, convex or box"),
+                },
+            };
+            let max_hulls = match arguments.get("max_hulls") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => Some(n),
+                    None => return ToolCallResult::error("max_hulls must be a whole number"),
+                },
+            };
+            match doctor_service::generate_collision(state, asset_id, method, max_hulls).await {
+                Ok(result) => ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap_or_default()),
+                Err(error) => ToolCallResult::error(error.to_string()),
+            }
+        }
+
+        "asset.get_collision" => {
+            let asset_id = match get_uuid_id_or_asset_id(arguments) {
+                Ok(id) => id,
+                Err(error) => return ToolCallResult::error(error),
+            };
+            let version_id = match arguments.get("version_id").and_then(Value::as_str) {
+                Some(id) => match Uuid::parse_str(id) {
+                    Ok(id) => Some(id),
+                    Err(_) => return ToolCallResult::error("version_id must be a UUID"),
+                },
+                None => None,
+            };
+            match doctor_service::get_collision(state, asset_id, version_id).await {
                 Ok(result) => ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap_or_default()),
                 Err(error) => ToolCallResult::error(error.to_string()),
             }

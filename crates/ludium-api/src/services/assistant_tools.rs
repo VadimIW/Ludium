@@ -88,6 +88,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             json!({ "type": "object", "properties": { "asset": asset_param() }, "required": ["asset"] }),
         ),
         spec(
+            "repair_asset",
+            "Run Asset Doctor when the user requests repair. It verifies the output, saves a valid repair as a new version, and reports remaining defects or why the source was retained.",
+            json!({ "type": "object", "properties": { "asset": asset_param() }, "required": ["asset"] }),
+        ),
+        spec(
             "get_job",
             "Status and progress of a background job (reference images or 3D generation).",
             json!({ "type": "object", "properties": { "job_id": { "type": "string" } }, "required": ["job_id"] }),
@@ -275,16 +280,25 @@ async fn run(state: &AppState, project_id: Uuid, call: &ToolCall) -> Result<(Str
                 json!({ "job_id": job.id, "status": job.status }),
             ))
         }
-        "inspect_asset" => {
+        "inspect_asset" | "repair_asset" => {
             let asset = resolve_asset(state, project_id, required(args, "asset")?).await?;
-            let report = doctor_service::inspect_asset(state, asset.id, None).await?;
+            let (action, report) = if call.name == "repair_asset" {
+                let report = doctor_service::repair_asset(state, asset.id, None).await?;
+                let retained = report.metrics["repair_summary"]["source_retained"].as_bool() == Some(true);
+                (if retained { "Kept the original" } else { "Repaired" }, report)
+            } else {
+                ("Inspected", doctor_service::inspect_asset(state, asset.id, None).await?)
+            };
             Ok((
-                format!("Inspected '{}': health {}", asset.name, report.overall_score),
+                format!("{action} '{}': health {}", asset.name, report.overall_score),
                 json!({
                     "asset": asset.name,
+                    "version_id": report.version_id,
                     "health_score": report.overall_score,
                     "geometry": report.geometry, "normals": report.normals,
                     "uv": report.uv, "materials": report.materials,
+                    "transform": report.transform, "polycount": report.polycount,
+                    "metrics": report.metrics,
                 }),
             ))
         }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Rebuild static meshes, bake high-to-low PBR maps, or downscale textures into a GLB."""
+"""Rebuild static meshes, bake high-to-low PBR maps, downscale textures, or scale a model to
+real-world size, writing the result to a new GLB."""
 
 import argparse
 import json
@@ -7,8 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-import bmesh
 import bpy
+import bmesh
 from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -33,8 +34,8 @@ def select(objects, active):
     bpy.context.view_layer.objects.active = active
 
 
-def combined_mesh(objects):
-    # Keep both versions in the same world coordinates, including the model origin.
+def bake_world_transforms(objects):
+    """Move each object's world transform into its mesh data, leaving identity transforms."""
     bpy.context.view_layer.update()
     transforms = [obj.matrix_world.copy() for obj in objects]
     for obj, transform in zip(objects, transforms):
@@ -45,6 +46,11 @@ def combined_mesh(objects):
         obj.data.transform(transform)
         if transform.to_3x3().determinant() < 0:
             obj.data.flip_normals()
+
+
+def combined_mesh(objects):
+    # Keep both versions in the same world coordinates, including the model origin.
+    bake_world_transforms(objects)
     active = objects[0]
     select(objects, active)
     if len(objects) > 1:
@@ -355,25 +361,132 @@ def resize_textures(max_size):
     return {"max_size": max_size, "textures": resized, "changed": bool(resized)}
 
 
+AXES = {"width": 0, "depth": 1, "height": 2}
+
+
+def vertex_bounds(objects):
+    """World-space minimum and maximum corner of the objects' vertices (not their bound boxes)."""
+    bpy.context.view_layer.update()
+    low = Vector((float("inf"),) * 3)
+    high = Vector((float("-inf"),) * 3)
+    for obj in objects:
+        matrix = obj.matrix_world
+        for vertex in obj.data.vertices:
+            co = matrix @ vertex.co
+            for axis in range(3):
+                low[axis] = min(low[axis], co[axis])
+                high[axis] = max(high[axis], co[axis])
+    return low, high
+
+
+def scale_to_size(axis, target_m):
+    """Scale uniformly about the model origin so the chosen axis measures target_m meters.
+
+    Blender's glTF importer converts to Z-up, so width is X, depth is Y and height is Z.
+    The scale is applied to the mesh data, so the export has no unapplied object scale.
+    """
+    if axis not in AXES:
+        raise ValueError(f"Unknown axis {axis}")
+    if not 0 < target_m <= 10_000:
+        raise ValueError("The target size must be between 0 and 10000 meters")
+    objects = mesh_objects()
+    require_static(objects)
+    low, high = vertex_bounds(objects)
+    before = [high[i] - low[i] for i in range(3)]
+    current = before[AXES[axis]]
+    if current <= 1e-9:
+        raise ValueError(f"The model has no {axis} to scale")
+    factor = target_m / current
+    if not 1e-4 <= factor <= 1e4:
+        raise ValueError(f"Scaling by {factor:.6g} is out of range; check the model and the spec")
+    changed = abs(factor - 1) > 0.005
+    if changed:
+        bake_world_transforms(objects)
+        scale = Matrix.Scale(factor, 4)
+        for obj in objects:
+            obj.data.transform(scale)
+            obj.data.update()
+    return {
+        "axis": axis,
+        "target_m": round(target_m, 6),
+        "factor": round(factor, 6),
+        "before_m": [round(v, 4) for v in before],
+        "after_m": [round(v * factor, 4) for v in before] if changed else [round(v, 4) for v in before],
+        "changed": changed,
+    }
+
+
+def reduce_generated_surface(budget, height_m, prepare_game=False):
+    """Make a separate triangular, solid geometry copy before UVs and painting."""
+    from direct3d_budget import reduce_static_geometry
+
+    objects = mesh_objects()
+    require_static(objects)
+    if len(objects) != 1:
+        raise ValueError("Geometry reduction expects one generated static mesh")
+    obj = objects[0]
+    bake_world_transforms(objects)
+    reduced, attempts = reduce_static_geometry(obj, budget)
+    if reduced is None:
+        raise RuntimeError(f"No valid reduction within the triangle budget: {attempts}")
+    if height_m is not None or prepare_game:
+        if height_m is not None and not 0 < height_m <= 10000:
+            raise ValueError("Invalid asset height")
+        low, high = vertex_bounds([reduced])
+        extent = high[2] - low[2]
+        if extent <= 1e-9:
+            raise ValueError("Empty height")
+        bottom = Vector(((low[0] + high[0]) / 2, (low[1] + high[1]) / 2, low[2]))
+        factor = height_m / extent if height_m is not None else 1.0
+        reduced.data.transform(Matrix.Scale(factor, 4) @ Matrix.Translation(-bottom))
+    for face in reduced.data.polygons:
+        face.use_smooth = True
+    reduced.data.update()
+    if prepare_game:
+        create_uv_atlas(reduced)
+    return reduced, {"method": "direct3d_geometry_budget", "target_triangles": budget,
+                     "triangles": attempts[-1]["triangles"], "height_m": height_m, "attempts": attempts,
+                     "uv_unwrapped": prepare_game}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("retopology", "bake", "resize_textures"))
+    parser.add_argument("operation", choices=("retopology", "bake", "resize_textures", "scale_to_spec",
+                                              "geometry_budget"))
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source", type=Path)
-    parser.add_argument("--size", required=True, type=int)
+    parser.add_argument("--size", type=int)
+    parser.add_argument("--axis", choices=tuple(AXES))
+    parser.add_argument("--target-m", type=float)
+    parser.add_argument("--prepare-game", action="store_true", help="Center the base and unwrap the reduced static mesh")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     try:
+        if args.operation == "scale_to_spec":
+            if args.axis is None or args.target_m is None:
+                raise ValueError("Scaling requires --axis and --target-m")
+        elif args.size is None:
+            raise ValueError(f"{args.operation} requires --size")
+        if args.operation == "geometry_budget" and (
+            args.input.resolve() == args.output.resolve() or args.output.suffix.lower() != ".glb"
+        ):
+            raise ValueError("Choose a separate GLB for the reduced geometry")
         clean_scene()
         load_model(str(args.input.resolve()))
         if args.operation == "retopology":
             details = retopology(args.size)
             keep = {bpy.context.view_layer.objects.active}
+        elif args.operation == "geometry_budget":
+            target, details = reduce_generated_surface(args.size, args.target_m, args.prepare_game)
+            keep = {target}
         elif args.operation == "bake":
             if args.source is None:
                 raise ValueError("Baking requires a high-poly source version")
             target, details = bake_textures(str(args.source.resolve()), args.size)
             keep = {target}
+        elif args.operation == "scale_to_spec":
+            details = scale_to_size(args.axis, args.target_m)
+            keep = set(mesh_objects())
         else:
             details = resize_textures(args.size)
             keep = set(bpy.context.scene.objects)

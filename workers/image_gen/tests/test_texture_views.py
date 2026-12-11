@@ -42,6 +42,44 @@ def test_texture_inputs_decode_images_and_paint_mask():
     assert reference.mode == "RGB"
 
 
+def test_texture_inputs_can_temporarily_preserve_reference_alpha():
+    image_data, mask_data, _ = _valid_payloads()
+    reference = Image.new("RGBA", (17, 13), (80, 120, 160, 255))
+    reference.putpixel((0, 0), (0, 0, 0, 0))
+
+    _image, _mask, guided_reference = read_texture_view_inputs(
+        image_data, mask_data, _png(reference), preserve_reference_alpha=True,
+    )
+    _image, _mask, legacy_reference = read_texture_view_inputs(image_data, mask_data, _png(reference))
+
+    assert guided_reference.mode == "RGBA"
+    assert guided_reference.getchannel("A").getextrema() == (0, 255)
+    assert legacy_reference.mode == "RGB"
+
+
+def test_cpu_material_guidance_preparation_serializes_layout_and_reference():
+    from app.main import _prepare_material_guidance
+
+    image = Image.new("RGB", (512, 512), (30, 40, 50))
+    mask = Image.new("L", image.size, 0)
+    ImageDraw.Draw(mask).rectangle((20, 20, 80, 80), fill=255)
+    reference = Image.new("RGB", (96, 64), (140, 90, 45))
+
+    guidance, layout_png, reference_png = _prepare_material_guidance(
+        image, mask, reference, "front", "view",
+    )
+
+    assert guidance.mode == "material_sample"
+    assert 0.0 <= guidance.silhouette_iou <= 1.0
+    assert 0.0 <= guidance.aspect_agreement <= 1.0
+    with Image.open(BytesIO(layout_png)) as decoded_layout:
+        assert decoded_layout.mode == "RGB"
+        assert decoded_layout.size == image.size
+    with Image.open(BytesIO(reference_png)) as decoded_reference:
+        assert decoded_reference.mode == "RGB"
+        assert decoded_reference.size == (160, 160)
+
+
 @pytest.mark.parametrize("size", [512, 768])
 def test_texture_inputs_accept_supported_square_sizes(size):
     image_data, mask_data, reference_data = _valid_payloads(size)
@@ -136,6 +174,75 @@ def test_mock_pipe_receives_inpaint_and_reference_args_and_preserves_unmasked_pi
     }
     assert result.getpixel((0, 0)) == source.getpixel((0, 0))
     assert result.getpixel((100, 100)) == generated.getpixel((100, 100))
+
+
+def test_layout_guidance_conditions_source_and_combines_detail_before_mask_composite(monkeypatch):
+    from app import material_guidance
+
+    source = Image.new("RGB", (512, 512), (20, 40, 60))
+    mask = Image.new("L", source.size, 0)
+    ImageDraw.Draw(mask).rectangle((100, 100, 199, 199), fill=255)
+    mask.putpixel((50, 50), 128)
+    layout = Image.new("RGB", source.size, (210, 180, 120))
+    reference = Image.new("RGB", (160, 160), (80, 100, 120))
+    generated = Image.new("RGB", source.size, (240, 10, 20))
+    detail = Image.new("RGB", source.size, (1, 2, 3))
+    seen = {}
+    combined = {}
+
+    class MockPipe:
+        def __call__(self, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(images=[generated])
+
+    def fake_combine(generated_image, layout_image):
+        combined["args"] = (generated_image, layout_image)
+        return detail
+
+    monkeypatch.setattr(material_guidance, "combine_detail", fake_combine)
+    result = run_texture_view_pipeline(
+        MockPipe(), prompt_inputs={"prompt": "Apply the material"}, image=source,
+        mask_image=mask, image_reference=reference, generator=object(), layout=layout,
+    )
+
+    assert seen["image"].getpixel((0, 0)) == source.getpixel((0, 0))
+    assert seen["image"].getpixel((50, 50)) == Image.composite(layout, source, mask).getpixel((50, 50))
+    assert seen["image"].getpixel((100, 100)) == layout.getpixel((100, 100))
+    assert seen["image_reference"] is reference
+    assert combined["args"] == (generated, layout)
+    assert result.getpixel((0, 0)) == source.getpixel((0, 0))
+    assert result.getpixel((50, 50)) == Image.composite(detail, source, mask).getpixel((50, 50))
+    assert result.getpixel((100, 100)) == detail.getpixel((100, 100))
+
+
+def test_raw_mesh_style_retains_model_pixels_outside_the_mask():
+    source = Image.new("RGB", (128,128), "gray")
+    generated = Image.new("RGB", source.size, "blue")
+    mask = Image.new("L", source.size, 0)
+    ImageDraw.Draw(mask).rectangle((28,28,90,90),fill=255)
+    result = run_texture_view_pipeline(
+        lambda **_: SimpleNamespace(images=[generated]), prompt_inputs={"prompt":"Paint"},
+        image=source, mask_image=mask, image_reference=source, generator=object(), raw_style=True,
+    )
+    assert result.tobytes() == generated.tobytes()
+
+
+def test_side_style_reference_carries_materials_without_a_front_emblem():
+    from app.texture_views import material_reference
+    import numpy as np
+    concept=Image.new("RGBA",(96,128),(220,220,220,0))
+    d=ImageDraw.Draw(concept)
+    d.rectangle((15,5,80,54),fill=(83,93,110,255))
+    d.rectangle((41,55,57,120),fill=(160,103,49,255))
+    d.rectangle((45,22,50,27),fill=(255,238,15,255))
+    side=np.asarray(material_reference(concept,"right"))
+    assert np.array_equal(side[2,2],[83,93,110])
+    assert np.array_equal(side[-2,2],[160,103,49])
+    assert not np.any((side[:,:,0]>210)&(side[:,:,1]>210)&(side[:,:,2]<50))
+    assert material_reference(concept,"front") is concept
+    assert material_reference(concept,"back",reference_camera="back") is concept
+    with pytest.raises(ValueError,match="another paint camera"):
+        material_reference(concept,"back",reference_camera="front")
 
 
 def test_texture_result_preserves_unmasked_alpha():
@@ -270,9 +377,44 @@ def client(monkeypatch, tmp_path):
 def test_status_gates_texture_views_on_flux2_klein(client, monkeypatch):
     monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
     assert client.get("/status").json()["supports_texture_views"] is True
+    assert client.get("/status").json()["supports_material_guidance"] is True
 
     monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", False)
     assert client.get("/status").json()["supports_texture_views"] is False
+    assert client.get("/status").json()["supports_material_guidance"] is False
+
+
+def test_paint_reference_is_bound_to_the_approved_camera(client, monkeypatch):
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    captured = {}
+    monkeypatch.setattr(
+        main, "_run_job", lambda job_id, params: captured.update(params)
+    )
+    data = {
+        "prompt": "Faceted enamel",
+        "raw_style": "true",
+        "mesh_camera": "back",
+        "reference_camera": "front",
+    }
+    image, mask, reference = _valid_payloads()
+    files = {
+        "image": ("guide.png", image),
+        "mask": ("mask.png", mask),
+        "reference": ("ref.png", reference),
+    }
+    assert (
+        client.post("/generate/texture-view", data=data, files=files).status_code == 422
+    )
+    assert not captured
+    data["reference_camera"] = "back"
+    response = client.post("/generate/texture-view", data=data, files=files)
+    assert response.status_code == 200, response.text
+    assert (
+        response.json()["generation_parameters"]["surface_reference"] == "approved_view"
+    )
+    assert captured["texture_view"]["reference_camera"] == "back"
+    assert captured["texture_view"]["reference"] == reference
 
 
 def test_texture_endpoint_uses_job_response_and_existing_png_result(client, monkeypatch, tmp_path):
@@ -323,6 +465,88 @@ def test_texture_endpoint_uses_job_response_and_existing_png_result(client, monk
     assert captured["width"] == captured["height"] == 512
     assert captured["num_steps"] == 4
     assert captured["guidance_scale"] == 1.0
+
+
+def test_texture_endpoint_prepares_material_guidance_and_reports_metrics(client, monkeypatch):
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    monkeypatch.setattr(config, "CRM_ENABLED", False)
+    image_data, mask_data, _reference = _valid_payloads()
+    reference_image = Image.new("RGBA", (96, 64), (120, 80, 40, 255))
+    reference_image.putpixel((0, 0), (0, 0, 0, 0))
+    captured = {}
+    layout = Image.new("RGB", (512, 512), (20, 30, 40))
+    color_reference = Image.new("RGB", (160, 160), (100, 110, 120))
+
+    def prepare(image, mask, reference, view, requested_mode):
+        captured["inputs"] = (image.mode, mask.mode, reference.mode, view, requested_mode)
+        guidance = SimpleNamespace(
+            layout=layout,
+            reference=color_reference,
+            mode="material_sample",
+            silhouette_iou=0.41,
+            aspect_agreement=0.73,
+        )
+        return guidance, _png(layout), _png(color_reference)
+
+    def fake_run_job(job_id, params):
+        captured["params"] = params
+
+    monkeypatch.setattr(main, "_prepare_material_guidance", prepare)
+    monkeypatch.setattr(main, "_run_job", fake_run_job)
+    response = client.post(
+        "/generate/texture-view",
+        data={"prompt": "blue glaze", "view": "left", "reference_mode": "view"},
+        files={
+            "image": ("surface.png", image_data, "image/png"),
+            "mask": ("mask.png", mask_data, "image/png"),
+            "reference": ("art.png", _png(reference_image), "image/png"),
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["generation_parameters"] == {
+        "texture_view": True,
+        "strength": 1.0,
+        "requested_reference_mode": "view",
+        "reference_mode": "material_sample",
+        "silhouette_iou": 0.41,
+        "aspect_agreement": 0.73,
+        "view": "left",
+    }
+    assert captured["inputs"] == ("RGB", "L", "RGBA", "left", "view")
+    guidance_pngs = captured["params"]["texture_guidance"]
+    with Image.open(BytesIO(guidance_pngs["layout_png"])) as decoded_layout:
+        assert decoded_layout.convert("RGB").getpixel((0, 0)) == layout.getpixel((0, 0))
+    with Image.open(BytesIO(guidance_pngs["reference_png"])) as decoded_reference:
+        assert decoded_reference.convert("RGB").getpixel((0, 0)) == color_reference.getpixel((0, 0))
+    assert "texture_guidance" not in job["generation_parameters"]
+
+
+@pytest.mark.parametrize(
+    "conditioning",
+    [
+        {"view": "left"},
+        {"reference_mode": "view"},
+        {"view": "diagonal", "reference_mode": "view"},
+        {"view": "left", "reference_mode": "portrait"},
+    ],
+)
+def test_texture_endpoint_rejects_incomplete_or_invalid_guidance_pair(client, monkeypatch, conditioning):
+    monkeypatch.setattr(config, "FLUX2_KLEIN_ENABLED", True)
+    image_data, mask_data, reference_data = _valid_payloads()
+
+    response = client.post(
+        "/generate/texture-view",
+        data={"prompt": "blue glaze", **conditioning},
+        files={
+            "image": ("surface.png", image_data, "image/png"),
+            "mask": ("mask.png", mask_data, "image/png"),
+            "reference": ("art.png", reference_data, "image/png"),
+        },
+    )
+
+    assert response.status_code == 422
 
 
 def test_texture_endpoint_returns_501_when_worker_is_not_flux2_klein(client, monkeypatch):

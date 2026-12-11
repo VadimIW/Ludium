@@ -12,6 +12,8 @@ interface ModelViewer3DProps {
   className?: string;
   /** Shown when there is no model to display */
   emptyMessage?: string;
+  /** GLB drawn as a wireframe over the model in the same space (collision hulls) */
+  overlayData?: ArrayBuffer | null;
 }
 
 // Free GPU geometry, material, and texture resources
@@ -77,12 +79,17 @@ export function ModelViewer3D({
   assetName = '3D Asset',
   className = 'w-full h-full min-h-[260px]',
   emptyMessage = 'No 3D model yet',
+  overlayData = null,
 }: ModelViewer3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const currentModelRef = useRef<THREE.Object3D | null>(null);
+  const overlayRef = useRef<THREE.Object3D | null>(null);
+  // Scale and offset that fit the model's real-world size into the view; the overlay shares them
+  const fitRef = useRef<{ scale: number; position: THREE.Vector3 } | null>(null);
+  const [realSize, setRealSize] = useState<THREE.Vector3 | null>(null);
   const centerYRef = useRef(0.8);
   const gridHelperRef = useRef<THREE.GridHelper | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
@@ -222,6 +229,7 @@ export function ModelViewer3D({
       }
       scene.clear();
       currentModelRef.current = null;
+      overlayRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -244,6 +252,15 @@ export function ModelViewer3D({
     requestRender();
   }, [showGrid]);
 
+  const placeOverlay = (overlay: THREE.Object3D) => {
+    const fit = fitRef.current;
+    overlay.visible = fit !== null;
+    if (fit) {
+      overlay.scale.setScalar(fit.scale);
+      overlay.position.copy(fit.position);
+    }
+  };
+
   // Center and normalize model in scene
   const fitModelToView = (model: THREE.Object3D) => {
     const box = new THREE.Box3().setFromObject(model);
@@ -251,10 +268,13 @@ export function ModelViewer3D({
     const center = box.getCenter(new THREE.Vector3());
 
     const maxDim = Math.max(size.x, size.y, size.z);
+    setRealSize(maxDim > 0 ? size.clone() : null);
     if (maxDim > 0 && cameraRef.current && controlsRef.current) {
       const scale = 2.0 / maxDim;
       model.scale.setScalar(scale);
       model.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+      fitRef.current = { scale, position: model.position.clone() };
+      if (overlayRef.current) placeOverlay(overlayRef.current);
       centerYRef.current = size.y * scale * 0.5;
 
       // Adjust camera distance
@@ -276,6 +296,9 @@ export function ModelViewer3D({
       disposeObject(currentModelRef.current);
       currentModelRef.current = null;
     }
+    fitRef.current = null;
+    setRealSize(null);
+    if (overlayRef.current) overlayRef.current.visible = false;
 
     setLoadError(null);
     requestRender();
@@ -317,8 +340,47 @@ export function ModelViewer3D({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelData]);
+
+  // Draw the overlay (collision hulls) as a wireframe in the model's space
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    let cancelled = false;
+    if (overlayRef.current) {
+      scene.remove(overlayRef.current);
+      disposeObject(overlayRef.current);
+      overlayRef.current = null;
+      requestRender();
+    }
+    if (overlayData && overlayData.byteLength > 0) {
+      new GLTFLoader().parse(overlayData, '', (gltf) => {
+        if (cancelled) {
+          disposeObject(gltf.scene);
+          return;
+        }
+        const overlay = new THREE.Group();
+        gltf.scene.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          if (Array.isArray(mesh.material)) mesh.material.forEach(disposeMaterial);
+          else mesh.material?.dispose();
+          mesh.material = new THREE.MeshBasicMaterial({
+            color: 0x4fd1a5, wireframe: true, transparent: true, opacity: 0.8, depthTest: false,
+          });
+          mesh.renderOrder = 1;
+        });
+        overlay.add(gltf.scene);
+        placeOverlay(overlay);
+        scene.add(overlay);
+        overlayRef.current = overlay;
+        requestRender();
+      }, (err) => console.error('Collision overlay failed to load:', err));
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [overlayData]);
 
   const hasModel = Boolean(modelData && modelData.byteLength > 0);
 
@@ -356,6 +418,14 @@ export function ModelViewer3D({
           <span>{stats.triangles.toLocaleString()} tris</span>
           <span className="text-stone">·</span>
           <span>{stats.vertices.toLocaleString()} verts</span>
+          {realSize && (
+            <>
+              <span className="text-stone">·</span>
+              <span title="Width × depth × height in meters">
+                {realSize.x.toFixed(2)} × {realSize.z.toFixed(2)} × {realSize.y.toFixed(2)} m
+              </span>
+            </>
+          )}
         </div>
       </div>
 

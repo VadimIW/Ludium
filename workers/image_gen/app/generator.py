@@ -99,10 +99,19 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available inside the image worker container")
 
+        clay_anchor = params.get("white_clay_anchor")
+        if clay_anchor is not None:
+            # The 4B editor peaks around 9 GiB at 768px. Other processes may share this card.
+            free, total = torch.cuda.mem_get_info()
+            budget = min(9600 * 1024**2, free - 1024**3)
+            if budget <= 0:
+                raise RuntimeError("Insufficient free GPU memory for the white-clay reference")
+            torch.cuda.set_per_process_memory_fraction(budget / total)
         progress(0.02, "loading_model")
         source_image = params.get("source_image")
         guides = params.get("camera_guides")
         texture_view = params.get("texture_view")
+        texture_guidance = params.get("texture_guidance")
         views = params.get("views", CANONICAL_VIEWS)
         if source_image is not None and config.CRM_ENABLED:
             crm_import_started = time.perf_counter()
@@ -138,6 +147,26 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
             )
             if texture_view is not None else None
         )
+        texture_layout = None
+        texture_reference = texture_inputs[2] if texture_inputs is not None else None
+        if texture_reference is not None and texture_view.get("mesh_camera"):
+            from .texture_views import material_reference
+            texture_reference = material_reference(
+                texture_reference, texture_view["mesh_camera"], texture_view.get("reference_camera")
+            )
+            if texture_view.get("material_hint"):
+                from PIL import Image
+                # The first conditioning image remains the neutral mesh camera. This optional
+                # second image describes colours measured on reviewed neighbouring surfaces.
+                with Image.open(BytesIO(texture_view["material_hint"])) as hint:
+                    texture_reference = hint.convert("RGB")
+        if texture_guidance is not None:
+            from PIL import Image
+
+            with Image.open(BytesIO(texture_guidance["layout_png"])) as decoded:
+                texture_layout = decoded.convert("RGB").copy()
+            with Image.open(BytesIO(texture_guidance["reference_png"])) as decoded:
+                texture_reference = decoded.copy()
         embeddings, negative = None, None
         staged_cuda = config.FLUX2_KLEIN_ENABLED and config.FLUX_RUNTIME == "staged_cuda"
         if config.FLUX2_KLEIN_ENABLED:
@@ -155,6 +184,7 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
                     request_started,
                     report_timing,
                     text_pipeline_type=Flux2KleinPipeline if texture_view is not None else None,
+                    cache_fixed_prompt=clay_anchor is not None,
                 )
             elif config.FLUX_RUNTIME == "offload":
                 weights_load_started = time.perf_counter()
@@ -177,6 +207,10 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
             if not staged_cuda:
                 pipe.enable_model_cpu_offload()
             conditioning = {"image": flux_view_anchor(source_image)} if source_image is not None else {}
+            if clay_anchor is not None:
+                from PIL import Image
+                with Image.open(BytesIO(clay_anchor)) as decoded:
+                    conditioning = {"image": decoded.convert("RGB")}
         else:
             pipe.to("cuda")
             conditioning = {"negative_prompt": params["negative_prompt"] or None}
@@ -185,6 +219,8 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
         # Decoding a 1024px latent is the VRAM peak; tiling keeps it well below the UNet's
         if hasattr(pipe, "enable_vae_tiling"):
             pipe.enable_vae_tiling()
+        elif clay_anchor is not None and hasattr(pipe.vae, "enable_tiling"):
+            pipe.vae.enable_tiling()
         report_timing("device_setup", device_setup_started)
 
         count = len(output_paths)
@@ -220,11 +256,13 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
                         prompt_inputs=prompt_inputs,
                         image=texture_inputs[0],
                         mask_image=texture_inputs[1],
-                        image_reference=texture_inputs[2],
+                        image_reference=texture_reference,
                         generator=generator,
                         num_inference_steps=steps,
                         guidance_scale=params["guidance_scale"],
                         callback_on_step_end=on_step_end,
+                        layout=texture_layout,
+                        raw_style=texture_view.get("raw_style", False),
                     )
                 else:
                     image = pipe(
@@ -243,8 +281,26 @@ def _isolated_generate_worker(model_dir: str, params: Dict, output_paths: List[s
 
             output_started = time.perf_counter()
             if guide is not None and texture_inputs is None:
-                image = finish_guided_view(guide, image)
-            image.save(path, format="PNG")
+                if params.get("polar_material_guides") and views[index] in ("top", "bottom"):
+                    from .material_guidance import combine_detail
+
+                    base_color = guide_conditioning(guide)
+                    image = Image.composite(combine_detail(image, base_color), base_color, guide.getchannel("A"))
+                else:
+                    image = finish_guided_view(guide, image)
+            if texture_view and texture_view.get("raw_style"):
+                from PIL.PngImagePlugin import PngInfo
+                metadata = PngInfo()
+                metadata.add_itxt("ludium.mesh_paint", json.dumps({
+                    "preset_revision": "mesh-base-color-v1", "camera": texture_view.get("mesh_camera"),
+                    "seed": params["seeds"][index], "steps": steps, "guidance_scale": params["guidance_scale"],
+                    "strength": 1.0, "effective_prompt": prompt,
+                    "material_reference": "approved_view" if texture_view.get("reference_camera") else
+                        "surface_neighbours" if texture_view.get("material_hint") else "concept",
+                }))
+                image.save(path, format="PNG", pnginfo=metadata)
+            else:
+                image.save(path, format="PNG")
             if not os.path.isfile(path) or os.path.getsize(path) == 0:
                 raise RuntimeError(f"Image {index + 1} was not written")
             output_seconds += time.perf_counter() - output_started

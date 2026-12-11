@@ -24,6 +24,7 @@ DINO3_SOURCE_REVISION = "2d7afabdb47f9219bc0de332edd3e78ed00c79b8"
 CHECKPOINT = "shape_transformers_512/model.safetensors"
 COARSE_MESH_MODE = "coarse_mesh"
 IMAGE_TO_3D_MODE = "image_to_3d"
+MULTIVIEW_TO_3D_MODE = "multiview_to_3d"
 
 # Keep only the file identities verified by this API process.
 _verified_files: dict[Path, tuple[str, tuple[int, int, int, int, int]]] = {}
@@ -154,6 +155,7 @@ SNAPSHOTS = (
 # VecShape consumes the coarse mesh checkpoints and DINOv2. A full generation
 # additionally refines that mesh with Direct3D-V3 and its DINOv3 encoder.
 STAGE_CHECKPOINT_FOLDERS = {
+    MULTIVIEW_TO_3D_MODE: frozenset(("direct3d-512", "dinov3")),
     COARSE_MESH_MODE: frozenset(("vecshape", "dinov2")),
     IMAGE_TO_3D_MODE: frozenset(("vecshape", "dinov2", "direct3d-512", "dinov3")),
 }

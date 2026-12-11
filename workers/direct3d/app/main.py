@@ -1,5 +1,7 @@
-"""Ludium's single-image geometry worker HTTP API."""
+"""Ludium's single- and multiview geometry worker HTTP API."""
 
+import hashlib
+import base64
 import io
 import logging
 import os
@@ -7,6 +9,7 @@ from pathlib import Path
 import secrets
 from threading import Lock, Semaphore
 import time
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
@@ -16,15 +19,17 @@ from pydantic import BaseModel, Field
 
 from .checkpoints import (
     COARSE_MESH_MODE, DIRECT3D, DIRECT3D_REVISION, DINO2, DINO2_REVISION, DINO3, DINO3_REVISION,
-    IMAGE_TO_3D_MODE, STAGE_CHECKPOINT_FOLDERS, VEC_SHAPE, VEC_SHAPE_REVISION, ensure_checkpoints,
-    model_ready,
+    IMAGE_TO_3D_MODE, MULTIVIEW_TO_3D_MODE, STAGE_CHECKPOINT_FOLDERS, VEC_SHAPE,
+    VEC_SHAPE_REVISION, ensure_checkpoints, model_ready,
 )
 from .generation import Cancelled, Supervisor, gpu_status
+from .paint_sessions import router as paint_router
 
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 app = FastAPI(title="Ludium Geometry Worker")
+app.include_router(paint_router)
 runner = Supervisor()
 slot = Semaphore(1)
 guide_slot = Semaphore(1)
@@ -33,6 +38,9 @@ TIMEOUT = int(os.environ.get("GENERATION_TIMEOUT_SECS", "1200"))
 TARGET_FACES = int(os.environ.get("DIRECT3D_TARGET_FACES", "100000"))
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_GUIDE_MESH_BYTES = 32 * 1024 * 1024
+MULTIVIEW_VIEWS = ("front", "back", "left", "right", "top", "bottom")
+MULTIVIEW_MIN_SIZE = 64
+MULTIVIEW_MAX_SIZE = 1536
 ACTIVE = ("queued", "downloading_model", "running")
 
 
@@ -66,7 +74,10 @@ def status(mode: str = IMAGE_TO_3D_MODE):
         active_jobs = sum(job.status in ACTIVE for job in jobs.values())
     return {**health(), "status": "running", "model_name": DIRECT3D, "model_revision": DIRECT3D_REVISION,
             "model_downloaded": model_ready(mode), "active_jobs": active_jobs,
-            "coarse_model": VEC_SHAPE, "resolution": 512}
+            "coarse_model": VEC_SHAPE, "resolution": 512,
+            "supports_multiview_geometry": True, "supports_object_view_projection": True,
+            "surface_reference_modes": ["rgb", "flux_white_clay"],
+            "multiview_refinement_modes": ["front", "six", "concept_and_six"]}
 
 
 @app.post("/model/load")
@@ -104,7 +115,7 @@ def unload_models():
     return {"status": "ok", "model_loaded": False}
 
 
-def _run(job: Job, image: Image.Image, request_started: int):
+def _run(job: Job, image: Image.Image | dict[str, Image.Image], request_started: int):
     with slot:
         temporary = OUTPUT_DIR / f"{job.job_id}.partial.glb"
         final = OUTPUT_DIR / f"{job.job_id}.glb"
@@ -145,6 +156,8 @@ def _run(job: Job, image: Image.Image, request_started: int):
             checkpoint_started = time.perf_counter_ns()
             try:
                 mode = job.generation_parameters.get("mode", IMAGE_TO_3D_MODE)
+                if job.generation_parameters.get("refinement") == "concept_and_six":
+                    mode = IMAGE_TO_3D_MODE  # Also require the VecShape and DINOv2 checkpoints.
                 ensure_checkpoints(mode, on_timing=checkpoint_timing)
             finally:
                 runner.record_timing("checkpoint_prepare", time.perf_counter_ns() - checkpoint_started)
@@ -157,9 +170,19 @@ def _run(job: Job, image: Image.Image, request_started: int):
             count = runner.run(job.job_id, image, temporary, job.seed, settings, TIMEOUT,
                                cancelled, progress, on_timing=timing)
             copy_timings()
+            geometry_metadata = {}
+            metadata_snapshot = getattr(runner, "geometry_metadata", None)
+            if (job.generation_parameters.get("mode") == MULTIVIEW_TO_3D_MODE
+                    or job.generation_parameters.get("surface_reference") == "flux_white_clay") and callable(metadata_snapshot):
+                try:
+                    geometry_metadata = metadata_snapshot() or {}
+                except Exception:
+                    log.exception("Could not capture geometry metadata for %s", job.job_id)
             with jobs_lock:
                 if job.status != "cancelled":
                     temporary.replace(final)
+                    if geometry_metadata:
+                        job.generation_parameters.update(geometry_metadata)
                     job.generation_parameters["triangles"] = count
                     job.result_url = f"/jobs/{job.job_id}/result"
                     job.progress = 1
@@ -193,16 +216,61 @@ def _read_image(data: bytes) -> Image.Image:
         raise HTTPException(400, "Invalid reference image") from exc
 
 
+def _read_multiview_image(data: bytes, view: str) -> Image.Image:
+    if not 1 <= len(data) <= MAX_IMAGE_BYTES:
+        raise HTTPException(413, f"The {view} reference must be between 1 byte and 20 MiB")
+    try:
+        with Image.open(io.BytesIO(data)) as decoded:
+            if decoded.format not in ("PNG", "JPEG"):
+                raise HTTPException(415, f"The {view} reference must be PNG or JPEG")
+            if max(decoded.size) > MULTIVIEW_MAX_SIZE:
+                raise HTTPException(422, f"The {view} reference must not exceed 1536 pixels per side")
+            oriented = ImageOps.exif_transpose(decoded)
+            width, height = oriented.size
+            if width != height or not MULTIVIEW_MIN_SIZE <= width <= MULTIVIEW_MAX_SIZE:
+                raise HTTPException(
+                    422,
+                    f"The {view} reference must be square and between 64 and 1536 pixels per side",
+                )
+            has_alpha = "A" in oriented.getbands() or "transparency" in oriented.info
+            return oriented.convert("RGBA" if has_alpha else "RGB")
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+        raise HTTPException(400, f"Invalid {view} reference image") from exc
+
+
+async def _read_clay(upload: UploadFile | None, mode: str):
+    if upload is None:
+        if mode == "flux_white_clay":
+            raise HTTPException(422, "White-clay refinement requires a clay_image")
+        return None, {}
+    try:
+        if mode != "flux_white_clay":
+            raise HTTPException(422, "clay_image requires flux_white_clay refinement")
+        data = await upload.read(MAX_IMAGE_BYTES + 1)
+        clay = _read_multiview_image(data, "white clay")
+        return clay, {"clay_image_sha256": hashlib.sha256(data).hexdigest()}
+    finally:
+        await upload.close()
+
+
 @app.post("/generate/image-to-3d", response_model=Job)
 async def generate(background: BackgroundTasks, image: UploadFile = File(...),
                    seed: int | None = Form(None, ge=0, le=2**32 - 1), output_format: str = Form("glb"),
                    num_steps: int = Form(15, ge=1, le=50), guidance_scale: float = Form(4.0, ge=0, le=20),
-                   coarse_only: bool = Form(False)):
+                   coarse_only: bool = Form(False), surface_reference: Literal["rgb", "flux_white_clay"] = Form("rgb"),
+                   clay_image: UploadFile | None = File(None)):
     request_started = time.perf_counter_ns()
     if output_format.lower() != "glb":
         raise HTTPException(400, "The geometry worker exports GLB")
     image_started = time.perf_counter_ns()
-    source = _read_image(await image.read(MAX_IMAGE_BYTES + 1))
+    try:
+        raw = await image.read(MAX_IMAGE_BYTES + 1)
+        source = _read_image(raw)
+        clay, clay_metadata = await _read_clay(clay_image, surface_reference)
+        if coarse_only and clay is not None:
+            raise HTTPException(422, "White clay requires Direct3D-V3 refinement")
+    finally:
+        await image.close()
     request_image_ms = max(0, (time.perf_counter_ns() - image_started) // 1_000_000)
 
     parameters = {
@@ -214,7 +282,9 @@ async def generate(background: BackgroundTasks, image: UploadFile = File(...),
     }
     if not coarse_only:
         parameters.update(image_encoder=DINO3, image_encoder_revision=DINO3_REVISION,
-                          resolution=512, num_steps=num_steps, guidance_scale=guidance_scale, max_tokens=75000)
+                          resolution=512, num_steps=num_steps, guidance_scale=guidance_scale, max_tokens=75000,
+                          surface_reference=surface_reference, source_sha256=hashlib.sha256(raw).hexdigest(),
+                          **clay_metadata)
     job = Job(job_id=str(uuid4()), seed=seed if seed is not None else secrets.randbits(32),
               model_name=VEC_SHAPE if coarse_only else DIRECT3D,
               model_revision=VEC_SHAPE_REVISION if coarse_only else DIRECT3D_REVISION,
@@ -222,8 +292,166 @@ async def generate(background: BackgroundTasks, image: UploadFile = File(...),
               timings_ms={"request_image": request_image_ms})
     with jobs_lock:
         jobs[job.job_id] = job
-    background.add_task(_run, job, source, request_started)
+    background.add_task(_run, job, {"source": source, "clay": clay} if clay is not None else source, request_started)
     return job
+
+
+@app.post("/generate/multiview-to-3d", response_model=Job)
+async def generate_multiview(
+    background: BackgroundTasks,
+    front: UploadFile = File(...),
+    back: UploadFile = File(...),
+    left: UploadFile = File(...),
+    right: UploadFile = File(...),
+    top: UploadFile = File(...),
+    bottom: UploadFile = File(...),
+    seed: int | None = Form(None, ge=0, le=2**32 - 1),
+    num_steps: int = Form(15, ge=1, le=50),
+    guidance_scale: float = Form(4.0, ge=0, le=20),
+    refinement: Literal["front", "six", "concept_and_six"] = Form("front"),
+    concept: UploadFile | None = File(None),
+    surface_reference: Literal["rgb", "flux_white_clay"] = Form("rgb"),
+    clay_image: UploadFile | None = File(None),
+):
+    request_started = time.perf_counter_ns()
+    uploads = {
+        "front": front,
+        "back": back,
+        "left": left,
+        "right": right,
+        "top": top,
+        "bottom": bottom,
+    }
+    images: dict[str, Image.Image] = {}
+    reference_sha256: dict[str, str] = {}
+    view_size: tuple[int, int] | None = None
+    concept_sha256 = None
+    try:
+        clay, clay_metadata = await _read_clay(clay_image, surface_reference)
+        if (concept is not None) != (refinement == "concept_and_six"):
+            raise HTTPException(422, "Send a separate concept only with refinement=concept_and_six")
+        for view in MULTIVIEW_VIEWS:
+            source_bytes = await uploads[view].read(MAX_IMAGE_BYTES + 1)
+            image = _read_multiview_image(source_bytes, view)
+            if view_size is None:
+                view_size = image.size
+            elif image.size != view_size:
+                raise HTTPException(422, "All six references must have the same square dimensions")
+            images[view] = image
+            reference_sha256[view] = hashlib.sha256(source_bytes).hexdigest()
+        if concept is not None:
+            data = await concept.read(MAX_IMAGE_BYTES + 1)
+            images["concept"] = _read_image(data)
+            concept_sha256 = hashlib.sha256(data).hexdigest()
+        if clay is not None:
+            images["clay"] = clay
+    finally:
+        for upload in uploads.values():
+            await upload.close()
+        if concept is not None:
+            await concept.close()
+    request_image_ms = max(0, (time.perf_counter_ns() - request_started) // 1_000_000)
+
+    parameters = {
+        "mode": MULTIVIEW_TO_3D_MODE,
+        "coarse_model": "six_view_visual_hull",
+        "coarse_grid": 128,
+        "reference_views": list(MULTIVIEW_VIEWS),
+        "reference_sha256": reference_sha256,
+        **clay_metadata,
+        "target_faces": TARGET_FACES,
+        "image_encoder": DINO3,
+        "image_encoder_revision": DINO3_REVISION,
+        "resolution": 512,
+        "num_steps": num_steps,
+        "guidance_scale": guidance_scale,
+        "max_tokens": 75000,
+    }
+    if refinement != "front":
+        parameters.update(refinement=refinement, refinement_revision=1,
+                          anchor_share=.65 if concept_sha256 else .25)
+    if clay_metadata:
+        parameters["surface_reference"] = surface_reference
+    if concept_sha256:
+        del parameters["coarse_grid"]
+        parameters.update(concept_sha256=concept_sha256, coarse_model=VEC_SHAPE,
+                          coarse_model_revision=VEC_SHAPE_REVISION, coarse_num_latents=4096,
+                          coarse_num_steps=50, coarse_guidance_scale=5.0,
+                          coarse_encoder=DINO2, coarse_encoder_revision=DINO2_REVISION)
+    job = Job(
+        job_id=str(uuid4()),
+        seed=seed if seed is not None else secrets.randbits(32),
+        model_name=DIRECT3D,
+        model_revision=DIRECT3D_REVISION,
+        generation_parameters=parameters,
+        timings_ms={"request_image": request_image_ms},
+    )
+    with jobs_lock:
+        jobs[job.job_id] = job
+    background.add_task(_run, job, images, request_started)
+    return job
+
+
+@app.post("/render/object-views")
+def project_object_views(concept: UploadFile = File(...), front: UploadFile = File(...),
+                         back: UploadFile = File(...), left: UploadFile = File(...),
+                         right: UploadFile = File(...), top: UploadFile = File(...), bottom: UploadFile = File(...),
+                         source_pose: str = Form("three_quarter"), front_artwork: UploadFile | None = File(None),
+                         structure_kind: str = Form("generic"), include_scene: bool = Form(False),
+                         preserve_legacy_structure: bool = Form(False), automatic_front: bool = Form(False),
+                         recover_openings: bool = Form(False)):
+    from .generation import _foreground
+    from .object_views import object_views
+    from .camera_scene import encode
+
+    with guide_slot:
+        original = concept.file.read(MAX_IMAGE_BYTES + 1)
+        artwork = _read_image(original)
+        artwork.thumbnail((1536,1536), Image.Resampling.LANCZOS)
+        anchor = _read_image(front_artwork.file.read(MAX_IMAGE_BYTES+1)) if front_artwork is not None else None
+        files = dict(zip(MULTIVIEW_VIEWS, (front,back,left,right,top,bottom), strict=True))
+        images = {role:_read_multiview_image(upload.file.read(MAX_IMAGE_BYTES+1),role) for role,upload in files.items()}
+        scene = {} if include_scene else None
+        try:
+            frames, parameters = object_views(images,artwork,_foreground,source_pose=source_pose,
+                                             front_artwork=anchor,structure_kind=structure_kind,
+                                             scene_out=scene,preserve_legacy_structure=preserve_legacy_structure,
+                                             automatic_front=automatic_front, recover_openings=recover_openings)
+        except (ValueError, IndexError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        encoded = {}
+        for role, frame in frames.items():
+            buf = io.BytesIO()
+            frame.save(buf,format="PNG")
+            encoded[role] = base64.b64encode(buf.getvalue()).decode("ascii")
+        parameters["concept_sha256"] = hashlib.sha256(original).hexdigest()
+        result = {"images":encoded,"parameters":parameters}
+        if include_scene:
+            snapshot=encode(scene)
+            parameters["render_scene_sha256"]=hashlib.sha256(snapshot).hexdigest()
+            result["render_scene"]=base64.b64encode(snapshot).decode("ascii")
+        return result
+
+
+@app.post("/render/object-view")
+def replay_object_view(scene: UploadFile = File(...), view: str = Form(...)):
+    from .camera_scene import SCENE_LIMIT, render
+    from zipfile import BadZipFile
+    if view not in MULTIVIEW_VIEWS:
+        raise HTTPException(422, "Unknown object camera")
+    data=scene.file.read(SCENE_LIMIT+1)
+    if not 0<len(data)<=SCENE_LIMIT:
+        raise HTTPException(413,"Invalid camera scene size")
+    with guide_slot:
+        try:
+            frame=render(data,view)
+        except (ValueError, KeyError, IndexError, OSError, BadZipFile) as exc:
+            raise HTTPException(422,str(exc)) from exc
+        out=io.BytesIO()
+        frame.save(out,format="PNG")
+        return Response(out.getvalue(),media_type="image/png",headers={
+            "X-Ludium-View":view, "X-Ludium-Scene-Sha256":hashlib.sha256(data).hexdigest()
+        })
 
 
 @app.post("/render/view-guides")

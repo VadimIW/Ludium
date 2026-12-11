@@ -391,9 +391,11 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_local_worker_does_not_block_the_next_mode() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // Reserve the port without listening. Parallel fake servers cannot reuse it,
+        // and the production probe still observes an actual connection refusal.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = format!("http://{}", socket.local_addr().unwrap());
         let state = AppState::new(Arc::new(SqliteStorage::new(":memory:").await.unwrap()));
         let _lease = state.gpu_scheduler.try_acquire().unwrap().unwrap();
         let owner = RuntimeOwner::Worker { endpoint, worker: WorkerType::ImageGen };

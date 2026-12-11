@@ -13,6 +13,10 @@ import sys
 import os
 import json
 import argparse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mesh_topology import repair_closed_surface
 
 def parse_args():
     argv = sys.argv
@@ -26,6 +30,8 @@ def parse_args():
     parser.add_argument("--output", "-o", required=True, help="Repaired output 3D model path")
     parser.add_argument("--dist", type=float, default=0.0001, help="Merge distance threshold for duplicate vertices")
     parser.add_argument("--keep-pivot", action="store_true", help="Do not move the pivot to the bottom center")
+    parser.add_argument("--closed-surface", action="store_true",
+                        help="Remove verified attached triangles and cap simple planar openings on static solids")
     return parser.parse_args(argv)
 
 def clean_scene():
@@ -121,7 +127,7 @@ def clear_custom_normals(obj):
     return False
 
 
-def repair_mesh(merge_dist=0.0001, normalize_pivot=True):
+def repair_mesh(merge_dist=0.0001, normalize_pivot=True, closed_surface=False):
     """Repairs every mesh in the scene; returns what changed.
 
     1. Applies rotation and scale (transform normalization).
@@ -149,6 +155,9 @@ def repair_mesh(merge_dist=0.0001, normalize_pivot=True):
         "custom_normals_cleared": 0,
         "pivot_offset_removed": 0.0,
         "processed_objects": len(mesh_objects),
+        "extra_faces_removed": 0,
+        "boundary_loops_filled": 0,
+        "topology_edits_rejected": 0,
     }
 
     for obj in mesh_objects:
@@ -193,8 +202,23 @@ def repair_mesh(merge_dist=0.0001, normalize_pivot=True):
         loose = [e for e in bm.edges if not e.link_faces]
         loose_verts = [v for v in bm.verts if not v.link_faces]
         if loose or loose_verts:
-            bmesh.ops.delete(bm, geom=loose + [v for v in loose_verts if v.is_valid], context="VERTS")
+            # Deleting wire edges in VERTS context can take attached surface vertices with them.
+            if loose:
+                bmesh.ops.delete(bm, geom=loose, context="EDGES")
+            isolated = [v for v in loose_verts if v.is_valid and not v.link_edges]
+            if isolated:
+                bmesh.ops.delete(bm, geom=isolated, context="VERTS")
             summary["loose_removed"] += len(loose) + len(loose_verts)
+
+        if closed_surface and not mesh.shape_keys and obj.find_armature() is None:
+            candidate, removed, filled, rejected = repair_closed_surface(bm)
+            if candidate is not bm:
+                bm.free()
+                bm = candidate
+                face_origin = bm.faces.layers.int["ludium_original_face"]
+            summary["extra_faces_removed"] += removed
+            summary["boundary_loops_filled"] += filled
+            summary["topology_edits_rejected"] += rejected
 
         # 3. Consistent, outward winding (only where "outward" is defined: closed meshes)
         if bm.faces and all(len(e.link_faces) == 2 for e in bm.edges):
@@ -281,7 +305,7 @@ def main():
     try:
         clean_scene()
         load_model(input_file)
-        summary = repair_mesh(args.dist, normalize_pivot=not args.keep_pivot)
+        summary = repair_mesh(args.dist, normalize_pivot=not args.keep_pivot, closed_surface=args.closed_surface)
         export_model(output_file)
         report = {
             "success": True,

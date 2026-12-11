@@ -263,9 +263,41 @@ export interface ExportAssetResult {
   metadata_created: string[];
   exported_lods?: { level: number; ratio: number; face_count: number; vertex_count: number; file: string }[];
   exported_textures?: string[];
+  /** Collision hulls exported with the model */
+  collision?: ExportedCollision | null;
 }
 
+export type CollisionMethod = 'decomposed' | 'convex' | 'box';
+
+/** Convex collision hulls stored for one asset version */
+export interface CollisionInfo {
+  asset_id: string;
+  version_id: string;
+  version_number: number;
+  file_path: string;
+  /** Method used; a flat or nearly convex model can fall back to a box or one hull */
+  method: CollisionMethod;
+  requested_method: CollisionMethod;
+  hulls: number;
+  hull_vertices: number[];
+  created_at: string;
+  details: Record<string, unknown>;
+}
+
+export interface ExportedCollision {
+  hulls: number;
+  method: CollisionMethod;
+  /** File holding the hulls next to the render mesh (Unreal, Godot) */
+  embedded_in?: string;
+  /** Separate collision file (Unity, Custom, OBJ) */
+  file?: string;
+  naming: string;
+}
+
+export type ScaleAxis = 'height' | 'width' | 'depth';
+
 export type MeshOptimization =
+  | { operation: 'scale_to_spec'; axis?: ScaleAxis }
   | { operation: 'retopology'; target_triangles?: number }
   | { operation: 'bake'; source_version_id?: string; resolution?: number }
   | { operation: 'resize_textures'; max_size?: number }
@@ -504,6 +536,45 @@ export interface AiMemoryUsage {
   output_reserve: number;
 }
 
+export type PaintRole = "front" | "right" | "back" | "left" | "top" | "bottom";
+export type PaintAction = "prepare" | "latest" | "get" | "style" | "accept" | "exclude" | "preview" | "publish" | "cancel";
+export interface PaintCommand {
+  action: PaintAction;
+  asset_id: string;
+  version_id: string;
+  session_id?: string;
+  view?: PaintRole;
+  prompt?: string;
+  seed?: number;
+  atlas_size?: number;
+  frame_sha256?: string;
+  preview_sha256?: string;
+}
+export interface PaintView {
+  id: PaintRole;
+  style_status: "unpainted" | "painting" | "candidate" | "accepted" | "rejected" | "excluded";
+  styled?: string | null;
+  styled_sha256?: string;
+  reason?: string | null;
+  seed?: number;
+  attempts: { id: string; seed: number; status: string; review?: string }[];
+}
+export interface PaintDraft {
+  id: string;
+  asset_id: string;
+  mesh_version_id: string;
+  status: "review" | "preview" | "publishing" | "published" | "cancelled";
+  prompt: string;
+  views: PaintView[];
+  report: null | {
+    projected_fraction: number;
+    conflict_fraction: number;
+    filled_texels: number;
+    occupied_texels: number;
+    view_contributions: Record<PaintRole, number>;
+    textured_glb_sha256: string;
+  };
+}
 export const isTauri = (): boolean => {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 };
@@ -578,7 +649,9 @@ function getStored<T>(key: string, defaultVal: T): T {
 function setStored<T>(key: string, val: T): void {
   try {
     localStorage.setItem(key, JSON.stringify(val));
-  } catch {}
+  } catch (error) {
+    console.warn("Could not save browser preview data", key, error);
+  }
 }
 
 const DEFAULT_PROJECT_ID = '00000000-0000-0000-0000-000000000001';
@@ -1022,6 +1095,7 @@ export const api = {
       imagesBase64: string[];
       filenames?: string[];
       seed?: number;
+      surfaceReference?: 'rgb' | 'flux_white_clay';
     }): Promise<Job> => {
       return callIpc<Job>('generate_asset', params, () => {
         const assets = getStored<Asset[]>(STORAGE_KEYS.ASSETS, INITIAL_ASSETS);
@@ -1130,8 +1204,11 @@ export const api = {
       });
     },
 
-    generateViews: (assetId: string, referenceId: string): Promise<Job> =>
-      callIpc<Job>('generate_reference_views', { assetId, referenceId }),
+    generateViews: (assetId: string, referenceId: string, source: "object" | "guided" | "predicted" | "flux" = "object", frontLandmark?: string, sourcePose?: string): Promise<Job> =>
+      callIpc<Job>('generate_reference_views', { assetId, referenceId, source, frontLandmark, sourcePose }),
+
+    prepareFront: (assetId: string, referenceId: string, frontLandmark: string): Promise<Job> =>
+      callIpc<Job>('prepare_front_reference', { assetId, referenceId, frontLandmark }),
 
     regenerateView: (assetId: string, referenceId: string): Promise<Job> =>
       callIpc<Job>('regenerate_reference_view', { assetId, referenceId }),
@@ -1284,8 +1361,26 @@ export const api = {
   },
 
   doctor: {
+    paint: (request: PaintCommand) => callIpc<PaintDraft | null>("mesh_paint", { request }),
+    paintArtifact: async (draft: Pick<PaintDraft, 'id' | 'asset_id' | 'mesh_version_id'>, kind: string, view?: PaintRole) => {
+      const bytes = await callIpc<ArrayBuffer | number[]>("mesh_paint_artifact", {
+        assetId: draft.asset_id, versionId: draft.mesh_version_id, sessionId: draft.id, kind, view,
+      });
+      return Array.isArray(bytes) ? Uint8Array.from(bytes).buffer : bytes;
+    },
     optimizeMesh: (assetId: string, operation: MeshOptimization): Promise<MeshOptimizationResult> =>
       callIpc<MeshOptimizationResult>('optimize_mesh', { assetId, operation }),
+
+    /** Builds convex collision hulls for the current version (Blender) */
+    generateCollision: (assetId: string, method?: CollisionMethod, maxHulls?: number): Promise<CollisionInfo> =>
+      callIpc<CollisionInfo>('generate_collision', { assetId, method, maxHulls }),
+
+    /** Stored collision of the current version (or versionId); null when there is none */
+    getCollision: (assetId: string, versionId?: string): Promise<CollisionInfo | null> =>
+      callIpc<CollisionInfo | null>('get_collision', { assetId, versionId }, () => null),
+
+    deleteCollision: (assetId: string, versionId?: string): Promise<boolean> =>
+      callIpc<boolean>('delete_collision', { assetId, versionId }),
 
     /** Stored report of the asset's current version (null if never inspected) */
     getLatestReport: async (assetId: string): Promise<AssetHealthReport | null> => {

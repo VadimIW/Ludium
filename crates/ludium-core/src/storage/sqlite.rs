@@ -702,6 +702,43 @@ fn parse_asset(row: &sqlx::sqlite::SqliteRow) -> Result<Asset> {
 
 #[async_trait]
 impl JobRepository for SqliteStorage {
+    async fn reserve_geometry(&self, job: &Job) -> Result<bool> {
+        let asset_id = job.asset_id.ok_or_else(|| LudiumError::InvalidState("Geometry needs an asset".into()))?;
+        let result = sqlx::query(
+            "INSERT INTO jobs (id, project_id, asset_id, job_type, status, progress, created_at, heartbeat_at)
+             SELECT ?, ?, ?, 'Generate3D', 'Queued', 0, ?, ? WHERE NOT EXISTS (
+               SELECT 1 FROM jobs WHERE asset_id = ? AND job_type = 'Generate3D'
+               AND status NOT IN ('Ready', 'Failed', 'Cancelled')
+             )"
+        ).bind(job.id.to_string()).bind(job.project_id.to_string()).bind(asset_id.to_string())
+            .bind(job.created_at).bind(job.heartbeat_at).bind(asset_id.to_string()).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn finish_geometry(&self, job_id: Uuid, status: JobStatus, error: Option<&str>, previous: AssetStatus) -> Result<JobStatus> {
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now();
+        let id = job_id.to_string();
+        sqlx::query(
+            "UPDATE jobs SET status = ?, error = ?, completed_at = ?, heartbeat_at = ?,
+             progress = CASE WHEN ? = 'Ready' THEN 1 ELSE progress END
+             WHERE id = ? AND job_type = 'Generate3D' AND status NOT IN ('Ready','Failed','Cancelled')"
+        ).bind(status.to_string()).bind(error).bind(now).bind(now).bind(status.to_string()).bind(&id)
+            .execute(&mut *tx).await?;
+        let row = sqlx::query("SELECT * FROM jobs WHERE id = ? AND job_type = 'Generate3D'")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        let final_job = parse_job(&row)?;
+        let target = if final_job.status == JobStatus::Ready { AssetStatus::Review } else { previous };
+        sqlx::query(
+            "UPDATE assets SET status = ?, updated_at = ? WHERE id = ? AND status = 'Generating'
+             AND NOT EXISTS (SELECT 1 FROM jobs WHERE asset_id = assets.id AND job_type = 'Generate3D'
+               AND id != ? AND status NOT IN ('Ready','Failed','Cancelled'))"
+        ).bind(target.to_string()).bind(now).bind(final_job.asset_id.map(|uuid| uuid.to_string()))
+            .bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(final_job.status)
+    }
+
     async fn get(&self, id: Uuid) -> Result<Option<Job>> {
         let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
             .bind(id.to_string())
@@ -1723,6 +1760,59 @@ fn validate_reference_set(
     Ok(())
 }
 
+const VIEW_ANCHOR_PROMPT_PREFIX: &str = "Six views conditioned on reference ";
+const PREPARED_FRONT_PROMPT_PREFIX: &str = "Prepared orthographic front anchor from concept reference ";
+
+fn reference_prompt_uuid(prompt: &str, prefix: &str) -> Option<Uuid> {
+    let first_line = prompt.lines().next()?;
+    Uuid::parse_str(first_line.strip_prefix(prefix)?).ok()
+}
+
+fn reference_set_source_concept_id(
+    references: &[AssetReference],
+    set_views: &[AssetReference],
+    asset_id: Uuid,
+    project_id: Uuid,
+) -> Option<Uuid> {
+    let front = set_views
+        .iter()
+        .find(|reference| reference.view == Some(ReferenceView::Front))?;
+    if front.job_id.is_none() {
+        return None;
+    }
+    let anchor_id = reference_prompt_uuid(&front.prompt, VIEW_ANCHOR_PROMPT_PREFIX)?;
+    let anchor = references.iter().find(|reference| reference.id == anchor_id)?;
+    if anchor.asset_id != asset_id
+        || anchor.project_id != project_id
+        || anchor.status == ReferenceStatus::Rejected
+        || anchor.view.is_some()
+    {
+        return None;
+    }
+
+    // Older CRM view sets name a prepared frontal image in their first prompt. Follow
+    // its provenance one level back to the original concept rather than approving the
+    // technical anchor as a second concept.
+    let source_id = match anchor.prompt.lines().next() {
+        Some(first_line) if first_line.starts_with(PREPARED_FRONT_PROMPT_PREFIX) => {
+            Uuid::parse_str(first_line.strip_prefix(PREPARED_FRONT_PROMPT_PREFIX)?).ok()?
+        }
+        _ => anchor.id,
+    };
+    let source = references.iter().find(|reference| reference.id == source_id)?;
+    if source.asset_id != asset_id
+        || source.project_id != project_id
+        || source.status == ReferenceStatus::Rejected
+        || source.view.is_some()
+        || source.prompt.lines().next().is_some_and(|line| {
+            line.starts_with(PREPARED_FRONT_PROMPT_PREFIX)
+        })
+    {
+        return None;
+    }
+    Some(source.id)
+}
+
 fn order_reference_views(references: &mut [AssetReference]) {
     references.sort_by_key(|reference| {
         reference
@@ -1880,34 +1970,60 @@ impl ReferenceRepository for SqliteStorage {
 
         // Validate the entire incoming set before changing any existing approval.
         validate_reference_set(&references, asset_id, job_id, true)?;
-        let ids = references
-            .iter()
-            .map(|reference| reference.id.to_string())
-            .collect::<Vec<_>>();
-        sqlx::query(
-            "UPDATE asset_references
-             SET status = ?
-             WHERE asset_id = ? AND status = ? AND id NOT IN (?, ?, ?, ?, ?, ?)",
+        let project_id = references[0].project_id;
+        let all_rows = sqlx::query(
+            "SELECT * FROM asset_references WHERE asset_id = ? ORDER BY created_at ASC, rowid ASC",
         )
-        .bind(ReferenceStatus::Candidate.to_string())
         .bind(asset_id.to_string())
-        .bind(ReferenceStatus::Approved.to_string())
-        .bind(&ids[0])
-        .bind(&ids[1])
-        .bind(&ids[2])
-        .bind(&ids[3])
-        .bind(&ids[4])
-        .bind(&ids[5])
-        .execute(&mut *transaction)
+        .fetch_all(&mut *transaction)
         .await
         .map_err(|error| LudiumError::Database(error.to_string()))?;
-        sqlx::query("UPDATE asset_references SET status = ? WHERE asset_id = ? AND job_id = ?")
-            .bind(ReferenceStatus::Approved.to_string())
-            .bind(asset_id.to_string())
-            .bind(job_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| LudiumError::Database(error.to_string()))?;
+        let all_references = all_rows
+            .iter()
+            .map(parse_reference)
+            .collect::<Result<Vec<_>>>()?;
+        let source_concept_id = reference_set_source_concept_id(
+            &all_references,
+            &references,
+            asset_id,
+            project_id,
+        );
+        let set_ids = references
+            .iter()
+            .map(|reference| reference.id)
+            .collect::<HashSet<_>>();
+
+        for reference in &all_references {
+            let next_status = if set_ids.contains(&reference.id) {
+                ReferenceStatus::Approved
+            } else if source_concept_id == Some(reference.id) {
+                ReferenceStatus::Approved
+            } else if reference.status != ReferenceStatus::Approved
+                || reference.source == ReferenceSource::Uploaded
+            {
+                reference.status
+            } else if reference.view.is_some() {
+                // Approving another six-view set switches the active camera set. Keep
+                // existing viewless concepts when the old prompt format has no source id.
+                ReferenceStatus::Candidate
+            } else if let Some(source_id) = source_concept_id {
+                if reference.id == source_id {
+                    ReferenceStatus::Approved
+                } else {
+                    ReferenceStatus::Candidate
+                }
+            } else {
+                reference.status
+            };
+            if next_status != reference.status {
+                sqlx::query("UPDATE asset_references SET status = ? WHERE id = ?")
+                    .bind(next_status.to_string())
+                    .bind(reference.id.to_string())
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| LudiumError::Database(error.to_string()))?;
+            }
+        }
         transaction.commit().await?;
 
         for reference in &mut references {
@@ -1915,6 +2031,80 @@ impl ReferenceRepository for SqliteStorage {
         }
         order_reference_views(&mut references);
         Ok(references)
+    }
+
+    async fn approve_reference(
+        &self,
+        id: Uuid,
+        view_sets_to_clear: &[Uuid],
+    ) -> Result<AssetReference> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query("SELECT * FROM asset_references WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| LudiumError::Database(error.to_string()))?
+            .ok_or_else(|| LudiumError::NotFound(format!("Reference image {id} not found")))?;
+        let mut selected = parse_reference(&row)?;
+        if selected.view.is_some()
+            || selected.prompt.lines().next().is_some_and(|line| {
+                line.starts_with(PREPARED_FRONT_PROMPT_PREFIX)
+            })
+        {
+            return Err(LudiumError::ValidationError(
+                "A technical front anchor or camera view cannot replace the original concept".into(),
+            ));
+        }
+        if selected.status == ReferenceStatus::Rejected {
+            return Err(LudiumError::ValidationError(
+                "A rejected reference cannot become the selected concept".into(),
+            ));
+        }
+
+        let rows = sqlx::query(
+            "SELECT * FROM asset_references WHERE asset_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(selected.asset_id.to_string())
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| LudiumError::Database(error.to_string()))?;
+        let references = rows
+            .iter()
+            .map(parse_reference)
+            .collect::<Result<Vec<_>>>()?;
+        let view_jobs_to_clear = view_sets_to_clear.iter().copied().collect::<HashSet<_>>();
+
+        for reference in &references {
+            let next_status = if reference.id == selected.id {
+                ReferenceStatus::Approved
+            } else if reference.status != ReferenceStatus::Approved
+                || reference.source == ReferenceSource::Uploaded
+            {
+                // Keep user-uploaded images available together, as before.
+                reference.status
+            } else if reference.view.is_none()
+                || reference
+                    .job_id
+                    .is_some_and(|job_id| view_jobs_to_clear.contains(&job_id))
+            {
+                ReferenceStatus::Candidate
+            } else {
+                // A set linked to this concept, or a legacy set whose source cannot be
+                // determined, is left alone. Only explicit links to another concept clear.
+                reference.status
+            };
+            if next_status != reference.status {
+                sqlx::query("UPDATE asset_references SET status = ? WHERE id = ?")
+                    .bind(next_status.to_string())
+                    .bind(reference.id.to_string())
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| LudiumError::Database(error.to_string()))?;
+            }
+        }
+        transaction.commit().await?;
+        selected.status = ReferenceStatus::Approved;
+        Ok(selected)
     }
 
     async fn delete_reference(&self, id: Uuid) -> Result<()> {
@@ -2811,6 +3001,13 @@ mod tests {
             ReferenceStatus::Approved,
         );
         storage.save_reference(&previously_approved).await.unwrap();
+        let legacy_approved_concept = make_reference(
+            None,
+            None,
+            ReferenceSource::Generated,
+            ReferenceStatus::Approved,
+        );
+        storage.save_reference(&legacy_approved_concept).await.unwrap();
         let approved = storage
             .approve_reference_set(asset.id, set_job)
             .await
@@ -2834,7 +3031,18 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .status,
-            ReferenceStatus::Candidate
+            ReferenceStatus::Approved,
+            "uploaded concept references remain selected together"
+        );
+        assert_eq!(
+            storage
+                .get_reference(legacy_approved_concept.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReferenceStatus::Approved,
+            "an unparseable legacy view prompt preserves the existing concept selection"
         );
 
         let invalid_job = Uuid::new_v4();
@@ -2878,6 +3086,207 @@ mod tests {
                 .filter(|reference| reference.job_id == Some(set_job))
                 .all(|reference| reference.status == ReferenceStatus::Approved)
         );
+    }
+
+    #[tokio::test]
+    async fn test_concept_and_linked_view_set_approval_preserves_source_atomically() {
+        use crate::domain::reference::{
+            AssetReference, ReferenceSource, ReferenceStatus, ReferenceView,
+        };
+        let storage = SqliteStorage::new(":memory:").await.unwrap();
+        let project = storage
+            .create(CreateProjectRequest {
+                name: "Concept-linked view approval".into(),
+                description: String::new(),
+                stage: ProjectStage::Prototype,
+                engine: GameEngine::Godot,
+                project_path: None,
+                assets_path: None,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let asset = Asset {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            name: "Ticket Kiosk".into(),
+            asset_type: AssetType::Building,
+            category: AssetCategory::Buildings,
+            status: AssetStatus::SpecReady,
+            source: AssetSource::AiPlanned,
+            reusable: false,
+            style: String::new(),
+            current_version_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        AssetRepository::save(&storage, &asset).await.unwrap();
+
+        let concept_a = Uuid::new_v4();
+        let concept_b = Uuid::new_v4();
+        let prepared_a = Uuid::new_v4();
+        let make_reference = |id, source, status, view, job_id, prompt: String| AssetReference {
+            id,
+            asset_id: asset.id,
+            project_id: project.id,
+            file_path: format!("refs/{id}.png"),
+            source,
+            status,
+            prompt,
+            negative_prompt: String::new(),
+            seed: Some(5),
+            model: "crm".into(),
+            model_version: "test".into(),
+            job_id,
+            view,
+            created_at: now,
+        };
+        let source_a = make_reference(
+            concept_a,
+            ReferenceSource::Generated,
+            ReferenceStatus::Candidate,
+            None,
+            Some(Uuid::new_v4()),
+            "Kiosk design A".into(),
+        );
+        let source_b = make_reference(
+            concept_b,
+            ReferenceSource::Generated,
+            ReferenceStatus::Approved,
+            None,
+            Some(Uuid::new_v4()),
+            "Kiosk design B".into(),
+        );
+        let technical_anchor = make_reference(
+            prepared_a,
+            ReferenceSource::Generated,
+            ReferenceStatus::Candidate,
+            None,
+            Some(Uuid::new_v4()),
+            format!("Prepared orthographic front anchor from concept reference {concept_a}\nFront landmark: counter"),
+        );
+        storage.save_reference(&source_a).await.unwrap();
+        storage.save_reference(&source_b).await.unwrap();
+        storage.save_reference(&technical_anchor).await.unwrap();
+
+        let set_a_job = Uuid::new_v4();
+        let set_a = ReferenceView::ORDER
+            .into_iter()
+            .map(|view| {
+                make_reference(
+                    Uuid::new_v4(),
+                    ReferenceSource::Generated,
+                    ReferenceStatus::Candidate,
+                    Some(view),
+                    Some(set_a_job),
+                    format!("Six views conditioned on reference {prepared_a}\nCRM body for {view}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        storage.save_reference_set(&set_a).await.unwrap();
+
+        let set_b_job = Uuid::new_v4();
+        let set_b = ReferenceView::ORDER
+            .into_iter()
+            .map(|view| {
+                make_reference(
+                    Uuid::new_v4(),
+                    ReferenceSource::Generated,
+                    ReferenceStatus::Candidate,
+                    Some(view),
+                    Some(set_b_job),
+                    format!("Six views conditioned on reference {concept_b}\nOther CRM body for {view}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        storage.save_reference_set(&set_b).await.unwrap();
+
+        let approved_set_a = storage.approve_reference_set(asset.id, set_a_job).await.unwrap();
+        assert!(approved_set_a.iter().all(|view| view.status == ReferenceStatus::Approved));
+        let bottom_view = set_a
+            .iter()
+            .find(|view| view.view == Some(ReferenceView::Bottom))
+            .unwrap();
+        assert_eq!(
+            storage.get_reference(bottom_view.id).await.unwrap().unwrap().file_path,
+            bottom_view.file_path,
+            "approval changes statuses only and never persists a derived bottom-view path"
+        );
+        assert_eq!(
+            storage.get_reference(concept_a).await.unwrap().unwrap().status,
+            ReferenceStatus::Approved,
+            "a prepared front anchor resolves back to the original concept"
+        );
+        assert_eq!(
+            storage.get_reference(prepared_a).await.unwrap().unwrap().status,
+            ReferenceStatus::Candidate,
+            "the technical anchor is never approved as the selected concept"
+        );
+        assert_eq!(
+            storage.get_reference(concept_b).await.unwrap().unwrap().status,
+            ReferenceStatus::Candidate
+        );
+
+        let same_concept = storage
+            .approve_reference(concept_a, &[])
+            .await
+            .unwrap();
+        assert_eq!(same_concept.status, ReferenceStatus::Approved);
+        assert!(storage
+            .list_references_for_asset(asset.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|reference| reference.job_id == Some(set_a_job))
+            .all(|reference| reference.status == ReferenceStatus::Approved));
+
+        assert!(storage.approve_reference(prepared_a, &[]).await.is_err());
+        assert_eq!(
+            storage.get_reference(concept_a).await.unwrap().unwrap().status,
+            ReferenceStatus::Approved,
+            "attempting to select the technical anchor leaves the original selected"
+        );
+        assert_eq!(
+            storage.get_reference(prepared_a).await.unwrap().unwrap().status,
+            ReferenceStatus::Candidate
+        );
+
+        storage
+            .approve_reference(concept_b, &[set_a_job])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_reference(concept_b).await.unwrap().unwrap().status,
+            ReferenceStatus::Approved
+        );
+        assert_eq!(
+            storage.get_reference(concept_a).await.unwrap().unwrap().status,
+            ReferenceStatus::Candidate
+        );
+        assert!(storage
+            .list_references_for_asset(asset.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|reference| reference.job_id == Some(set_a_job))
+            .all(|reference| reference.status == ReferenceStatus::Candidate),
+            "selecting another design clears the previous concept's view set"
+        );
+
+        let approved_set_b = storage.approve_reference_set(asset.id, set_b_job).await.unwrap();
+        assert!(approved_set_b.iter().all(|view| view.status == ReferenceStatus::Approved));
+        assert_eq!(
+            storage.get_reference(concept_b).await.unwrap().unwrap().status,
+            ReferenceStatus::Approved,
+            "the six-view set keeps its own original concept selected"
+        );
+        assert!(storage
+            .list_references_for_asset(asset.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|reference| reference.job_id == Some(set_a_job))
+            .all(|reference| reference.status == ReferenceStatus::Candidate));
     }
 
     #[tokio::test]

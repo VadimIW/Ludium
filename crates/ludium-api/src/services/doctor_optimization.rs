@@ -4,7 +4,9 @@ use super::{
 };
 use crate::{AppState, services::asset_service};
 use ludium_core::{
-    domain::{asset_version::AssetVersion, health::AssetHealthReport},
+    domain::{
+        asset_spec::DimensionsSpec, asset_version::AssetVersion, health::AssetHealthReport,
+    },
     error::{LudiumError, Result},
     storage::repository::{
         AssetRepository, AssetSpecRepository, AssetVersionRepository, ProvenanceRepository,
@@ -37,6 +39,64 @@ pub enum MeshOptimization {
         resolution: Option<u32>,
         seed: Option<u32>,
     },
+    /// Uniform scale about the pivot so one axis matches the spec's real-world dimensions.
+    ScaleToSpec {
+        axis: Option<ScaleAxis>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleAxis {
+    Height,
+    Width,
+    Depth,
+}
+
+impl ScaleAxis {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Height => "height",
+            Self::Width => "width",
+            Self::Depth => "depth",
+        }
+    }
+}
+
+/// The axis and size in meters a model is scaled to: the requested axis, or the first of
+/// height, width and depth that the spec sets. Height is the most reliable for generated
+/// models because their footprint often includes a base or loose parts.
+pub fn scale_target(dims: Option<&DimensionsSpec>, axis: Option<ScaleAxis>) -> Result<(ScaleAxis, f32)> {
+    let value = |axis: ScaleAxis| {
+        dims.and_then(|d| match axis {
+            ScaleAxis::Height => d.height_m,
+            ScaleAxis::Width => d.width_m,
+            ScaleAxis::Depth => d.depth_m,
+        })
+        .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let (axis, meters) = match axis {
+        Some(axis) => value(axis).map(|v| (axis, v)).ok_or_else(|| {
+            LudiumError::ValidationError(format!(
+                "The asset spec has no {} to scale to. Add it in the spec's real-world dimensions",
+                axis.as_str()
+            ))
+        })?,
+        None => [ScaleAxis::Height, ScaleAxis::Width, ScaleAxis::Depth]
+            .into_iter()
+            .find_map(|axis| value(axis).map(|v| (axis, v)))
+            .ok_or_else(|| {
+                LudiumError::ValidationError(
+                    "Set the real-world height, width or depth in the asset spec before scaling".into(),
+                )
+            })?,
+    };
+    if !(0.001..=10_000.0).contains(&meters) {
+        return Err(LudiumError::ValidationError(
+            "Spec dimensions must be between 0.001 and 10000 meters".into(),
+        ));
+    }
+    Ok((axis, meters))
 }
 
 #[derive(Debug, Serialize)]
@@ -116,7 +176,12 @@ pub async fn optimize_mesh(
     let spec = AssetSpecRepository::get_for_asset(state.storage.as_ref(), asset_id).await?;
 
     let mut paint = None;
+    let mut scale = None;
     let (name, size, bake_source) = match operation {
+        MeshOptimization::ScaleToSpec { axis } => {
+            scale = Some(scale_target(spec.as_ref().and_then(|s| s.dimensions.as_ref()), axis)?);
+            ("scale_to_spec", 0, None)
+        }
         MeshOptimization::TextureWithFlux { prompt, reference_id, resolution, seed } => {
             let size = resolution.unwrap_or(1024);
             if !matches!(size, 512 | 1024) {
@@ -190,9 +255,18 @@ pub async fn optimize_mesh(
         source.path.as_os_str(),
         "--output".as_ref(),
         output.as_os_str(),
-        "--size".as_ref(),
-        size_arg.as_ref(),
     ];
+    let target_arg = scale.map(|(_, meters)| meters.to_string()).unwrap_or_default();
+    if let Some((axis, _)) = scale {
+        args.extend([
+            OsStr::new("--axis"),
+            OsStr::new(axis.as_str()),
+            OsStr::new("--target-m"),
+            OsStr::new(&target_arg),
+        ]);
+    } else {
+        args.extend([OsStr::new("--size"), OsStr::new(&size_arg)]);
+    }
     if let Some(high) = &bake_source {
         args.extend([OsStr::new("--source"), OsStr::new(&high.file_path)]);
     }
@@ -249,4 +323,40 @@ pub async fn optimize_mesh(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    fn dims(height: Option<f32>, width: Option<f32>, depth: Option<f32>) -> DimensionsSpec {
+        DimensionsSpec { height_m: height, width_m: width, depth_m: depth }
+    }
+
+    #[test]
+    fn height_is_preferred_then_width_then_depth() {
+        let all = dims(Some(1.8), Some(0.6), Some(0.4));
+        assert_eq!(scale_target(Some(&all), None).unwrap(), (ScaleAxis::Height, 1.8));
+        assert_eq!(scale_target(Some(&dims(None, Some(0.6), Some(0.4))), None).unwrap(), (ScaleAxis::Width, 0.6));
+        assert_eq!(scale_target(Some(&all), Some(ScaleAxis::Depth)).unwrap(), (ScaleAxis::Depth, 0.4));
+    }
+
+    #[test]
+    fn missing_or_invalid_dimensions_are_rejected() {
+        assert!(scale_target(None, None).is_err());
+        assert!(scale_target(Some(&dims(None, None, None)), None).is_err());
+        assert!(scale_target(Some(&dims(Some(0.0), Some(f32::NAN), None)), None).is_err());
+        assert!(scale_target(Some(&dims(Some(1.0), None, None)), Some(ScaleAxis::Width)).is_err());
+        assert!(scale_target(Some(&dims(Some(20_000.0), None, None)), None).is_err());
+    }
+
+    #[test]
+    fn scale_operation_parses_from_tool_input() {
+        let operation: MeshOptimization =
+            serde_json::from_value(serde_json::json!({"operation": "scale_to_spec", "axis": "width"})).unwrap();
+        assert!(matches!(operation, MeshOptimization::ScaleToSpec { axis: Some(ScaleAxis::Width) }));
+        let operation: MeshOptimization =
+            serde_json::from_value(serde_json::json!({"operation": "scale_to_spec"})).unwrap();
+        assert!(matches!(operation, MeshOptimization::ScaleToSpec { axis: None }));
+    }
 }

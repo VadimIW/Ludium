@@ -1,5 +1,6 @@
 use super::{
-    ExportAssetResult, export_model_file, extension_of, read_glb_json, require_model_file,
+    ExportAssetResult, collision, export_model_file, extension_of, read_glb_json,
+    require_model_file,
 };
 use crate::AppState;
 use ludium_core::{
@@ -204,11 +205,30 @@ pub(super) async fn export_lods(
     ));
     let stage = destination.join(format!(".ludium-{token}"));
     let manifest_name = "lods.json";
+    let stored_collision = collision::collision_for_export(state, asset.id, version.id).await;
     tokio::fs::create_dir_all(destination).await?;
     tokio::fs::create_dir(&stage).await?;
-    let written: Result<TextureAssets> = async {
+    let written: Result<(TextureAssets, Option<collision::ExportedCollision>)> = async {
+        let mut exported_collision = None;
         for (lod, export) in levels.iter().zip(&exported_lods) {
-            export_model_file(state, Path::new(&lod.file_path), &stage.join(&export.file)).await?;
+            if lod.level == 0 {
+                // Engines read collision from the base mesh, so it travels with LOD0.
+                exported_collision = collision::write_model(
+                    state,
+                    Path::new(&lod.file_path),
+                    &stage,
+                    &export.file,
+                    stored_collision.as_ref(),
+                    engine,
+                    format,
+                    name,
+                    &format!("{name}_collision.{format}"),
+                )
+                .await?;
+            } else {
+                export_model_file(state, Path::new(&lod.file_path), &stage.join(&export.file))
+                    .await?;
+            }
         }
         let textures = if format == "fbx" {
             let lod0 = PathBuf::from(&levels[0].file_path);
@@ -230,16 +250,17 @@ pub(super) async fn export_lods(
             "format": format,
             "lods": exported_lods,
             "materials": textures.materials,
+            "collision": exported_collision,
         });
         let manifest = serde_json::to_string_pretty(&manifest)
             .map_err(|error| LudiumError::Parse(error.to_string()))?;
         tokio::fs::write(stage.join(manifest_name), manifest).await?;
         tokio::fs::rename(&stage, &bundle).await?;
-        Ok(textures)
+        Ok((textures, exported_collision))
     }
     .await;
-    let textures = match written {
-        Ok(textures) => textures,
+    let (textures, exported_collision) = match written {
+        Ok(written) => written,
         Err(error) => {
             // Only a unique staging directory created by this call is eligible for cleanup.
             if let (Ok(parent), Ok(staged)) = (destination.canonicalize(), stage.canonicalize())
@@ -256,7 +277,11 @@ pub(super) async fn export_lods(
         .mark_version_exported(asset.id, version.id)
         .await?;
 
-    let files = exported_lods.iter().map(|lod| lod.file.clone()).collect();
+    let files = exported_lods
+        .iter()
+        .map(|lod| lod.file.clone())
+        .chain(exported_collision.as_ref().and_then(|c| c.file.clone()))
+        .collect();
     Ok(ExportAssetResult {
         asset_id: asset.id,
         status: "Exported".into(),
@@ -278,5 +303,6 @@ pub(super) async fn export_lods(
         metadata_created: vec![manifest_name.into()],
         exported_lods,
         exported_textures: textures.files.into_values().collect(),
+        collision: exported_collision,
     })
 }

@@ -162,16 +162,17 @@ Lists an asset's reference images: `status` (`Candidate` / `Approved` / `Rejecte
 - **Arguments**: `asset_id` *(string, required)*.
 
 #### `asset.review_reference`
-Approves, rejects or deletes a reference. Approving a generated candidate makes it the asset's only approved reference (different seeds are different designs) and moves the asset to `ReadyToGenerate`. A six-view FLUX set can also be generated and approved for inspection. Current 3D generation takes the approved front reference as its input.
+Approves, rejects or deletes a reference. Approving a generated candidate makes it the selected design and moves the asset to `ReadyToGenerate`. Use `asset.approve_views` for one complete camera set.
 - **Arguments**:
   - `reference_id` *(string, required)*
   - `decision` *(string, required)*: `"approve"` | `"reject"` | `"delete"`.
 
 #### `asset.generate`
-Generates a 3D model for an existing asset with VecShape and Direct3D-V3. Text-only generation is not supported. Without image arguments, Ludium selects the approved front reference when the asset has a six-view set. A supplied RGB image is stored as an approved reference. The worker runs VecShape at 512, then refines its coarse mesh with Direct3D-V3 at 512. The tested starting settings are 4,096 VecShape latents, 50 steps and CFG 5, followed by 15 Direct3D-V3 steps, CFG 4 and a 75,000-token cap. The call returns a job immediately. On completion, its GLB becomes the asset's current version with generator, revision, seed and reference provenance, then Asset Doctor processing moves it to `Review`.
+Generates a 3D model and runs Asset Doctor. A single image uses VecShape followed by Direct3D-V3. A complete approved camera set reconstructs a coarse surface from all six silhouettes and refines it with Direct3D-V3 at 512. For object axes call `asset.generate_views` with `source="object"`, the original three-quarter concept, and a description of the front landmark. Review the front and both sides against identifiable features in the concept before selecting the views. The job records the input roles, fingerprints, seed and model revision. The generated asset moves to `Review`.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID (create it with `asset.create` first).
-  - `image_path` *(string)* or `image_base64` *(string)*: A single RGB reference, optional when the asset already has an approved front reference. `image_paths` remains accepted for older clients; the current geometry worker uses the first image as the reference.
+  - `geometry_mode` may be `auto`, `single` or `multiview`. For multiview use an approved set of six labelled views. `view_set_id` selects its exact job.
+  - `image_path` or `image_base64` supplies one RGB reference. With unlabelled `image_paths`, single-image generation uses the first image.
   - `seed` *(integer, optional)*: Random seed; the seed actually used is always recorded.
 
 #### `asset.inspect`
@@ -197,6 +198,13 @@ Makes a version the asset's current one, e.g. to undo a repair or decimation by 
 - **Arguments**: `asset_id`, `version_id` *(strings, required)*.
 
 #### `asset.optimize`
+For a static mesh with `geometry.manifold_preferred` enabled, Blender also removes verified extra
+triangles and caps simple planar three- or four-edge openings. Open-surface specifications preserve
+intentional boundaries. After reimport, the report and version history show which topology edits
+were applied or rejected and which defects remain.
+For registered GLBs, a regression triggers a second pass with a smaller weld distance.
+If both passes fail validation, `metrics.repair_summary.source_retained` is true and
+`version_id` identifies the retained source.
 Repairs the asset's current version: applies rotation/scale, moves the pivot to the bottom center, welds vertices, dissolves degenerate faces and loose geometry, makes winding consistent and outward, rebuilds shading (keeps the file's hard edges; models without normals get smooth shading with hard edges above 30°) and unwraps UVs if there are none. The repaired mesh becomes a **new current version** with the parent's provenance plus a `doctor.repair` step (`report.version_id`); the previous version is kept, so switching back undoes it. With a `file_path` outside the asset's versions, a `<name>.repaired.<ext>` copy is written next to it instead.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
@@ -205,8 +213,14 @@ Repairs the asset's current version: applies rotation/scale, moves the pivot to 
 #### `asset.decimate` / `asset.lod`
 `asset.decimate` reduces the current version to a ratio or target face count; the result is a new current version (`version_id`). `asset.lod` generates LOD levels for the current version (ratios from the `lod_ratios` setting, default `1, 0.5, 0.25, 0.1`) and stores them with that version. Both need Blender.
 
+#### `asset.scale_to_spec`
+Scales the current mesh uniformly about its pivot so it matches the asset spec's real-world `dimensions` in meters (height first, then width, then depth; or pass `axis`). Saves a new current version unless the size already matches within 0.5%. Generation runs it automatically after repair when the spec has dimensions. Needs Blender.
+
+#### `asset.collision` / `asset.get_collision`
+`asset.collision` builds convex collision hulls for the **current version** (`method`: `decomposed` (default, up to `max_hulls`, default 8), `convex` or `box`; at most 64 vertices per hull) and stores them with that version. `asset.export` then embeds them as `UCX_<name>_NN` meshes (Unreal) or `<name>_col_NN-convcolonly` meshes (Godot), or writes a separate `<name>_collision.<format>` file (Unity, Custom, OBJ). Any later processing step creates a new version without collision, so scale and optimize first. `asset.get_collision` reads what is stored. Needs Blender.
+
 #### `asset.export`
-Exports an approved asset to game-ready formats (`glb`, `obj`, `fbx`) and updates pipeline status to `Exported`.
+Exports an approved asset to game-ready formats (`glb`, `obj`, `fbx`) and updates pipeline status to `Exported`. Fails unless the asset is `Approved` (or already `Exported`); set the status with `asset.update` after the user approves the model. Exports the current version's own file and fails if it is missing.
 - **Arguments**:
   - `asset_id` *(string, required)*: Asset UUID.
   - `format` *(string, optional)*: `"glb"` | `"obj"` | `"fbx"` (default: `"glb"`).
@@ -271,6 +285,7 @@ When assisting a developer with game design and asset production:
                                  v
 +-------------------------------------------------------------------+
 | 4. Review & Game Engine Export                                    |
+|    - Build collision with `asset.collision` (last mesh step).     |
 |    - Transition status to 'Approved' with `asset.update`.         |
 |    - Export asset with `asset.export`.                            |
 +-------------------------------------------------------------------+

@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import random
@@ -5,6 +6,8 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from io import BytesIO
+from PIL import Image
 from typing import Dict, List
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -21,10 +24,12 @@ from .models import (
     StatusResponse,
 )
 from .views import CANONICAL_VIEWS, FLUX_VIEW_SIZE, read_camera_guides
+from . import white_clay
 from .texture_views import (
     MAX_TEXTURE_UPLOAD_BYTES,
     read_texture_view_inputs,
     texture_view_prompt,
+    visible_palette_prompt,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -104,6 +109,10 @@ async def get_status():
         supports_guided_views=config.FLUX2_KLEIN_ENABLED,
         supports_view_edits=config.FLUX2_KLEIN_ENABLED,
         supports_texture_views=config.FLUX2_KLEIN_ENABLED,
+        supports_raw_texture_views=config.FLUX2_KLEIN_ENABLED,
+        supports_material_guidance=config.FLUX2_KLEIN_ENABLED,
+        supports_polar_material_guides=config.FLUX2_KLEIN_ENABLED,
+        supports_white_clay=config.FLUX2_KLEIN_ENABLED,
     )
 
 
@@ -153,6 +162,8 @@ def _run_job(job_id: str, params: Dict):
 
             def on_timing(phase: str, duration_ms: int):
                 job.timings_ms[phase] = duration_ms
+                if phase in ("white_clay_prompt_cache_hit", "white_clay_prompt_cache_write"):
+                    job.generation_parameters["prompt_cache"] = "hit" if phase.endswith("_hit") else "written"
                 if phase == "checkpoint_prepare" and job.status != "cancelled" and generator.is_model_downloaded:
                     job.status = "running"
                     job.progress = 0.02
@@ -175,6 +186,37 @@ def _run_job(job_id: str, params: Dict):
             logger.error("Job %s failed: %s", job_id, exc, exc_info=True)
             job.status = "failed"
             job.error = str(exc)
+
+
+def _serialize_png(image) -> bytes:
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _prepare_material_guidance(image, mask, reference, view: str, reference_mode: str):
+    """Build CPU guidance once in the supervisor and pass only its PNGs to the child."""
+    from .material_guidance import build_guidance
+
+    guidance = build_guidance(image, mask, reference, view, reference_mode)
+    return guidance, _serialize_png(guidance.layout), _serialize_png(guidance.reference)
+
+
+def _prepare_pole_guides(bundle, artwork, requested):
+    from PIL import Image, ImageOps
+    from .material_guidance import color_polar_guide
+
+    guides = read_camera_guides(bundle)
+    with Image.open(BytesIO(artwork)) as original:
+        if max(original.size) > 8192:
+            raise ValueError("The material reference is too large")
+        style = ImageOps.exif_transpose(original).convert("RGBA")
+        style.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    for role in requested:
+        if role in ("top", "bottom"):
+            with Image.open(BytesIO(guides[role])) as geometry:
+                guides[role] = _serialize_png(color_polar_guide(geometry, style))
+    return guides
 
 
 @app.post("/generate", response_model=JobResponse)
@@ -214,6 +256,37 @@ async def generate(request: GenerateImagesRequest, background_tasks: BackgroundT
     return job
 
 
+@app.post("/generate/white-clay", response_model=JobResponse)
+async def generate_white_clay(background_tasks: BackgroundTasks, image: UploadFile = File(...),
+                              seed: int | None = Form(default=None, ge=0, le=2**32 - 1)):
+    started = time.perf_counter()
+    try:
+        if not config.FLUX2_KLEIN_ENABLED:
+            raise HTTPException(501, "White clay requires the FLUX.2 Klein worker")
+        data = await image.read(20 * 1024 * 1024 + 1)
+        if not 0 < len(data) <= 20 * 1024 * 1024:
+            raise HTTPException(413, "Reference images must be between 1 byte and 20 MiB")
+        try:
+            anchor = await run_in_threadpool(white_clay.prepare_anchor, data)
+        except (ValueError, OSError, Image.DecompressionBombError) as error:
+            raise HTTPException(422, f"Invalid white-clay reference: {error}") from error
+    finally:
+        await image.close()
+    seed = random.getrandbits(32) if seed is None else seed
+    job = JobResponse(job_id=str(uuid.uuid4()), status="queued", progress=0.0, seed=seed, seeds=[seed],
+                      model_name=config.IMAGE_MODEL_ID, model_revision=_model_revision(),
+                      generation_parameters={"surface_reference": "flux_white_clay", "recipe_revision": 1,
+                                             "source_sha256": hashlib.sha256(data).hexdigest(),
+                                             "num_steps": FLUX_STEPS, "guidance_scale": FLUX_GUIDANCE,
+                                             "resolution": white_clay.SIZE})
+    params = {"_request_started_at": started, "white_clay_anchor": anchor, "prompt": white_clay.PROMPT,
+              "negative_prompt": "", "seeds": [seed], "width": white_clay.SIZE, "height": white_clay.SIZE,
+              "num_steps": FLUX_STEPS, "guidance_scale": FLUX_GUIDANCE}
+    jobs[job.job_id] = job
+    background_tasks.add_task(_run_job, job.job_id, params)
+    return job
+
+
 @app.post("/generate/views", response_model=JobResponse)
 async def generate_views(
     request: Request,
@@ -229,24 +302,41 @@ async def generate_views(
             status_code=422,
             detail=f"View must be one of: {', '.join(CANONICAL_VIEWS)}",
         )
-    guided = request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/zip"
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    with_palette = content_type == "multipart/form-data"
+    guided = with_palette or content_type == "application/zip"
     if guided and not config.FLUX2_KLEIN_ENABLED:
         raise HTTPException(422, "This worker cannot use orthographic camera guides")
-    limit_mib = 25 if guided else 20
-    limit = limit_mib * 1024 * 1024
+    requested_views = (view,) if view is not None else CANONICAL_VIEWS
     payload = bytearray()
-    async for chunk in request.stream():
-        if len(payload) + len(chunk) > limit:
-            raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
-        payload += chunk
-    if not payload:
-        raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
     try:
-        guides = read_camera_guides(bytes(payload)) if guided else None
+        if with_palette:
+            async with request.form(max_files=2, max_fields=0) as form:
+                if set(form.keys()) != {"guides", "reference"}:
+                    raise HTTPException(422, "Send both the camera guides and the material reference file")
+                files = []
+                for key, limit in (("guides", 25*1024*1024), ("reference", 20*1024*1024)):
+                    upload = form[key]
+                    if not hasattr(upload, "read"):
+                        raise HTTPException(422, f"{key} must be a file")
+                    data = await upload.read(limit+1)
+                    if not 0 < len(data) <= limit:
+                        raise HTTPException(400, f"{key} is empty or too large")
+                    files.append(data)
+                guides = await run_in_threadpool(_prepare_pole_guides, *files, requested_views)
+        else:
+            limit_mib = 25 if guided else 20
+            limit = limit_mib * 1024 * 1024
+            async for chunk in request.stream():
+                if len(payload) + len(chunk) > limit:
+                    raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
+                payload += chunk
+            if not payload:
+                raise HTTPException(400, f"View input must be between 1 byte and {limit_mib} MiB")
+            guides = read_camera_guides(bytes(payload)) if guided else None
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
     seed = seed if seed is not None else random.randint(0, 2**31 - 1)
-    requested_views = (view,) if view is not None else CANONICAL_VIEWS
     seeds = [seed] * len(requested_views)
     job = JobResponse(
         job_id=str(uuid.uuid4()),
@@ -271,6 +361,9 @@ async def generate_views(
         "guidance_scale": FLUX_GUIDANCE,
         "views": requested_views,
     }
+    if with_palette:
+        params["polar_material_guides"] = True
+        job.generation_parameters["polar_material"] = "concept_palette"
     background_tasks.add_task(_run_job, job.job_id, params)
     return job
 
@@ -350,10 +443,34 @@ async def generate_texture_view(
     reference: UploadFile = File(...),
     prompt: str = Form(...),
     seed: int | None = Form(default=None, ge=0, le=2**32 - 1),
+    view: str | None = Form(default=None),
+    reference_mode: str | None = Form(default=None),
+    raw_style: bool = Form(default=False),
+    mesh_camera: str | None = Form(default=None),
+    reference_camera: str | None = Form(default=None),
+    material_hint: UploadFile | None = File(default=None),
 ):
     request_started = time.perf_counter()
     if not config.FLUX2_KLEIN_ENABLED:
         raise HTTPException(status_code=501, detail="Texture views require the FLUX.2 Klein worker")
+
+    if (view is None) != (reference_mode is None):
+        raise HTTPException(status_code=422, detail="view and reference_mode must be provided together")
+    if raw_style and view is not None:
+        raise HTTPException(status_code=422, detail="Raw mesh painting uses the neutral frame and common style reference")
+    if mesh_camera is not None and (not raw_style or mesh_camera not in CANONICAL_VIEWS):
+        raise HTTPException(status_code=422, detail="Invalid calibrated paint camera")
+    if reference_camera is not None and (reference_camera != mesh_camera or material_hint is not None):
+        raise HTTPException(status_code=422, detail="A camera reference must match the paint camera and be its sole style image")
+    if material_hint is not None and (not raw_style or mesh_camera not in ("left","right","top","bottom")):
+        raise HTTPException(status_code=422, detail="Invalid camera for the measured material reference")
+    if view is not None and view not in CANONICAL_VIEWS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"View must be one of: {', '.join(CANONICAL_VIEWS)}",
+        )
+    if reference_mode is not None and reference_mode not in ("view", "material"):
+        raise HTTPException(status_code=422, detail="reference_mode must be 'view' or 'material'")
 
     try:
         prompt = texture_view_prompt(prompt)
@@ -361,6 +478,8 @@ async def generate_texture_view(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     uploads = {"image": image, "mask": mask, "reference": reference}
+    if material_hint is not None:
+        uploads["material_hint"] = material_hint
     payloads = {}
     try:
         for name, upload in uploads.items():
@@ -375,9 +494,27 @@ async def generate_texture_view(
     try:
         texture_image, paint_mask, reference_image = read_texture_view_inputs(
             payloads["image"], payloads["mask"], payloads["reference"],
+            preserve_reference_alpha=view is not None,
         )
+        if "material_hint" in payloads:
+            with Image.open(BytesIO(payloads["material_hint"])) as hint:
+                if hint.format != "PNG" or hint.size != texture_image.size:
+                    raise ValueError("Material reference must match the calibrated frame")
+                prompt += visible_palette_prompt(hint,paint_mask,mesh_camera)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    material_guidance = None
+    if view is not None:
+        material_guidance = await run_in_threadpool(
+            _prepare_material_guidance,
+            texture_image,
+            paint_mask,
+            reference_image,
+            view,
+            reference_mode,
+        )
+        guidance, layout_png, guidance_reference_png = material_guidance
 
     seed = seed if seed is not None else random.randint(0, 2**31 - 1)
     job = JobResponse(
@@ -388,7 +525,20 @@ async def generate_texture_view(
         seeds=[seed],
         model_name=config.IMAGE_MODEL_ID,
         model_revision=_model_revision(),
-        generation_parameters={"texture_view": True, "strength": 1.0},
+        generation_parameters=(
+            {
+                "texture_view": True,
+                "strength": 1.0,
+                "requested_reference_mode": reference_mode,
+                "reference_mode": guidance.mode,
+                "silhouette_iou": guidance.silhouette_iou,
+                "aspect_agreement": guidance.aspect_agreement,
+                "view": view,
+            }
+            if material_guidance is not None else {"texture_view": True, "strength": 1.0,
+                **({"raw_style":True,"mesh_camera":mesh_camera,
+                    "surface_reference":"approved_view" if reference_camera else "projected_neighbours" if material_hint else "concept"} if raw_style else {})}
+        ),
     )
     jobs[job.job_id] = job
     params = {
@@ -400,6 +550,9 @@ async def generate_texture_view(
             "image": payloads["image"],
             "mask": payloads["mask"],
             "reference": payloads["reference"],
+            **({"raw_style":True,"mesh_camera":mesh_camera} if raw_style else {}),
+            **({"reference_camera":reference_camera} if reference_camera else {}),
+            **({"material_hint":payloads["material_hint"]} if material_hint else {}),
         },
         "seeds": [seed],
         "width": texture_image.width,
@@ -407,6 +560,11 @@ async def generate_texture_view(
         "num_steps": FLUX_STEPS,
         "guidance_scale": FLUX_GUIDANCE,
     }
+    if material_guidance is not None:
+        params["texture_guidance"] = {
+            "layout_png": layout_png,
+            "reference_png": guidance_reference_png,
+        }
     background_tasks.add_task(_run_job, job.job_id, params)
     return job
 

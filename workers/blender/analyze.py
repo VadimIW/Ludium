@@ -23,10 +23,12 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mesh_topology import MAX_FACES_FOR_INTERSECTIONS, boundary_regions, component_count, self_intersections
 
 WELD_DIST = 1e-5
-# Self-intersection test is O(n log n) but heavy in Python; skip it above this many faces
-MAX_FACES_FOR_INTERSECTIONS = 150_000
 UV_GRID = 256
 
 
@@ -56,45 +58,45 @@ def load_model(filepath):
         raise ValueError(f"Unsupported file extension: {ext}")
 
 
-def boundary_loops(bm):
-    """Number of closed chains of boundary edges (= holes)."""
-    boundary = {e for e in bm.edges if e.is_boundary}
-    loops = 0
-    while boundary:
-        loops += 1
-        stack = [boundary.pop()]
-        while stack:
-            edge = stack.pop()
-            for v in edge.verts:
-                for other in v.link_edges:
-                    if other in boundary:
-                        boundary.discard(other)
-                        stack.append(other)
-    return loops
-
-
-def classify_coincident_vertices(bm, uv_layer):
+def classify_coincident_vertices(bm, mesh):
     """(split, duplicate) counts of vertices at the same position as another vertex.
 
     A split vertex differs in UV or normal (UV seams, hard edges: normal for glTF and needed for
     correct shading); a duplicate is identical and only adds cracks.
     """
     targets = bmesh_find_doubles(bm)
-    split = duplicate = 0
-    for v, t in targets.items():
-        # Identical, not merely similar: flat shading splits vertices between faces whose
-        # normals differ by only a degree or two
-        same_normal = v.normal.dot(t.normal) > 1 - 1e-6
-        same_uv = True
-        if uv_layer is not None:
-            uv_v = {(round(l[uv_layer].uv.x, 5), round(l[uv_layer].uv.y, 5)) for l in v.link_loops}
-            uv_t = {(round(l[uv_layer].uv.x, 5), round(l[uv_layer].uv.y, 5)) for l in t.link_loops}
-            same_uv = uv_v == uv_t
-        if same_normal and same_uv:
-            duplicate += 1
-        else:
-            split += 1
-    return split, duplicate
+    if not targets:
+        return 0, 0
+    # A painted GLB may use TEXCOORD_1 for the base color. Identical positions,
+    # normals and TEXCOORD_0 are then still different render vertices.
+    vertices = {v.index for v in targets} | {v.index for v in targets.values()}
+    signatures = {i: set() for i in vertices}
+    uvs = list(mesh.uv_layers)
+    colors = list(mesh.color_attributes)
+    custom = mesh.has_custom_normals
+    corner_normals = getattr(mesh, "corner_normals", None) if custom else None
+    if custom and corner_normals is None:
+        mesh.calc_normals_split()  # Blender 4.0
+    for poly in mesh.polygons:
+        for li in poly.loop_indices:
+            loop = mesh.loops[li]
+            i = loop.vertex_index
+            if i not in signatures:
+                continue
+            normal = ()
+            if custom:
+                vector = corner_normals[li].vector if corner_normals is not None else loop.normal
+                normal = tuple(round(n, 6) for n in vector)
+            signatures[i].add((
+                poly.material_index, normal,
+                tuple(tuple(layer.data[li].uv) for layer in uvs),
+                tuple(tuple(layer.data[i if layer.domain == "POINT" else li].color) for layer in colors),
+            ))
+    duplicate = sum(
+        v.normal.dot(t.normal) > 1 - 1e-6 and signatures[v.index] == signatures[t.index]
+        for v, t in targets.items()
+    )
+    return len(targets) - duplicate, duplicate
 
 
 def bmesh_find_doubles(bm):
@@ -112,25 +114,9 @@ def signed_volume(bm):
     return volume
 
 
-def self_intersections(bm):
-    from mathutils.bvhtree import BVHTree
-
-    tree = BVHTree.FromBMesh(bm)
-    bm.faces.ensure_lookup_table()
-    count = 0
-    for a, b in tree.overlap(tree):
-        if a >= b:
-            continue
-        # Faces that share a vertex touch by construction
-        if set(bm.faces[a].verts) & set(bm.faces[b].verts):
-            continue
-        count += 1
-    return count
-
-
-def uv_islands(bm, uv_layer):
+def uv_islands(faces, uv_layer):
     """Connected face groups whose shared edges also share UV coordinates."""
-    parent = list(range(len(bm.faces)))
+    parent = {face: face for face in faces}
 
     def find(i):
         while parent[i] != i:
@@ -138,29 +124,29 @@ def uv_islands(bm, uv_layer):
             i = parent[i]
         return i
 
-    bm.faces.index_update()
-    for e in bm.edges:
-        faces = e.link_faces
-        if len(faces) != 2:
+    for e in {edge for face in faces for edge in face.edges}:
+        if len(e.link_faces) != 2:
             continue
-        f1, f2 = faces
+        f1, f2 = e.link_faces
+        if f1 not in parent or f2 not in parent:
+            continue
         uvs1 = {l.vert.index: l[uv_layer].uv.copy().freeze() for l in f1.loops if l.vert in e.verts}
         uvs2 = {l.vert.index: l[uv_layer].uv.copy().freeze() for l in f2.loops if l.vert in e.verts}
         if all((uvs1[k] - uvs2[k]).length < 1e-5 for k in uvs1 if k in uvs2):
-            a, b = find(f1.index), find(f2.index)
+            a, b = find(f1), find(f2)
             if a != b:
                 parent[a] = b
-    return len({find(i) for i in range(len(bm.faces))})
+    return len({find(face) for face in faces})
 
 
-def uv_coverage(bm, uv_layer):
+def uv_coverage(faces, uv_layer):
     """(share of the 0..1 square covered, share of covered texels used more than once,
     share of UV coordinates outside 0..1, total UV area)."""
     grid = bytearray(UV_GRID * UV_GRID)
     outside = 0
     total = 0
     uv_area = 0.0
-    for f in bm.faces:
+    for f in faces:
         uvs = [l[uv_layer].uv for l in f.loops]
         for uv in uvs:
             total += 1
@@ -206,6 +192,58 @@ PBR_INPUTS = {
     "metallic": "Metallic",
 }
 
+def linked_image(socket, seen=None):
+    seen = set() if seen is None else seen
+    for link in socket.links:
+        node = link.from_node
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.type == "TEX_IMAGE" and node.image:
+            return node
+        for inp in node.inputs:
+            image = linked_image(inp, seen)
+            if image is not None:
+                return image
+    return None
+
+
+def color_uv_domain(material, default):
+    """Resolve the base-color coordinates emitted by the glTF material importer."""
+    tree = getattr(material, "node_tree", None)
+    shader = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if tree else None
+    image = linked_image(shader.inputs["Base Color"]) if shader else None
+    name = default
+    if image is not None:
+        vector = image.inputs.get("Vector")
+        visited = set()
+        while vector is not None and vector.is_linked:
+            node = vector.links[0].from_node
+            if node in visited:
+                break
+            visited.add(node)
+            if node.type == "UVMAP":
+                name = node.uv_map or default
+                break
+            if node.type != "MAPPING":
+                break
+            vector = node.inputs.get("Vector")
+    return name, image.image.name if image else None
+
+
+def face_uv_groups(obj, bm):
+    # Distinct images can reuse the same UV square. Faces sampling the same
+    # image and UV channel belong to the same overlap measurement.
+    mesh = obj.data
+    default = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers.active.name)
+    domains = [color_uv_domain(slot.material, default) for slot in obj.material_slots]
+    groups = {}
+    for face in bm.faces:
+        domain = domains[face.material_index] if face.material_index < len(domains) else (default, None)
+        groups.setdefault(domain, []).append(face)
+    for (name, _image), faces in groups.items():
+        yield bm.loops.layers.uv.get(name), faces
+
 
 def material_info(objects):
     """Materials, textures (with resolution) and which PBR inputs are fed by a texture."""
@@ -215,19 +253,6 @@ def material_info(objects):
     images = {}
     maps = {key: False for key in PBR_INPUTS}
     maps["ambient_occlusion"] = False
-
-    def fed_by_texture(socket, seen=None):
-        seen = seen or set()
-        for link in socket.links:
-            node = link.from_node
-            if node in seen:
-                continue
-            seen.add(node)
-            if node.type == "TEX_IMAGE" and node.image:
-                return True
-            if any(fed_by_texture(inp, seen) for inp in node.inputs):
-                return True
-        return False
 
     for mat in materials:
         if not mat.use_nodes or not mat.node_tree:
@@ -239,11 +264,11 @@ def material_info(objects):
             if node.type == "BSDF_PRINCIPLED":
                 for key, name in PBR_INPUTS.items():
                     socket = node.inputs.get(name)
-                    if socket is not None and fed_by_texture(socket):
+                    if socket is not None and linked_image(socket) is not None:
                         maps[key] = True
             elif node.type == "GROUP" and node.node_tree and node.node_tree.name == "glTF Material Output":
                 occlusion = node.inputs.get("Occlusion")
-                if occlusion is not None and fed_by_texture(occlusion):
+                if occlusion is not None and linked_image(occlusion) is not None:
                     maps["ambient_occlusion"] = True
     sizes = [max(s) for s in images.values() if max(s) > 0]
     return {
@@ -267,6 +292,7 @@ def analyze(filepath):
     import bmesh
     import bpy
     from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
 
     ext = os.path.splitext(filepath)[1].lower()
     load_model(filepath)
@@ -284,10 +310,15 @@ def analyze(filepath):
         "duplicate_vertices": 0,
         "non_manifold_edges": 0,
         "holes": 0,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "boundary_chains": 0,
+        "connected_components": 0,
         "degenerate_faces": 0,
         "loose_vertices": 0,
         "loose_edges": 0,
         "self_intersections": None,
+        "self_intersection_check_complete": True,
         "inconsistent_normal_edges": 0,
         "has_normals": True,
         "closed": True,
@@ -308,6 +339,7 @@ def analyze(filepath):
     oob_weighted = 0.0
     bbox_min = Vector((math.inf,) * 3)
     bbox_max = Vector((-math.inf,) * 3)
+    other_trees = []
 
     for obj in objects:
         mesh = obj.data
@@ -337,19 +369,22 @@ def analyze(filepath):
         surface = sum(f.calc_area() for f in bm.faces)
         total_surface += surface
 
-        uv_layer = bm.loops.layers.uv.active
-        if uv_layer is None:
+        if bm.loops.layers.uv.active is None:
             m["has_uv"] = False
         else:
-            coverage, overlap, oob, uv_area = uv_coverage(bm, uv_layer)
-            m["uv_islands"] += uv_islands(bm, uv_layer)
-            weight = max(surface, 1e-12)
-            coverage_weighted += coverage * weight
-            overlap_weighted += overlap * weight
-            oob_weighted += oob * weight
-            total_uv_area += uv_area
+            for uv_layer, faces in face_uv_groups(obj, bm):
+                if uv_layer is None:
+                    m["has_uv"] = False
+                    continue
+                coverage, overlap, oob, uv_area = uv_coverage(faces, uv_layer)
+                m["uv_islands"] += uv_islands(faces, uv_layer)
+                weight = sum(f.calc_area() for f in faces)
+                coverage_weighted += coverage * weight
+                overlap_weighted += overlap * weight
+                oob_weighted += oob * weight
+                total_uv_area += uv_area
 
-        split, duplicate = classify_coincident_vertices(bm, uv_layer)
+        split, duplicate = classify_coincident_vertices(bm, mesh)
         m["split_vertices"] += split
         m["duplicate_vertices"] += duplicate
 
@@ -362,12 +397,16 @@ def analyze(filepath):
         )
         m["loose_edges"] += sum(1 for e in welded.edges if not e.link_faces)
         m["loose_vertices"] += sum(1 for v in welded.verts if not v.link_edges)
-        holes = boundary_loops(welded)
-        m["holes"] += holes
+        regions = boundary_regions(welded)
+        m["holes"] += len(regions)  # Legacy reports counted all boundary regions.
+        m["boundary_edges"] += sum(len(edges) for edges, _ in regions)
+        m["boundary_loops"] += sum(simple for _, simple in regions)
+        m["boundary_chains"] += sum(not simple for _, simple in regions)
+        m["connected_components"] += component_count(welded)
         m["inconsistent_normal_edges"] += sum(
             1 for e in welded.edges if len(e.link_faces) == 2 and not e.is_contiguous
         )
-        closed = holes == 0 and all(len(e.link_faces) == 2 for e in welded.edges)
+        closed = not regions and all(len(e.link_faces) == 2 for e in welded.edges)
         if not closed:
             m["closed"] = False
         else:
@@ -376,8 +415,14 @@ def analyze(filepath):
             if volume < 0:
                 m["inverted_normals"] = True
         if len(welded.faces) <= MAX_FACES_FOR_INTERSECTIONS:
-            count = self_intersections(welded)
+            tree = BVHTree.FromBMesh(welded)
+            count = self_intersections(welded, tree)
+            count += sum(len(tree.overlap(other)) for other in other_trees)
             m["self_intersections"] = (m["self_intersections"] or 0) + count
+            if len(objects) > 1:
+                other_trees.append(tree)
+        else:
+            m["self_intersection_check_complete"] = False
         welded.free()
         bm.free()
 

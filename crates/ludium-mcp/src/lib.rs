@@ -130,17 +130,27 @@ mod tests {
         assert!(names.contains(&"jobs.list"));
         assert!(names.contains(&"jobs.get"));
         assert!(names.contains(&"asset.generate_reference"));
+        assert!(names.contains(&"asset.regenerate_reference_view"));
         assert!(names.contains(&"asset.list_references"));
         assert!(names.contains(&"asset.review_reference"));
         assert!(names.contains(&"asset.history"));
         assert!(names.contains(&"asset.set_version"));
         assert!(names.contains(&"memory.record_decision"));
         assert!(names.contains(&"memory.list_decisions"));
+        let regenerate_view = tools
+            .iter()
+            .find(|tool| tool["name"] == "asset.regenerate_reference_view")
+            .unwrap();
+        assert_eq!(
+            regenerate_view["inputSchema"]["required"],
+            json!(["asset_id", "reference_id"])
+        );
         for name in [
             "game.list_projects", "game.create_project", "game.update_project",
             "game.create_section", "game.update_brief", "asset.apply_plan",
             "asset.get_spec", "asset.save_spec", "asset.upload_references",
             "asset.retopology", "asset.bake", "asset.resize_textures", "asset.texture_with_flux",
+            "asset.scale_to_spec", "asset.collision", "asset.get_collision",
         ] {
             assert!(names.contains(&name), "{name} missing from MCP catalog");
         }
@@ -589,7 +599,7 @@ mod tests {
                 .contains("Blood Red")
         );
 
-        // 8. asset.export: the asset has no generated model yet, so export must fail
+        // 8. asset.export: the asset is neither approved nor generated, so export must fail
         // instead of writing a placeholder file
         let export_req = json!({
             "jsonrpc": "2.0",
@@ -613,7 +623,7 @@ mod tests {
             res["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("No model file")
+                .contains("Approve")
         );
     }
 

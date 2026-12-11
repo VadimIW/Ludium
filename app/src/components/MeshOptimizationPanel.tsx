@@ -1,7 +1,13 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { AssetSpec, AssetVersionWithProvenance, MeshOptimization } from "@/lib/api";
+import type { AssetSpec, AssetVersionWithProvenance, MeshOptimization, ScaleAxis } from "@/lib/api";
+
+const SCALE_AXES: { axis: ScaleAxis; field: "height_m" | "width_m" | "depth_m" }[] = [
+  { axis: "height", field: "height_m" },
+  { axis: "width", field: "width_m" },
+  { axis: "depth", field: "depth_m" },
+];
 
 interface MeshOptimizationPanelProps {
   disabled: boolean;
@@ -19,8 +25,13 @@ export function MeshOptimizationPanel({
   const [bakeSize, setBakeSize] = useState("");
   const [sourceVersion, setSourceVersion] = useState("");
   const [maxSize, setMaxSize] = useState("512");
-  const [appearance, setAppearance] = useState("");
-  const [paintSize, setPaintSize] = useState<512 | 1024>(1024);
+  const sizeOf = (axis: ScaleAxis) => {
+    const value = spec?.dimensions?.[SCALE_AXES.find((a) => a.axis === axis)!.field];
+    return typeof value === "number" && value > 0 ? value : undefined;
+  };
+  const scaleAxes = SCALE_AXES.filter(({ axis }) => sizeOf(axis) !== undefined).map(({ axis }) => axis);
+  const [chosenAxis, setChosenAxis] = useState<ScaleAxis | "">("");
+  const scaleAxis = chosenAxis && scaleAxes.includes(chosenAxis) ? chosenAxis : scaleAxes[0];
 
   const sourceVersions = versions.filter((version) => version.version_id !== currentVersionId);
   const sourceId = sourceVersions.some((version) => version.version_id === sourceVersion)
@@ -36,26 +47,23 @@ export function MeshOptimizationPanel({
     <section className="space-y-3 border-t border-white/[0.07] pt-4" aria-labelledby="mesh-optimization-heading">
       <h4 id="mesh-optimization-heading" className="text-xs font-semibold text-marble">Mesh and texture optimization</h4>
       <fieldset disabled={disabled || running !== null} className="space-y-3">
-        <div className="space-y-2">
-          <label className="block space-y-1 text-[11px] text-marble-dim">
-            <span>Surface appearance</span>
-            <Input value={appearance} maxLength={1600} placeholder="Use the asset spec and approved reference"
-              onChange={(event) => setAppearance(event.target.value)} />
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
+          <label className="space-y-1 text-[11px] text-marble-dim">
+            <span>Real-world size</span>
+            <select className="field text-xs" value={scaleAxis ?? ""} disabled={!scaleAxis}
+              onChange={(event) => setChosenAxis(event.target.value as ScaleAxis)}>
+              {scaleAxis
+                ? scaleAxes.map((axis) => (
+                  <option key={axis} value={axis}>Match {axis} · {sizeOf(axis)} m</option>
+                ))
+                : <option value="">No dimensions in the spec</option>}
+            </select>
           </label>
-          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
-            <label className="space-y-1 text-[11px] text-marble-dim">
-              <span>Base color texture (px)</span>
-              <select className="field text-xs" value={paintSize}
-                onChange={(event) => setPaintSize(event.target.value === "512" ? 512 : 1024)}>
-                <option value="512">512</option><option value="1024">1024</option>
-              </select>
-            </label>
-            <Button size="sm" variant="secondary" onClick={() => onRun({
-              operation: "texture_with_flux", resolution: paintSize, prompt: appearance.trim() || undefined,
-            })}>
-              {running === "texture_with_flux" ? "Painting views…" : "Texture with FLUX"}
-            </Button>
-          </div>
+          <Button size="sm" variant="secondary" disabled={!scaleAxis}
+            title={scaleAxis ? "Scale uniformly about the pivot to the spec size" : "Set height, width or depth in the asset spec first"}
+            onClick={() => scaleAxis && onRun({ operation: "scale_to_spec", axis: scaleAxis })}>
+            {running === "scale_to_spec" ? "Scaling…" : "Scale to spec"}
+          </Button>
         </div>
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
           <label className="space-y-1 text-[11px] text-marble-dim">

@@ -73,6 +73,29 @@ def interpolate(triangles, points, values):
     return values[:, 0] + b[:, None] * (values[:, 1] - values[:, 0]) + c[:, None] * (values[:, 2] - values[:, 0])
 
 
+def patch_normals(vertices, faces, normals):
+    """Estimate a continuous camera preference on the surface, including across UV splits."""
+    _, welded = np.unique(np.round(vertices, 6), axis=0, return_inverse=True)
+    triangles = welded[faces]
+    points = vertices[faces]
+    area = np.linalg.norm(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1)
+    directions = np.zeros((welded.max() + 1, 3), dtype=np.float32)
+    for corner in triangles.T:
+        np.add.at(directions, corner, normals * area[:, None])
+    directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-12)
+    edges = np.vstack((triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]))
+    edges = np.unique(np.sort(edges, axis=1), axis=0)
+    a, b = edges.T
+    degree = np.maximum(1, np.bincount(np.concatenate((a, b)), minlength=len(directions)))
+    for _ in range(4):
+        neighbors = np.zeros_like(directions)
+        np.add.at(neighbors, a, directions[b])
+        np.add.at(neighbors, b, directions[a])
+        directions = (.4 * directions + .6 * neighbors / degree[:, None]).astype(np.float32)
+    directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-12)
+    return directions[welded]
+
+
 def padding(image, known, steps, allowed=None):
     """Extend painted pixels across small sampling gaps or into the atlas gutter."""
     for _ in range(steps):
@@ -105,11 +128,13 @@ class SurfaceAtlas:
             raise ValueError("The mesh has no paintable UV surface")
         self.texels = y * size + x
         tid = uv_ids[y, x]
-        points = interpolate(uv[tid], (np.column_stack((x, y)) + 0.5) / size, vertices[faces[tid]])
+        samples = (np.column_stack((x, y)) + 0.5) / size
+        points = interpolate(uv[tid], samples, vertices[faces[tid]])
+        smooth = interpolate(uv[tid], samples, patch_normals(vertices, faces, normals)[faces[tid]])
+        smooth /= np.maximum(np.linalg.norm(smooth, axis=1, keepdims=True), 1e-12)
         tree = BVHTree.FromPolygons(vertices.tolist(), faces.tolist(), all_triangles=True)
         self.views = []
-        self.owner = np.full(len(points), -1, dtype=np.int8)
-        best = np.zeros(len(points), dtype=np.float32)
+        self.weights = []
         length = 1.15
         scale = view_size / length
         center = (view_size - 1) / 2
@@ -130,17 +155,22 @@ class SurfaceAtlas:
             facing = normals[tid] @ forward
             # Checking depth as well as angle prevents a front decal bleeding onto the rear.
             visible = (ids[py, px] == tid) | (np.abs(depth[py, px] - (2 - points @ forward)) < 1.2 / scale)
-            better = visible & (facing > best + 1e-5)
-            self.owner[better], best[better] = i, facing[better]
+            weight = np.clip(facing, 0, 1) * (.02 + np.clip(smooth @ forward, 0, 1)**3)
+            self.weights.append(np.where(visible, weight, 0).astype(np.float32))
             lighting = (0.48 + 0.26 * np.maximum(0, normals[seen] @ (0.7 * forward + 0.4 * up - 0.25 * right)))
             self.views.append((name, (ys, xs), atlas_pixels, lighting, (py, px)))
         self.color = np.zeros((size, size, 3), dtype=np.float32)
         self.known = np.zeros((size, size), dtype=bool)
         self.view_size = view_size
+        best = np.maximum.reduce(self.weights)
+        for weight in self.weights:
+            weight[weight < best * .05] = 0
 
     def paint(self, editor):
+        total = np.zeros(len(self.texels), dtype=np.float32)
         for i, (name, pixels, atlas_pixels, light, lookup) in enumerate(self.views):
-            assigned = self.owner == i
+            weight = self.weights[i]
+            assigned = weight > 0
             if not assigned.any():
                 continue
             guide = np.full((self.view_size, self.view_size, 3), 0.78, dtype=np.float32)
@@ -154,7 +184,12 @@ class SurfaceAtlas:
             mask[py[assigned], px[assigned]] = True
             painted = editor(name, guide, mask, i)
             texels = self.texels[assigned]
-            self.color.reshape(-1, 3)[texels] = painted[py[assigned], px[assigned]]
+            # Keep aligned details sharp on facing surfaces and crossfade around a corner.
+            # Only observed texels participate; a hidden rear face never receives front pixels.
+            total[assigned] += weight[assigned]
+            amount = (weight[assigned] / total[assigned])[:, None]
+            flat = self.color.reshape(-1, 3)
+            flat[texels] += amount * (painted[py[assigned], px[assigned]] - flat[texels])
             self.known.ravel()[texels] = True
         count = int(self.known.sum())
         if not count:

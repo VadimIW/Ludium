@@ -9,7 +9,8 @@
     "frontendDist": "../dist"
   },
   "bundle": {
-    "icon": ["icons/icon.ico", "icons/icon.png"]
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": { "../../workers/blender/*.py": "workers/blender/" }
   },
   "app": {
     "windows": [
@@ -22,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: https: data: blob:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://localhost:* http://127.0.0.1:* https:;"
+      "csp": "default-src 'self'; img-src 'self' asset: https: data: blob:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' blob: ipc: http://localhost:* http://127.0.0.1:* https:;"
     }
   }
 }

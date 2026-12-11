@@ -204,7 +204,8 @@ const TOOL_INSTRUCTIONS: &str = "\
 Tools: you can act in the project with the tools you are given. Use list_assets before referring to an \
 asset, and refer to assets by their exact name. Create assets and write specifications when the user asks \
 for them or agrees to your proposal. Generating reference images or 3D models uses the GPU for minutes: \
-only start it when the user explicitly asks. When the user settles a design question, call record_decision \
+only start it when the user explicitly asks. For a requested topology repair, call repair_asset and report the \
+measured result, including remaining warnings. For a diagnosis use inspect_asset. When the user settles a design question, call record_decision \
 so it is remembered. After using tools, tell the user briefly what you did and what comes next.";
 
 /// Primary LLM chat entrypoint (no token callback).
@@ -713,6 +714,7 @@ Here is what I suggest:
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "generate_3d_model"));
+        assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "repair_asset"));
         let msgs = bodies[1]["messages"].as_array().unwrap();
         let tool_msgs: Vec<_> = msgs.iter().filter(|m| m["role"] == "tool").collect();
         assert_eq!(tool_msgs.len(), 2);
